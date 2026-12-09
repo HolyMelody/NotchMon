@@ -35,11 +35,18 @@ struct SensData
 #define ID_M_OPT  1002
 #define ID_M_QUIT 1003
 
-static const int WIN_W = 600;         // 物理像素（原 460，按"可以长一点"加宽 140px）
-static const int WIN_H = 34;
+static const int WIN_W = 700;         // 物理像素（600 → 700：四项都带英文缩写标签，CPU/MEM 还套胶囊）
+static const int WIN_H = 44;          // 34 → 44：胶囊 32 高 + 上下各 6 留白
 static const int RAD   = 16;
-static const int PAD_X = 10;
-static const int SEP_GAP = 8;         // 分隔线两侧留白
+static const int PAD_X = 14;
+static const int CAP_H = 32;          // 胶囊高度
+static const int CAP_PAD = 9;         // 胶囊内左右留白
+static const int ICON_W = 12;         // CPU / MEM 小图标
+static const int ICON_GAP = 5;
+static const int LBL_GAP = 7;
+static const int GEAR_W = 22;         // 右侧可点按键（唯一能点的区域）
+static const int GEAR_GAP = 12;
+static const int SEP_GAP = 8;         // 旧的竖线间距（保留常量，已不再画竖线）
 static const BYTE LAYER_ALPHA = 244;
 
 // 颜色
@@ -63,6 +70,7 @@ static void* g_bitsFrame = NULL;
 static BYTE  g_alpha[WIN_W * WIN_H];
 
 static HFONT g_fVal = NULL;
+static HFONT g_fLbl = NULL;
 static HBRUSH g_brSep = NULL;
 
 static HICON g_icon = NULL;
@@ -83,7 +91,19 @@ static SensData* g_sens = NULL;
 // 排版
 static int   g_pt10 = 120;            // 字号（0.1pt），实测自适应
 static int   g_slotX[4] = { 0 }, g_slotW[4] = { 0 }, g_sepX[3] = { 0 };
+static int   g_boxX[4] = { 0 }, g_boxW[4] = { 0 };          // 每项整体（含图标/胶囊）
+static int   g_lblW[4] = { 0 }, g_valW[4] = { 0 };
+static const bool g_gauge[4] = { true, true, false, false }; // 只有 CPU/MEM 套胶囊
+static const wchar_t* g_lbl[4] = { L"CPU", L"MEM", L"FREQ", L"TEMP" };
+static RECT  g_gearRect = { 0, 0, 0, 0 };                    // 唯一可点区域
 static wchar_t g_sCpu[16], g_sMem[24], g_sFreq[16], g_sTemp[16];
+
+// 胶囊动画（300ms easeOutCubic，只在数值变化时跑）
+static double g_ratio[2] = { 0, 0 };        // 当前显示比例
+static double g_ratioFrom[2] = { 0, 0 };
+static double g_ratioTo[2] = { 0, 0 };
+static DWORD  g_animStart = 0;
+static bool   g_animating = false;
 
 // ---------------- 诊断日志（追加写，启动时先清空） ----------------
 static void UiLogReset(void)
@@ -279,42 +299,62 @@ static void CreateValueFont(int pt10)
                          OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
 }
 
+static void CreateLabelFont(int pt10)
+{
+    if (g_fLbl) { DeleteObject(g_fLbl); g_fLbl = NULL; }
+    int h = -MulDiv(pt10, g_dpi, 720);
+    g_fLbl = CreateFontW(h, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+}
+
 static void Layout(void)
 {
     // 用“最宽可能值”占位，保证数字变化时位置不跳
     static const wchar_t* TPL[4] = { L"100%", L"88.8/15.8G", L"8888M", L"88\u00B0C" };
-    int avail = WIN_W - 2 * PAD_X;
+    int avail = WIN_W - 2 * PAD_X - GEAR_W - GEAR_GAP;
 
-    for (g_pt10 = 135; g_pt10 >= 95; g_pt10 -= 5)   // 从 13.5pt 往下试，取能装下的最大字号（14pt 在 34px 高度下会切字形）
+    CreateLabelFont(85);                              // 标签固定 8.5pt，不随数值缩放
+    SelectObject(g_dcFrame, g_fLbl);
+    for (int i = 0; i < 4; i++) g_lblW[i] = TextW(g_dcFrame, g_lbl[i]);
+
+    int sumItems = 0;
+    for (g_pt10 = 130; g_pt10 >= 100; g_pt10 -= 5)   // 13pt 起往下试（44 高装得下 13pt，14pt 偏高）
     {
         CreateValueFont(g_pt10);
         SelectObject(g_dcFrame, g_fVal);
-
-        int total = 0;
-        for (int i = 0; i < 4; i++) g_slotW[i] = TextW(g_dcFrame, TPL[i]) + 2;
-        for (int i = 0; i < 4; i++) total += g_slotW[i];
-        total += 3 * (SEP_GAP * 2 + 1);
-        if (total <= avail) break;
+        sumItems = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            g_valW[i] = TextW(g_dcFrame, TPL[i]) + 2;
+            int w = g_lblW[i] + LBL_GAP + g_valW[i];
+            if (g_gauge[i]) w += ICON_W + ICON_GAP + 2 * CAP_PAD;
+            g_boxW[i] = w;
+            sumItems += w;
+        }
+        if (sumItems + 3 * 14 <= avail) break;
     }
 
-    int sumSlots = 0;
-    for (int i = 0; i < 4; i++) sumSlots += g_slotW[i];
+    int gap = (avail - sumItems) / 3;                 // 剩余宽度均分给三个间隔
+    if (gap < 14) gap = 14;
+    if (gap > 40) gap = 40;
 
-    // 条加宽后，剩余宽度平均分给三个间隔，让四项铺满整条而不是挤在中间
-    int gapW = SEP_GAP * 2 + 1;
-    int leftover = avail - sumSlots;
-    if (leftover / 3 > gapW) gapW = leftover / 3;
-
-    int x = PAD_X;
+    int x = PAD_X + (avail - (sumItems + 3 * gap)) / 2;
+    if (x < PAD_X) x = PAD_X;
     for (int i = 0; i < 4; i++)
     {
-        g_slotX[i] = x;
-        x += g_slotW[i];
-        if (i < 3) { g_sepX[i] = x + (gapW - 1) / 2; x += gapW; }
+        g_boxX[i] = x;
+        x += g_boxW[i];
+        if (i < 3) x += gap;
     }
 
-    UiLog("layout: font=%d.%dpt slot=%d,%d,%d,%d sum=%d gap=%d avail=%d\n",
-          g_pt10 / 10, g_pt10 % 10, g_slotW[0], g_slotW[1], g_slotW[2], g_slotW[3], sumSlots, gapW, avail);
+    g_gearRect.left   = WIN_W - PAD_X - GEAR_W;
+    g_gearRect.top    = (WIN_H - GEAR_W) / 2;
+    g_gearRect.right  = WIN_W - PAD_X;
+    g_gearRect.bottom = g_gearRect.top + GEAR_W;
+
+    UiLog("layout: font=%d.%dpt box=%d,%d,%d,%d gap=%d gear=%d..%d avail=%d\n",
+          g_pt10 / 10, g_pt10 % 10, g_boxW[0], g_boxW[1], g_boxW[2], g_boxW[3],
+          gap, g_gearRect.left, g_gearRect.right, avail);
 }
 
 // ---------------- 绘制 ----------------
@@ -325,6 +365,108 @@ static void DrawTextIn(HDC dc, int x, int w, const wchar_t* s, COLORREF c)
     SetBkMode(dc, TRANSPARENT);
     RECT r = { x, 0, x + w, WIN_H };
     DrawTextW(dc, s, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void DrawLabel(HDC dc, int x, const wchar_t* s)
+{
+    SelectObject(dc, g_fLbl);
+    SetTextColor(dc, COL_MUTED);
+    SetBkMode(dc, TRANSPARENT);
+    RECT r = { x, 0, x + 60, WIN_H };
+    DrawTextW(dc, s, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void DrawValueRight(HDC dc, int right, const wchar_t* s, COLORREF c)
+{
+    SelectObject(dc, g_fVal);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    RECT r = { right - 260, 0, right, WIN_H };
+    DrawTextW(dc, s, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+// 12×12 图标：CPU = 芯片（方框 + 三条竖线），MEM = 内存条（横条 + 三个颗粒）
+static void DrawIconCpu(HDC dc, int x, int y, COLORREF c)
+{
+    HPEN pen = CreatePen(PS_SOLID, 1, c);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Rectangle(dc, x + 1, y + 2, x + 11, y + 10);
+    MoveToEx(dc, x + 4, y + 3, NULL); LineTo(dc, x + 4, y + 9);
+    MoveToEx(dc, x + 6, y + 3, NULL); LineTo(dc, x + 6, y + 9);
+    MoveToEx(dc, x + 8, y + 3, NULL); LineTo(dc, x + 8, y + 9);
+    SelectObject(dc, op); SelectObject(dc, ob);
+    DeleteObject(pen);
+}
+
+static void DrawIconMem(HDC dc, int x, int y, COLORREF c)
+{
+    HPEN pen = CreatePen(PS_SOLID, 1, c);
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Rectangle(dc, x + 1, y + 4, x + 11, y + 9);
+    MoveToEx(dc, x + 3, y + 5, NULL); LineTo(dc, x + 3, y + 8);
+    MoveToEx(dc, x + 6, y + 5, NULL); LineTo(dc, x + 6, y + 8);
+    MoveToEx(dc, x + 9, y + 5, NULL); LineTo(dc, x + 9, y + 8);
+    SelectObject(dc, op); SelectObject(dc, ob);
+    DeleteObject(pen);
+}
+
+// 右侧可点按键：圆角小方块 + 三根彩条（和托盘图标同款图形语言）
+static void DrawGear(HDC dc)
+{
+    int x = g_gearRect.left, y = g_gearRect.top, s = GEAR_W;
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(64, 72, 86));
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    RoundRect(dc, x + 2, y + 2, x + s - 2, y + s - 2, 8, 8);
+    SelectObject(dc, op); SelectObject(dc, ob);
+    DeleteObject(pen);
+
+    HBRUSH b;
+    b = CreateSolidBrush(COL_MEM);  RECT r1 = { x + 7, y + 7, x + 9, y + s - 7 };  FillRect(dc, &r1, b); DeleteObject(b);
+    b = CreateSolidBrush(COL_FREQ); RECT r2 = { x + 10, y + 7, x + 12, y + s - 7 }; FillRect(dc, &r2, b); DeleteObject(b);
+    b = CreateSolidBrush(COL_TEMP); RECT r3 = { x + 13, y + 7, x + 15, y + s - 7 }; FillRect(dc, &r3, b); DeleteObject(b);
+}
+
+// 胶囊填充：把 col 按 alpha 混到已经画好的背景上，边界 2×2 超采样去锯齿
+static void BlendCapsule(COLORREF col, int alpha, int x0, int y0, int w, int h, double prog)
+{
+    if (prog < 0) prog = 0;
+    if (prog > 1) prog = 1;
+    if (prog <= 0) return;
+
+    unsigned char* bits = (unsigned char*)g_bitsFrame;
+    int r = (h - 1) / 2;
+    int cxL = x0 + r, cxR = x0 + w - 1 - r;
+    double cy = y0 + (h - 1) / 2.0;
+    double fillX = x0 + prog * w;
+    int cr = GetRValue(col), cg = GetGValue(col), cb = GetBValue(col);
+
+    for (int y = y0; y < y0 + h; y++)
+    {
+        for (int x = x0; x < x0 + w; x++)
+        {
+            int cov = 0;
+            for (int sy = 0; sy < 2; sy++)
+                for (int sx = 0; sx < 2; sx++)
+                {
+                    double px = x + (sx + 0.5) / 2.0, py = y + (sy + 0.5) / 2.0;
+                    if (px > fillX) continue;
+                    double qx = (px < cxL) ? (double)cxL : ((px > cxR) ? (double)cxR : px);
+                    double dx = px - qx, dy = py - cy;
+                    if (dx * dx + dy * dy <= (double)r * r) cov++;
+                }
+            if (!cov) continue;
+            double a = (double)alpha * cov / 4.0 / 255.0;
+            double edge = fillX - x;                 // 前沿做 12px 柔化，避免一刀切的硬边
+            if (edge < 12.0) a *= (edge < 0 ? 0 : edge / 12.0);
+            unsigned char* p = bits + ((size_t)y * WIN_W + x) * 4;
+            p[0] = (unsigned char)(p[0] * (1 - a) + cb * a);
+            p[1] = (unsigned char)(p[1] * (1 - a) + cg * a);
+            p[2] = (unsigned char)(p[2] * (1 - a) + cr * a);
+        }
+    }
 }
 
 static void Premultiply(void)
@@ -349,16 +491,47 @@ static void DrawFrame(void)
 {
     BitBlt(g_dcFrame, 0, 0, WIN_W, WIN_H, g_dcBg, 0, 0, SRCCOPY);
 
-    DrawTextIn(g_dcFrame, g_slotX[0], g_slotW[0], g_sCpu,  g_tValid ? COL_CPU  : COL_CPU);
-    DrawTextIn(g_dcFrame, g_slotX[1], g_slotW[1], g_sMem,  COL_MEM);
-    DrawTextIn(g_dcFrame, g_slotX[2], g_slotW[2], g_sFreq, g_fValid ? COL_FREQ : COL_MUTED);
-    DrawTextIn(g_dcFrame, g_slotX[3], g_slotW[3], g_sTemp, g_tValid ? COL_TEMP : COL_MUTED);
+    int cy0 = (WIN_H - CAP_H) / 2;
 
-    for (int i = 0; i < 3; i++)
+    // 1) 两个胶囊的底框 + 填充
+    for (int i = 0; i < 2; i++)
     {
-        RECT r = { g_sepX[i], 6, g_sepX[i] + 1, WIN_H - 6 };
-        FillRect(g_dcFrame, &r, g_brSep);
+        COLORREF col = (i == 0) ? COL_CPU : COL_MEM;
+        BlendCapsule(col, 78, g_boxX[i], cy0, g_boxW[i], CAP_H, g_ratio[i]);
+
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(56, 62, 76));
+        HGDIOBJ op = SelectObject(g_dcFrame, pen);
+        HGDIOBJ ob = SelectObject(g_dcFrame, GetStockObject(HOLLOW_BRUSH));
+        RoundRect(g_dcFrame, g_boxX[i], cy0, g_boxX[i] + g_boxW[i], cy0 + CAP_H,
+                  CAP_H - 1, CAP_H - 1);
+        SelectObject(g_dcFrame, op); SelectObject(g_dcFrame, ob);
+        DeleteObject(pen);
     }
+
+    // 2) 图标 / 标签 / 数值
+    int iconY = (WIN_H - 12) / 2;
+    for (int i = 0; i < 4; i++)
+    {
+        int x = g_boxX[i] + (g_gauge[i] ? CAP_PAD : 0);
+        if (g_gauge[i])
+        {
+            if (i == 0) DrawIconCpu(g_dcFrame, x, iconY, COL_CPU);
+            else        DrawIconMem(g_dcFrame, x, iconY, COL_MEM);
+            x += ICON_W + ICON_GAP;
+        }
+        DrawLabel(g_dcFrame, x, g_lbl[i]);
+
+        int right = g_boxX[i] + g_boxW[i] - (g_gauge[i] ? CAP_PAD : 0);
+        COLORREF c = COL_CPU;
+        const wchar_t* s = g_sCpu;
+        if (i == 1) { c = COL_MEM;  s = g_sMem; }
+        if (i == 2) { c = g_fValid ? COL_FREQ : COL_MUTED; s = g_sFreq; }
+        if (i == 3) { c = g_tValid ? COL_TEMP : COL_MUTED; s = g_sTemp; }
+        DrawValueRight(g_dcFrame, right, s, c);
+    }
+
+    // 3) 右侧可点按键
+    DrawGear(g_dcFrame);
 
     Premultiply();
 }
@@ -384,6 +557,41 @@ static void Refresh(void)
     else          wcscpy_s(g_sFreq, 16, L"--");
     if (g_tValid) swprintf_s(g_sTemp, 16, L"%.0f\u00B0C", g_temp);
     else          wcscpy_s(g_sTemp, 16, L"--");
+
+    double t0 = g_cpu / 100.0;
+    double t1 = (g_memTotal > 0) ? (g_memUsed / g_memTotal) : 0.0;
+    if (t0 < 0) t0 = 0; if (t0 > 1) t0 = 1;
+    if (t1 < 0) t1 = 0; if (t1 > 1) t1 = 1;
+
+    static bool first = true;
+    if (first)                                   // 首次直接到位，别开场就动画
+    {
+        g_ratio[0] = t0; g_ratio[1] = t1; first = false;
+    }
+    else if (fabs(t0 - g_ratio[0]) > 0.002 || fabs(t1 - g_ratio[1]) > 0.002)
+    {
+        g_ratioFrom[0] = g_ratio[0]; g_ratioFrom[1] = g_ratio[1];
+        g_ratioTo[0]   = t0;         g_ratioTo[1]   = t1;
+        g_animStart = GetTickCount();
+        g_animating = true;
+        SetTimer(g_note, 2, 25, NULL);           // 只在动画期间开 25ms 定时器
+    }
+
+    DrawFrame();
+    PushLayer();
+}
+
+static void AnimStep(void)
+{
+    if (!g_animating) { KillTimer(g_note, 2); return; }
+
+    DWORD el = GetTickCount() - g_animStart;
+    double p = (el >= 320) ? 1.0 : (double)el / 320.0;
+    double e = 1.0 - pow(1.0 - p, 3.0);           // easeOutCubic
+    for (int i = 0; i < 2; i++)
+        g_ratio[i] = g_ratioFrom[i] + (g_ratioTo[i] - g_ratioFrom[i]) * e;
+
+    if (p >= 1.0) { g_animating = false; KillTimer(g_note, 2); }
 
     DrawFrame();
     PushLayer();
@@ -583,13 +791,41 @@ static void ShowTrayMenu(void)
     }
 }
 
+// 右侧按键的菜单：只有一个“优化”（按你的要求，不再放显示/退出）
+static void ShowGearMenu(void)
+{
+    HMENU mu = CreatePopupMenu();
+    AppendMenuW(mu, MF_STRING, ID_M_OPT, L"优化");
+    SetMenuDefaultItem(mu, ID_M_OPT, FALSE);
+
+    POINT p;
+    p.x = g_posX + g_gearRect.right;
+    p.y = WIN_H + 4;
+    SetForegroundWindow(g_msg);
+    int cmd = (int)TrackPopupMenu(mu, TPM_RETURNCMD | TPM_RIGHTALIGN, p.x, p.y, 0, g_msg, NULL);
+    PostMessageW(g_msg, WM_NULL, 0, 0);
+    DestroyMenu(mu);
+    UiLog("gear menu cmd=%d\n", cmd);
+
+    if (cmd == ID_M_OPT) DoOptimize();
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
     case WM_NCHITTEST:
-        return HTTRANSPARENT;                 // 一律穿透
+        {   // 只有右侧那个按键可点，其余整条照旧穿透
+            POINT pt; pt.x = (int)(short)LOWORD(l); pt.y = (int)(short)HIWORD(l);
+            ScreenToClient(h, &pt);
+            if (PtInRect(&g_gearRect, pt)) return HTCLIENT;
+            return HTTRANSPARENT;
+        }
+    case WM_LBUTTONUP:
+        UiLog("gear click\n");
+        ShowGearMenu();
+        return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_ERASEBKGND:
@@ -606,6 +842,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+        else if (w == 2) AnimStep();
         return 0;
     case WM_DISPLAYCHANGE:
         g_posX = (GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2;
@@ -712,7 +949,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     g_posX = (GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2;
 
     g_note = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
-                             WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                             WS_EX_NOACTIVATE,
                              CLS_NOTE, L"MiniMon", WS_POPUP,
                              g_posX, 0, WIN_W, WIN_H, NULL, NULL, inst, NULL);
 
@@ -750,12 +987,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     // 退出清理
     KillTimer(g_note, 1);
+    KillTimer(g_note, 2);
     UnregisterHotKey(g_msg, ID_HOTKEY);
     UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
     Shell_NotifyIconW(NIM_DELETE, &g_nid);
     if (g_icon) DestroyIcon(g_icon);
     if (g_brSep) DeleteObject(g_brSep);
     if (g_fVal) DeleteObject(g_fVal);
+    if (g_fLbl) DeleteObject(g_fLbl);
     if (g_bmBg) DeleteObject(g_bmBg);
     if (g_bmFrame) DeleteObject(g_bmFrame);
     if (g_dcBg) DeleteDC(g_dcBg);

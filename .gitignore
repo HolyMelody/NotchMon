@@ -6,3 +6,6 @@ diag/
 # 临时文件
 *.tmp
 *.swp
+
+# 性能对比用的旧版可执行（体积小，留档便于复测）
+!src/backup/baseline/

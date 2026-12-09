@@ -2,9 +2,8 @@
 // 读 PawnIO + IntelMSR.bin（全程只读，不写任何寄存器）：
 //   0x1A2  TEMP_TARGET            取 Tjmax
 //   0x1B1  IA32_PACKAGE_THERM_STATUS  取温度（bits[22:16] = 距 Tjmax 的偏移，1°C 粒度）
-//   0x198  IA32_PERF_STATUS       取倍频比 bits[15:0]，频率 MHz = ratio * 100
-//   0xCE   MSR_PLATFORM_INFO      取非睿频最大倍频（仅用于降级算法）
-//   0xE7/0xE8  IA32_APERF/MPERF   0x198 不可读时的等效频率降级方案
+//   0x198  IA32_PERF_STATUS       取倍频比 bits[15:8]/[15:0]（只诊断，UI 已不显示 FREQ）
+//   0xCE   MSR_PLATFORM_INFO      取非睿频最大倍频（仅日志）
 // 写入共享内存 Local\MiniMonSens_v1，UI 进程只读。
 // 编译：g++ -O2 -s -mwindows -municode -o NotchMonSens.exe NotchMonSens.cpp -ladvapi32
 #include <windows.h>
@@ -95,34 +94,20 @@ static bool LoadBlob(const wchar_t* exeDir)
 }
 
 // ---------------- 频率 ----------------
+// 界面从 v3 起不再显示 FREQ，这里只保留一条 0x198 的读数写进共享内存（不给 UI 用，只作诊断）。
+// v4 之前的 APERF/MPERF（0xE7/0xE8）降级方案已整段删除：它每秒多打三次 ioctl，
+// 读数还是间歇性 0（见 diag\reader.log 里 aperf=0/4410/3875 跳变），而 UI 早就不用这个值了。
 static double  g_freqMHz = 0;
-static int     g_freqMode = -1;   // 0 = 0x198 倍频, 1 = APERF/MPERF 降级, -1 = 无
-static uint64_t g_prevAperf = 0, g_prevMperf = 0;
+static int     g_freqMode = -1;   // 0 = 0x198 倍频, -1 = 读不到
 static uint64_t g_raw198 = 0;     // 本轮 0x198 原值（诊断用）
-static double  g_aperfMHz = 0;    // 本轮 APERF/MPERF 换算值（诊断用）
 
 static void SampleFreq(void)
 {
     uint64_t v = 0;
     g_raw198 = 0;
 
-    // ---- APERF/MPERF：先算一遍，既作降级值也作 0x198 编码的对照基准 ----
-    {
-        uint64_t a = 0, m = 0;
-        g_aperfMHz = 0;
-        if (ReadMsr(0xE7, &a) && ReadMsr(0xE8, &m))
-        {
-            if (g_prevAperf && g_prevMperf && a > g_prevAperf && m > g_prevMperf && g_ratioNominal > 0)
-            {
-                double r = (double)(a - g_prevAperf) / (double)(m - g_prevMperf);
-                if (r > 0.05 && r < 2.0) g_aperfMHz = r * 100.0 * (double)g_ratioNominal;
-            }
-            g_prevAperf = a; g_prevMperf = m;
-        }
-    }
-
-    // ---- 0x198：本机实测原始值 0x000017EB00001100，倍频落在 bits[15:8]（0x11=17 → 1700MHz），
-    //      低 16 位直接乘 100 会得到 4352MHz 的荒唐值。两种编码都试，取落在合理区间的那个。 ----
+    // 本机实测原始值 0x000017EB00001100，倍频落在 bits[15:8]（0x11=17 → 1700MHz），
+    // 低 16 位直接乘 100 会得到 4352MHz 的荒唐值。两种编码都试，取落在合理区间的那个。
     if (ReadMsr(0x198, &v))
     {
         g_raw198 = v;
@@ -138,8 +123,6 @@ static void SampleFreq(void)
             return;
         }
     }
-
-    if (g_aperfMHz > 0) { g_freqMHz = g_aperfMHz; g_freqMode = 1; return; }
 
     g_freqMHz = 0;
     g_freqMode = -1;
@@ -219,10 +202,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         if (g_logN < 40)
         {
             g_logN++;
-            Log("t%02d 198=0x%016llX lo*100=%.0f hi*100=%.0f use=%.0f mode=%d aperf=%.0f",
+            Log("t%02d 198=0x%016llX lo*100=%.0f hi*100=%.0f use=%.0f mode=%d",
                 g_logN, (unsigned long long)g_raw198,
                 (double)(g_raw198 & 0xFFFFu) * 100.0, (double)((g_raw198 >> 8) & 0xFFu) * 100.0,
-                g_freqMHz, g_freqMode, g_aperfMHz);
+                g_freqMHz, g_freqMode);
         }
         g_sens->magic = SENS_MAGIC;
         g_sens->stamp = ++tick;

@@ -25,6 +25,11 @@ $LogPath   = Join-Path $Root 'optimize.log'
 $StatePath = Join-Path $Root '.optstate.json'
 $COOLDOWN  = 600          # 秒；同一动作 10 分钟内不重复，保证连点两次不折腾
 
+# 日志轮转：超过 512 KB 就把上一份改名成 optimize.log.1（只留一份老账，不无限长大）
+if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Length -gt 512KB)) {
+    Move-Item -LiteralPath $LogPath -Destination ($LogPath + '.1') -Force -ErrorAction SilentlyContinue
+}
+
 $script:rec   = @()
 $script:notes = @()
 

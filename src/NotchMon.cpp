@@ -144,6 +144,7 @@ static DWORD  g_btnLastDown = 0;            // 自己判定双击用（系统双
 
 // 优化任务的可见状态：跑的时候药丸里有一条周期扫过的高光 + 描边脉动；结束后亮一个对勾再淡出
 static int    g_runState = 0;               // 1 = 扫光在手（默认 2.4 秒自走，不跟脚本时长绑死）
+static bool   g_forceHover = false;         // 调试口 NOTCHMON_FORCE_HOVER=1：假装鼠标停在药丸上
 static DWORD  g_runStart = 0;               // 扫光起点
 static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一轮
 static DWORD  g_doneStart = 0;              // 结束对勾的起点（0 = 不显示）
@@ -800,7 +801,7 @@ static void AnimHover(void)
 {
     bool dirty = false;
     DWORD now = GetTickCount();
-    double target = (g_hoverIn && !g_runState) ? 1.0 : 0.0;
+    double target = ((g_hoverIn || g_forceHover) && !g_runState) ? 1.0 : 0.0;
     if (g_hoverA < target) { g_hoverA += 0.11; if (g_hoverA > target) g_hoverA = target; dirty = true; }
     else if (g_hoverA > target) { g_hoverA -= 0.11; if (g_hoverA < target) g_hoverA = target; dirty = true; }
 
@@ -1305,6 +1306,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
             int v = (int)wcstol(buf, NULL, 10);
             if (v >= 96 && v <= 288) g_dpi = v;
         }
+    }
+
+    // 调试口：NOTCHMON_FORCE_HOVER=1 假装鼠标停在药丸上（自动取证用；正常运行不会设置）
+    {
+        wchar_t b2[8];
+        DWORD m = GetEnvironmentVariableW(L"NOTCHMON_FORCE_HOVER", b2, 8);
+        if (m > 0 && m < 8 && b2[0] == L'1') g_forceHover = true;
     }
 
     UiLogReset();

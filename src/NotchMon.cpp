@@ -142,6 +142,13 @@ static DWORD  g_flashStart = 0;             // 双击触发后亮边的时间戳
 static bool   g_flash = false;
 static DWORD  g_btnLastDown = 0;            // 自己判定双击用（系统双击消息不一定来）
 
+// 优化任务的可见状态：跑的时候药丸里有一条周期扫过的高光 + 描边脉动；结束后亮一个对勾再淡出
+static int    g_runState = 0;               // 1 = 扫光在手（默认 2.4 秒自走，不跟脚本时长绑死）
+static DWORD  g_runStart = 0;               // 扫光起点
+static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一轮
+static DWORD  g_doneStart = 0;              // 结束对勾的起点（0 = 不显示）
+static HANDLE g_proc = NULL;                // 优化脚本进程句柄，只用来挡重复双击 + 记退出码
+
 // 按 DPI 缩放（基线 144）
 static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 
@@ -494,14 +501,64 @@ static COLORREF MixCol(COLORREF from, COLORREF to, double a)
     return RGB((int)(fr + (tr - fr) * a), (int)(fg + (tg - fg) * a), (int)(fb + (tb - fb) * a));
 }
 
+// 药丸在“优化进行中”时用的一条扫光：一道淡青色光带从左扫到右，循环。
+// 直接在帧缓冲上逐像素混，形状沿用胶囊（跑道形）的圆角判据。
+static void BlendSweep(int x0, int y0, int w, int h, double phase)
+{
+    unsigned char* bits = (unsigned char*)g_bitsFrame;
+    int r = (h - 1) / 2;
+    double cy = y0 + (h - 1) / 2.0;
+    double band = w * 0.38;                       // 光带半宽
+    double center = x0 - w * 0.35 + phase * (w * 1.7);
+
+    for (int y = y0; y < y0 + h; y++)
+    {
+        for (int x = x0; x < x0 + w; x++)
+        {
+            double px = x + 0.5, py = y + 0.5;
+            double qx = (px < x0 + r) ? (double)(x0 + r) : ((px > x0 + w - 1 - r) ? (double)(x0 + w - 1 - r) : px);
+            double dx = px - qx, dy = py - cy;
+            if (dx * dx + dy * dy > (double)r * r) continue;
+
+            double d = fabs(px - center);
+            double a = 1.0 - d / band;
+            if (a <= 0) continue;
+            a *= a;                              // 边缘更软
+            a *= 0.88;
+            unsigned char* p = bits + ((size_t)y * g_w + x) * 4;
+            p[0] = (unsigned char)(p[0] * (1 - a) + 246 * a);   // B
+            p[1] = (unsigned char)(p[1] * (1 - a) + 240 * a);   // G
+            p[2] = (unsigned char)(p[2] * (1 - a) + 198 * a);   // R
+        }
+    }
+}
+
+// 结束后的小对勾（用线画，不依赖字体里有没有 ✓），颜色随时间褪回药丸底色
+static void DrawDoneTick(HDC dc, int x, int y, int w, int h, double fade)
+{
+    int cx = x + w / 2, cy = y + h / 2;
+    int s = PX(7);
+    COLORREF c = MixCol(COL_PILL_BG, RGB(126, 226, 168), fade);
+    HPEN pen = CreatePen(PS_SOLID, PX(2), c);
+    HGDIOBJ op = SelectObject(dc, pen);
+    MoveToEx(dc, cx - s, cy, NULL);
+    LineTo(dc, cx - s / 3, cy + s);
+    LineTo(dc, cx + s, cy - s);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+}
+
 static void DrawPillButton(HDC dc)
 {
     int x = g_gearRect.left, y = g_gearRect.top;
     int w = g_gearRect.right - g_gearRect.left, h = g_gearRect.bottom - g_gearRect.top;
+    DWORD now = GetTickCount();
 
     double glow = g_hoverA;
-    if (g_flash && (GetTickCount() - g_flashStart) < 700) glow = 1.0;
-    if (g_flash && (GetTickCount() - g_flashStart) >= 700) g_flash = false;
+    if (g_flash && (now - g_flashStart) < 700) glow = 1.0;
+    if (g_flash && (now - g_flashStart) >= 700) g_flash = false;
+    if (g_runState)                      // 跑的时候描边自己脉动，一眼看出“在动”
+        glow = 0.35 + 0.65 * (0.5 + 0.5 * sin(g_runPhase * 6.2831853));
 
     HBRUSH fb = CreateSolidBrush(MixCol(COL_PILL_BG, RGB(40, 44, 54), glow));
     HGDIOBJ ob = SelectObject(dc, fb);
@@ -510,40 +567,56 @@ static void DrawPillButton(HDC dc)
     SelectObject(dc, ob);
     DeleteObject(fb);
 
-    HPEN pen = CreatePen(PS_SOLID, 1, MixCol(COL_PILL_BD, COL_PILL_HI, glow));
+    if (g_runState)
+    {
+        BlendSweep(x + 1, y + 1, w - 2, h - 2, g_runPhase);   // 光带在药丸里来回推
+    }
+    else
+    {
+        // 三条彩条（悬停时淡出；对勾在的时候先让位，别叠在一起）
+        double barA = g_doneStart ? 0.0 : (1.0 - g_hoverA);
+        if (barA > 0.02)
+        {
+            int bw = PX(3), bh = PX(14), gapt = PX(4);
+            int total = 3 * bw + 2 * gapt;
+            int bx = x + (w - total) / 2;
+            int by = y + (h - bh) / 2;
+            COLORREF cs[3] = { COL_MEM, COL_FREQ, COL_TEMP };
+            for (int i = 0; i < 3; i++)
+            {
+                int ci = (int)(MixCol(COL_PILL_BG, cs[i], barA) & 0xFFFFFF);
+                HBRUSH b = CreateSolidBrush((COLORREF)ci);
+                RECT r = { bx + i * (bw + gapt), by, bx + i * (bw + gapt) + bw, by + bh };
+                FillRect(dc, &r, b);
+                DeleteObject(b);
+            }
+        }
+
+        // “优化”两字（悬停时淡入）
+        if (g_hoverA > 0.02)
+        {
+            if (g_fBtn) SelectObject(dc, g_fBtn);
+            SetTextColor(dc, MixCol(RGB(27, 30, 37), RGB(242, 246, 252), g_hoverA));
+            SetBkMode(dc, TRANSPARENT);
+            RECT r = { x, y, x + w, y + h };
+            DrawTextW(dc, L"优化", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+    }
+
+    COLORREF bdHi = g_runState ? RGB(140, 226, 250) : COL_PILL_HI;
+    HPEN pen = CreatePen(PS_SOLID, 1, MixCol(COL_PILL_BD, bdHi, glow));
     SelectObject(dc, pen);
     SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
     RoundRect(dc, x, y, x + w, y + h, h, h);
     SelectObject(dc, op);
     DeleteObject(pen);
 
-    // 三条彩条（悬停时淡出）
-    double barA = 1.0 - g_hoverA;
-    if (barA > 0.02)
+    // 结束后的小对勾，800ms 内褪掉
+    if (g_doneStart && !g_runState)
     {
-        int bw = PX(3), bh = PX(14), gapt = PX(4);
-        int total = 3 * bw + 2 * gapt;
-        int bx = x + (w - total) / 2;
-        int by = y + (h - bh) / 2;
-        COLORREF cs[3] = { COL_MEM, COL_FREQ, COL_TEMP };
-        for (int i = 0; i < 3; i++)
-        {
-            int ci = (int)(MixCol(COL_PILL_BG, cs[i], barA) & 0xFFFFFF);
-            HBRUSH b = CreateSolidBrush((COLORREF)ci);
-            RECT r = { bx + i * (bw + gapt), by, bx + i * (bw + gapt) + bw, by + bh };
-            FillRect(dc, &r, b);
-            DeleteObject(b);
-        }
-    }
-
-    // “优化”两字（悬停时淡入）
-    if (g_hoverA > 0.02)
-    {
-        if (g_fBtn) SelectObject(dc, g_fBtn);
-        SetTextColor(dc, MixCol(RGB(27, 30, 37), RGB(242, 246, 252), g_hoverA));
-        SetBkMode(dc, TRANSPARENT);
-        RECT r = { x, y, x + w, y + h };
-        DrawTextW(dc, L"优化", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        double f = 1.0 - (double)(now - g_doneStart) / 800.0;
+        if (f > 0) DrawDoneTick(dc, x, y, w, h, f);
+        else g_doneStart = 0;
     }
 }
 
@@ -722,18 +795,35 @@ static void AnimStep(void)
     PushLayer();
 }
 
-// 悬停淡入 / 触发亮边的推进（20ms 一帧，只在需要时开着）
+// 悬停淡入 / 触发亮边 / 运行中扫光 / 结束对勾的推进（20ms 一帧，只在需要时开着）
 static void AnimHover(void)
 {
     bool dirty = false;
-    double target = g_hoverIn ? 1.0 : 0.0;
+    DWORD now = GetTickCount();
+    double target = (g_hoverIn && !g_runState) ? 1.0 : 0.0;
     if (g_hoverA < target) { g_hoverA += 0.11; if (g_hoverA > target) g_hoverA = target; dirty = true; }
     else if (g_hoverA > target) { g_hoverA -= 0.11; if (g_hoverA < target) g_hoverA = target; dirty = true; }
 
-    if (g_flash && GetTickCount() - g_flashStart >= 700) { g_flash = false; dirty = true; }
+    if (g_flash && now - g_flashStart >= 700) { g_flash = false; dirty = true; }
+
+    if (g_runState)                       // 扫光两轮（2.4 秒），到点收成对勾；不等脚本
+    {
+        DWORD el = now - g_runStart;
+        g_runPhase = (double)el / 1200.0;
+        if (g_runPhase >= 1.0) g_runPhase -= (double)((int)g_runPhase);
+        dirty = true;
+        if (el >= 2400)
+        {
+            g_runState = 0;
+            g_doneStart = now;
+            if (!g_doneStart) g_doneStart = 1;
+        }
+    }
+
+    if (g_doneStart && now - g_doneStart >= 800) { g_doneStart = 0; dirty = true; }
 
     if (dirty) { DrawFrame(); PushLayer(); }
-    if (g_hoverA == target && !g_flash) KillTimer(g_note, 3);
+    if (g_hoverA == target && !g_flash && !g_runState && !g_doneStart) KillTimer(g_note, 3);
 }
 
 static void StartVisual(void) { SetTimer(g_note, 3, 20, NULL); }
@@ -903,8 +993,9 @@ static void TrayHintOnce(void)
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
 }
 
-// 任务二接入：用 ShellExecuteW 拉起 Optimize.ps1 -Safe
-// 控制台以 SW_HIDE 启动 —— 否则黑框会盖在脚本最后弹出的汇总框上面
+// 任务二接入：拉起 Optimize.ps1 -Safe
+// 改成 CreateProcess + 拿到进程句柄：药丸里的扫光以“脚本真的还在跑”为界，跑完立刻收束。
+// CREATE_NO_WINDOW：不弹黑框（否则黑框会盖在脚本最后弹出的汇总框上面）
 static void DoOptimize(void)
 {
     static const wchar_t* kScript = L"D:\\Wu\\NotchMon\\Optimize.ps1";
@@ -917,20 +1008,44 @@ static void DoOptimize(void)
         return;
     }
 
-    wchar_t args[520];
-    wsprintfW(args, L"-NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe", kScript);
+    // 先把动画点亮再拉起脚本：脚本可能几十秒才出汇总框，双击后必须先有反馈
+    g_runStart = GetTickCount();
+    if (!g_runStart) g_runStart = 1;
+    g_runState = 1;
+    g_runPhase = 0;
+    g_doneStart = 0;
+    StartVisual();
 
-    HINSTANCE h = ShellExecuteW(NULL, L"open", L"powershell.exe", args,
-                                L"D:\\Wu\\NotchMon", SW_HIDE);
-    INT_PTR rc = (INT_PTR)h;
-    UiLog("optimize exec rc=%d\n", (int)rc);
-
-    if (rc <= 32)                       // ShellExecute 约定：<=32 即失败
+    if (g_proc)                                  // 上一轮还在跑：动画照给，脚本不叠第二次
     {
-        wchar_t msg[220];
-        wsprintfW(msg, L"启动优化脚本失败（ShellExecute 返回 %d）。", (int)rc);
-        MessageBoxW(g_msg, msg, L"MiniMon", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        UiLog("optimize already running\n");
+        return;
     }
+
+    wchar_t cmd[560];
+    wsprintfW(cmd, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe", kScript);
+
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+
+    BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                             NULL, L"D:\\Wu\\NotchMon", &si, &pi);
+    if (!ok)
+    {
+        DWORD err = GetLastError();
+        wchar_t msg[220];
+        wsprintfW(msg, L"启动优化脚本失败（CreateProcess 错误 %lu）。", err);
+        MessageBoxW(g_msg, msg, L"MiniMon", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        UiLog("optimize exec failed err=%lu\n", err);
+        return;
+    }
+
+    CloseHandle(pi.hThread);
+    g_proc = pi.hProcess;
+    UiLog("optimize start pid=%lu\n", pi.dwProcessId);
 }
 
 static void ShowTrayMenu(void)
@@ -1075,6 +1190,16 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 1)
         {
+            // 优化脚本进程收尾：只记退出码、放掉句柄，动画自己走完（2.4 秒固定）
+            if (g_proc && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0)
+            {
+                DWORD rc = 0;
+                GetExitCodeProcess(g_proc, &rc);
+                CloseHandle(g_proc);
+                g_proc = NULL;
+                UiLog("optimize done rc=%lu\n", (unsigned long)rc);
+            }
+
             // 前台全屏就藏起来，退出全屏再回来（只在可见时判断）
             bool fs = IsFullscreenForeground();
             if (fs && g_visible && !g_autoHidden)
@@ -1266,6 +1391,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_dcBg) DeleteDC(g_dcBg);
     if (g_dcFrame) DeleteDC(g_dcFrame);
     if (g_dcScreen) ReleaseDC(NULL, g_dcScreen);
+    if (g_proc) CloseHandle(g_proc);
     if (g_sens) UnmapViewOfFile(g_sens);
     if (g_map) CloseHandle(g_map);
     return 0;

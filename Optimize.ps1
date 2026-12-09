@@ -49,6 +49,14 @@ function PMOf([string]$name) {      # 同名多进程私有内存合计（字节
     return $sum
 }
 
+function WSOf([string]$name) {      # 同名多进程工作集（真正占着的物理内存）合计
+    $list = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+    if ($list.Count -eq 0) { return 0 }
+    $sum = 0
+    foreach ($p in $list) { $sum += $p.WS }
+    return $sum
+}
+
 function FreeGB {
     $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
     if ($os) { return [math]::Round(([double]$os.FreePhysicalMemory * 1KB) / 1GB, 2) }
@@ -232,10 +240,11 @@ function Step-WinShun {
     $pm = PMOf 'WinShun'
     if ($pm -le 0) { Add-Note 'winshun' 'WinShun 未运行，跳过'; return }
     $mb = MBOf $pm
-    if ($mb -le 300) { Add-Note 'winshun' ('WinShun 私有内存 ' + $mb + ' MB，未超 300MB，跳过'); return }
+    $wm = MBOf (WSOf 'WinShun')      # 真实驻留，PM 是“提交”不是“占着”
+    if ($mb -le 300) { Add-Note 'winshun' ('WinShun 私有内存(提交) ' + $mb + ' MB / 驻留 ' + $wm + ' MB，未超 300MB，跳过'); return }
     $st = Get-State
     if ($st -and $st.winshun_bad) {
-        Add-Note 'winshun' ('WinShun 私有内存 ' + $mb + ' MB，但上次重启后它反而涨到 ' + $st.winshun_bad + ' MB（索引重建常驻），本次只提示不执行；想强来就删掉 .optstate.json 里的 winshun_bad')
+        Add-Note 'winshun' ('WinShun 私有内存(提交) ' + $mb + ' MB，真实驻留只有 ' + $wm + ' MB；上次重启后提交反而涨到 ' + $st.winshun_bad + ' MB，本次只提示不执行（想强来就删掉 .optstate.json 里的 winshun_bad）')
         return
     }
     if (Test-Cooldown 'winshun') { Add-Note 'winshun' '10 分钟内已重启过，跳过'; return }

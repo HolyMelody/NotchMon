@@ -1,8 +1,8 @@
-﻿<#
+<#
   restore.ps1 —— NotchMon 版本回滚 / 重放
   用法：
     restore.ps1            恢复旧版（2026-12-10 改造前：四行竖排卡片 393x196，带拖动和右键菜单）
-    restore.ps1 -To new    切回新版（460x34 单行四项、鼠标穿透、托盘+热键）
+    restore.ps1 -To new    切回新版（600x34 单行四项、鼠标穿透、托盘+热键）
 
   为什么必须成对替换：
     新版 SensData 删了 stagnant、加了 freqMHz 和 magic，结构变了。
@@ -64,4 +64,4 @@ Start-Sleep -Seconds 2
 $ui   = @(Get-Process -Name NotchMon -ErrorAction SilentlyContinue)
 $sens = @(Get-Process -Name NotchMonSens -ErrorAction SilentlyContinue)
 Write-Host ("  完成：UI " + $ui.Count + " 个进程 (PM " + [math]::Round(($ui | ForEach-Object { $_.PM } | Measure-Object -Sum).Sum / 1MB, 2) + " MB)，reader " + $sens.Count + " 个进程 (PM " + [math]::Round(($sens | ForEach-Object { $_.PM } | Measure-Object -Sum).Sum / 1MB, 2) + " MB)")
-Write-Host ("  当前版本：" + $(if ($To -eq 'old') { '旧版（四行卡片 393x196，可拖动，右键菜单）' } else { '新版（460x34 单行四项，鼠标穿透，托盘+热键）' }))
+Write-Host ("  当前版本：" + $(if ($To -eq 'old') { '旧版（四行卡片 393x196，可拖动，右键菜单）' } else { '新版（600x34 单行四项，鼠标穿透，托盘+热键）' }))

@@ -1,9 +1,16 @@
 // NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
-// 单行三项：CPU% / 内存 已用/总量 GB / 温度 °C
+// 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
 // 鼠标穿透，只有右端那颗长药丸可点（双击 = 跑优化，悬停 = 淡入“优化”两字）。
 // 逃生口 = 托盘三项 + 全局热键 Win+Alt+K（显示/隐藏）、Win+Alt+O（优化）。
+//
+// v4 相对 v3 的改动：
+//   1) 全尺寸按 DPI 缩放（基线 144dpi），并处理 WM_DPICHANGED —— 改系统缩放后条会按比例重排
+//   2) 内存改成 “74%” 大字 + “/4.2G free” 小字，先给结论再给余量
+//   3) CPU 显示 3 秒 EMA，不再每秒乱跳；胶囊也跟 EMA 走
+//   4) 前台全屏（游戏/全屏视频/演示）时自动隐藏，退出全屏自动回来
+//   5) TEMP 增加心跳判据：reader 超过 15 秒没写 stamp 才显示 off，能区分“还没采到”和“进程死了”
 //
 // 编译：g++ -O2 -s -mwindows -municode -o NotchMon.exe NotchMon.cpp -lgdi32 -luser32 -lshell32
 #include <windows.h>
@@ -11,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <math.h>
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
@@ -26,7 +34,7 @@ struct SensData
     uint32_t magic;
 };
 
-// ---------------- 常量 ----------------
+// ---------------- 常量（全部是 144dpi 下的物理像素，实际值走 PX() 缩放） ----------------
 #define CLS_NOTE L"MiniMonCpp"        // 不许改
 #define CLS_MSG  L"MiniMonCppMsg"     // 托盘/热键用的隐藏消息窗
 #define WM_TRAY  (WM_APP + 1)
@@ -37,17 +45,21 @@ struct SensData
 #define ID_M_OPT  1002
 #define ID_M_QUIT 1003
 
-static const int WIN_W = 640;         // 三项 + 长药丸；640 能上到 12pt 的数值
-static const int WIN_H = 48;          // 48 才装得下 13pt 的数值（44 会把 Consolas 字形切掉）
-static const int RAD   = 22;          // 圆角加大，更像从屏幕边缘长出来的一体件
-static const int PAD_X = 26;
-static const int CAP_H = 36;          // 胶囊高度
-static const int CAP_PAD = 13;        // 胶囊内左右留白
-static const int LBL_GAP = 8;
-static const int GEAR_W = 72;         // 右端长药丸（唯一能点的区域）
-static const int GEAR_H = 28;
-static const int GEAR_GAP = 16;
-static const int SEP_GAP = 8;         // 旧的竖线间距（保留常量，已不再画竖线）
+#define BASE_DPI 144          // 设计基线：150% 缩放。所有 BASE_* 都是这个 DPI 下的像素
+#define MAX_W 1400            // 缓冲区上限（覆盖到 300% 缩放）
+#define MAX_H 96
+
+static const int BASE_W = 700;        // 三项 + 长药丸；12pt 保得住
+static const int BASE_H = 48;         // 48 才装得下 12pt 的数值（44 会把 Consolas 字形切掉）
+static const int BASE_RAD = 22;       // 圆角加大，更像从屏幕边缘长出来的一体件
+static const int BASE_PAD_X = 26;
+static const int BASE_CAP_H = 36;     // 胶囊高度
+static const int BASE_CAP_PAD = 13;   // 胶囊内左右留白
+static const int BASE_LBL_GAP = 8;
+static const int BASE_GEAR_W = 72;    // 右端长药丸（唯一能点的区域）
+static const int BASE_GEAR_H = 28;
+static const int BASE_GEAR_GAP = 16;
+static const int BASE_SEP_GAP = 8;    // 旧的竖线间距（保留常量，已不再画竖线）
 static const BYTE LAYER_ALPHA = 220;  // 220/255 ≈ 86%：比原来透明一档，又不至于被壁纸花纹吃掉文字
 
 // 颜色
@@ -60,9 +72,11 @@ static const COLORREF COL_EDGE_LR = RGB(44, 48, 59);
 static const COLORREF COL_SEP     = RGB(44, 50, 62);
 static const COLORREF COL_CPU     = RGB(238, 243, 250);
 static const COLORREF COL_MEM     = RGB(120, 212, 245);
+static const COLORREF COL_MEM_SUB = RGB(146, 198, 222);  // “/4.2G free” 小字，比主数字暗一档
 static const COLORREF COL_FREQ    = RGB(250, 190, 110);
 static const COLORREF COL_TEMP    = RGB(248, 146, 146);
 static const COLORREF COL_MUTED   = RGB(124, 132, 146);
+static const COLORREF COL_DEAD    = RGB(96, 102, 116);    // reader 心跳断了用的更暗色
 static const COLORREF COL_PILL_BG = RGB(27, 30, 37);
 static const COLORREF COL_PILL_BD = RGB(74, 82, 98);   // 常态描边
 static const COLORREF COL_PILL_HI = RGB(126, 138, 158); // 悬停 / 触发后的亮边
@@ -73,9 +87,10 @@ static HDC   g_dcBg = NULL, g_dcFrame = NULL, g_dcScreen = NULL;
 static HBITMAP g_bmBg = NULL, g_bmFrame = NULL;
 static void* g_bitsBg = NULL;
 static void* g_bitsFrame = NULL;
-static BYTE  g_alpha[WIN_W * WIN_H];
+static BYTE  g_alpha[MAX_W * MAX_H];
 
 static HFONT g_fVal = NULL;
+static HFONT g_fSub = NULL;      // “/4.2G free” 小字
 static HFONT g_fLbl = NULL;
 static HFONT g_fBtn = NULL;
 static HBRUSH g_brSep = NULL;
@@ -83,11 +98,13 @@ static HBRUSH g_brSep = NULL;
 static HICON g_icon = NULL;
 static NOTIFYICONDATAW g_nid;
 static bool  g_visible = true;
+static bool  g_autoHidden = false;   // 全屏时自动藏起（区别于用户手动隐藏）
 static int   g_posX = 0;
-static int   g_dpi = 96;
+static int   g_dpi = BASE_DPI;
+static int   g_w = BASE_W, g_h = BASE_H;
 
 // 数据
-static double g_cpu = 0, g_memUsed = 0, g_memTotal = 0;
+static double g_cpu = 0, g_cpuEma = 0, g_memUsed = 0, g_memTotal = 0;
 static double g_temp = 0, g_freq = 0;
 static bool   g_tValid = false, g_fValid = false;
 static ULONG64 g_pIdle = 0, g_pKern = 0, g_pUser = 0;
@@ -95,15 +112,20 @@ static bool   g_hasPrev = false;
 static HANDLE g_map = NULL;
 static SensData* g_sens = NULL;
 
+// reader 心跳（stamp 每秒 +1；超过 15 秒没变 = 进程不在或共享内存失效）
+static uint32_t g_stampSeen = 0;
+static DWORD    g_stampChangeAt = 0;
+static bool     g_sensStale = false;
+
 // 排版
 static int   g_pt10 = 120;            // 字号（0.1pt），实测自适应
 static int   g_slotX[3] = { 0 }, g_slotW[3] = { 0 }, g_sepX[2] = { 0 };
 static int   g_boxX[3] = { 0 }, g_boxW[3] = { 0 };          // 每项整体（含胶囊）
-static int   g_lblW[3] = { 0 }, g_valW[3] = { 0 };
-static const bool g_gauge[3] = { true, true, false };        // 只有 CPU/MEM 套胶囊
+static int   g_lblW[3] = { 0 }, g_valW[3] = { 0 }, g_subW = 0;
+static bool  g_gauge[3] = { true, true, false };            // 只有 CPU/MEM 套胶囊
 static const wchar_t* g_lbl[3] = { L"CPU", L"MEM", L"TEMP" };
 static RECT  g_gearRect = { 0, 0, 0, 0 };                    // 唯一可点区域（长药丸）
-static wchar_t g_sCpu[16], g_sMem[24], g_sTemp[16];
+static wchar_t g_sCpu[16], g_sMemPct[8], g_sMemSub[24], g_sTemp[16];
 
 // 胶囊动画（320ms easeOutCubic，只在数值变化时跑）
 static double g_ratio[2] = { 0, 0 };        // 当前显示比例
@@ -119,6 +141,9 @@ static bool   g_hoverIn = false;
 static DWORD  g_flashStart = 0;             // 双击触发后亮边的时间戳（0 = 无）
 static bool   g_flash = false;
 static DWORD  g_btnLastDown = 0;            // 自己判定双击用（系统双击消息不一定来）
+
+// 按 DPI 缩放（基线 144）
+static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 
 // ---------------- 诊断日志（追加写，启动时先清空） ----------------
 static void UiLogReset(void)
@@ -156,6 +181,9 @@ static void SampleCpu(void)
             g_cpu = (1.0 - (double)di / (double)dt) * 100.0;
             if (g_cpu < 0) g_cpu = 0;
             if (g_cpu > 100) g_cpu = 100;
+            // 3 秒时间常数的 EMA（1 秒采样 ⇒ 系数 1-e^(-1/3) ≈ 0.283）
+            if (g_cpuEma <= 0.0) g_cpuEma = g_cpu;
+            else g_cpuEma = g_cpuEma * 0.717 + g_cpu * 0.283;
         }
     }
     g_pIdle = i; g_pKern = k; g_pUser = u; g_hasPrev = true;
@@ -179,10 +207,32 @@ static void ReadSens(void)
         g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, SENS_MAP_NAME);
         if (g_map) g_sens = (SensData*)MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, sizeof(SensData));
     }
-    if (!g_sens) { g_tValid = false; g_fValid = false; return; }
+
+    DWORD now = GetTickCount();
+    if (!g_stampChangeAt) g_stampChangeAt = now;
+
+    if (!g_sens || g_sens->magic != SENS_MAGIC)
+    {
+        g_tValid = false; g_fValid = false;
+        if (now - g_stampChangeAt > 15000) g_sensStale = true;
+        return;
+    }
 
     SensData s = *g_sens;                 // 单次拷贝，避免撕裂
     if (s.magic != SENS_MAGIC) { g_tValid = false; g_fValid = false; return; }
+
+    if (s.stamp != g_stampSeen)            // reader 心跳：stamp 每秒 +1
+    {
+        if (g_sensStale) UiLog("sens back: stamp=%u\n", s.stamp);
+        g_stampSeen = s.stamp;
+        g_stampChangeAt = now;
+        g_sensStale = false;
+    }
+    else if (now - g_stampChangeAt > 15000 && !g_sensStale)
+    {
+        g_sensStale = true;
+        UiLog("sens stale: stamp=%u no update for 15s\n", s.stamp);
+    }
 
     g_tValid = (s.valid == 1 && s.tempC > 1.0 && s.tempC < 125.0);
     g_temp   = s.tempC;
@@ -190,13 +240,14 @@ static void ReadSens(void)
     g_freq   = s.freqMHz;
 }
 
-// ---------------- 形状（alpha 掩码，一次性） ----------------
+// ---------------- 形状（alpha 掩码，按当前 DPI 尺寸重建） ----------------
 static void BuildAlpha(void)
 {
     const int SS = 4;
-    for (int y = 0; y < WIN_H; y++)
+    int rad = PX(BASE_RAD);
+    for (int y = 0; y < g_h; y++)
     {
-        for (int x = 0; x < WIN_W; x++)
+        for (int x = 0; x < g_w; x++)
         {
             int cov = 0;
             for (int sy = 0; sy < SS; sy++)
@@ -206,24 +257,24 @@ static void BuildAlpha(void)
                     double px = x + (sx + 0.5) / SS;
                     double py = y + (sy + 0.5) / SS;
                     bool in = true;
-                    if (py >= WIN_H - RAD)
+                    if (py >= g_h - rad)
                     {
-                        double cy = WIN_H - RAD;
-                        if (px < RAD)
+                        double cy = g_h - rad;
+                        if (px < rad)
                         {
-                            double dx = px - RAD, dy = py - cy;
-                            if (dx * dx + dy * dy > (double)RAD * RAD) in = false;
+                            double dx = px - rad, dy = py - cy;
+                            if (dx * dx + dy * dy > (double)rad * rad) in = false;
                         }
-                        else if (px > WIN_W - RAD)
+                        else if (px > g_w - rad)
                         {
-                            double dx = px - (WIN_W - RAD), dy = py - cy;
-                            if (dx * dx + dy * dy > (double)RAD * RAD) in = false;
+                            double dx = px - (g_w - rad), dy = py - cy;
+                            if (dx * dx + dy * dy > (double)rad * rad) in = false;
                         }
                     }
                     if (in) cov++;
                 }
             }
-            g_alpha[y * WIN_W + x] = (BYTE)((cov * LAYER_ALPHA) / (SS * SS));
+            g_alpha[y * g_w + x] = (BYTE)((cov * LAYER_ALPHA) / (SS * SS));
         }
     }
 }
@@ -232,7 +283,8 @@ static void BuildAlpha(void)
 static void BuildBackground(void)
 {
     const int S = 4;
-    int bw = WIN_W * S, bh = WIN_H * S;
+    int bw = g_w * S, bh = g_h * S;
+    int rad = PX(BASE_RAD);
 
     HDC dc4 = CreateCompatibleDC(NULL);
     BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
@@ -267,7 +319,7 @@ static void BuildBackground(void)
     HPEN pen = CreatePen(PS_SOLID, S, COL_EDGE_LR);
     HGDIOBJ oldPen = SelectObject(dc4, pen);
     HGDIOBJ oldBr  = SelectObject(dc4, GetStockObject(HOLLOW_BRUSH));
-    RoundRect(dc4, S / 2, S / 2, bw - S / 2, bh - S / 2, RAD * 2 * S, RAD * 2 * S);
+    RoundRect(dc4, S / 2, S / 2, bw - S / 2, bh - S / 2, rad * 2 * S, rad * 2 * S);
 
     HBRUSH top = CreateSolidBrush(COL_EDGE_TOP);       // 顶部 1px 亮边（同时把上两角压成直角）
     RECT rt = { 0, 0, bw, S };
@@ -286,9 +338,9 @@ static void BuildBackground(void)
     // 4x → 1x
     unsigned char* s4 = (unsigned char*)bits4;
     unsigned char* d1 = (unsigned char*)g_bitsBg;
-    for (int y = 0; y < WIN_H; y++)
+    for (int y = 0; y < g_h; y++)
     {
-        for (int x = 0; x < WIN_W; x++)
+        for (int x = 0; x < g_w; x++)
         {
             int r = 0, g = 0, b = 0;
             for (int j = 0; j < S; j++)
@@ -297,7 +349,7 @@ static void BuildBackground(void)
                     unsigned char* p = s4 + ((size_t)(y * S + j) * bw + (x * S + i)) * 4;
                     b += p[0]; g += p[1]; r += p[2];
                 }
-            unsigned char* q = d1 + ((size_t)y * WIN_W + x) * 4;
+            unsigned char* q = d1 + ((size_t)y * g_w + x) * 4;
             q[0] = (unsigned char)(b / 16);
             q[1] = (unsigned char)(g / 16);
             q[2] = (unsigned char)(r / 16);
@@ -326,6 +378,15 @@ static void CreateValueFont(int pt10)
                          OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
 }
 
+static void CreateSubFont(void)
+{
+    if (g_fSub) { DeleteObject(g_fSub); g_fSub = NULL; }
+    int h = -MulDiv(90, g_dpi, 720);          // 9pt，比主数字矮一档
+    if (h > -6) h = -6;
+    g_fSub = CreateFontW(h, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
+}
+
 static void CreateLabelFont(int pt10)
 {
     if (g_fLbl) { DeleteObject(g_fLbl); g_fLbl = NULL; }
@@ -346,37 +407,45 @@ static void CreateButtonFont(void)
 static void Layout(void)
 {
     // 用“最宽可能值”占位，保证数字变化时位置不跳
-    static const wchar_t* TPL[3] = { L"100%", L"88.8/15.8G", L"88\u00B0C" };
-    int avail = WIN_W - 2 * PAD_X - GEAR_W - GEAR_GAP;
+    static const wchar_t* TPL[3] = { L"100%", L"100%", L"88\u00B0C" };
+    static const wchar_t* TPL_SUB = L"/15.8G free";
+    int padX = PX(BASE_PAD_X), capPad = PX(BASE_CAP_PAD), lblGap = PX(BASE_LBL_GAP);
+    int gearW = PX(BASE_GEAR_W), gearH = PX(BASE_GEAR_H), gearGap = PX(BASE_GEAR_GAP);
+    int avail = g_w - 2 * padX - gearW - gearGap;
 
     CreateLabelFont(85);                              // 标签固定 8.5pt，不随数值缩放
+    CreateSubFont();
     CreateButtonFont();
     SelectObject(g_dcFrame, g_fLbl);
     for (int i = 0; i < 3; i++) g_lblW[i] = TextW(g_dcFrame, g_lbl[i]);
+    SelectObject(g_dcFrame, g_fSub);
+    g_subW = TextW(g_dcFrame, TPL_SUB) + 2;
 
     int sumItems = 0;
-    for (g_pt10 = 130; g_pt10 >= 100; g_pt10 -= 5)   // 13pt 起往下试（48 高装得下 13pt）
+    for (g_pt10 = 130; g_pt10 >= 95; g_pt10 -= 5)     // 13pt 起往下试（48 高装得下 12~13pt）
     {
         CreateValueFont(g_pt10);
         SelectObject(g_dcFrame, g_fVal);
         sumItems = 0;
         for (int i = 0; i < 3; i++)
         {
-            g_valW[i] = TextW(g_dcFrame, TPL[i]) + 2;
-            int w = g_lblW[i] + LBL_GAP + g_valW[i];
-            if (g_gauge[i]) w += 2 * CAP_PAD;
+            int wv = TextW(g_dcFrame, TPL[i]) + 2;
+            if (i == 1) wv += g_subW;                 // MEM 多一段“/4.2G free”
+            g_valW[i] = wv;
+            int w = g_lblW[i] + lblGap + wv;
+            if (g_gauge[i]) w += 2 * capPad;
             g_boxW[i] = w;
             sumItems += w;
         }
-        if (sumItems + 2 * 28 <= avail) break;   // 宁可字号小半档，也要留出 28px 的间隔
+        if (sumItems + 2 * PX(28) <= avail) break;    // 宁可字号小半档，也要留出 28px 的间隔
     }
 
     int gap = (avail - sumItems) / 2;                 // 剩余宽度均分给两个间隔
-    if (gap < 20) gap = 20;
-    if (gap > 46) gap = 46;
+    if (gap < PX(20)) gap = PX(20);
+    if (gap > PX(46)) gap = PX(46);
 
-    int x = PAD_X + (avail - (sumItems + 2 * gap)) / 2;
-    if (x < PAD_X) x = PAD_X;
+    int x = padX + (avail - (sumItems + 2 * gap)) / 2;
+    if (x < padX) x = padX;
     for (int i = 0; i < 3; i++)
     {
         g_boxX[i] = x;
@@ -384,41 +453,33 @@ static void Layout(void)
         if (i < 2) x += gap;
     }
 
-    g_gearRect.left   = WIN_W - PAD_X - GEAR_W;
-    g_gearRect.top    = (WIN_H - GEAR_H) / 2;
-    g_gearRect.right  = WIN_W - PAD_X;
-    g_gearRect.bottom = g_gearRect.top + GEAR_H;
+    g_gearRect.left   = g_w - padX - gearW;
+    g_gearRect.top    = (g_h - gearH) / 2;
+    g_gearRect.right  = g_w - padX;
+    g_gearRect.bottom = g_gearRect.top + gearH;
 
-    UiLog("layout: font=%d.%dpt box=%d,%d,%d gap=%d gear=%d..%d,%d..%d avail=%d\n",
-          g_pt10 / 10, g_pt10 % 10, g_boxW[0], g_boxW[1], g_boxW[2],
+    UiLog("layout: dpi=%d font=%d.%dpt size=%dx%d box=%d,%d,%d gap=%d gear=%d..%d,%d..%d avail=%d\n",
+          g_dpi, g_pt10 / 10, g_pt10 % 10, g_w, g_h,
+          g_boxW[0], g_boxW[1], g_boxW[2],
           gap, g_gearRect.left, g_gearRect.right, g_gearRect.top, g_gearRect.bottom, avail);
 }
 
 // ---------------- 绘制 ----------------
-static void DrawTextIn(HDC dc, int x, int w, const wchar_t* s, COLORREF c)
-{
-    SelectObject(dc, g_fVal);
-    SetTextColor(dc, c);
-    SetBkMode(dc, TRANSPARENT);
-    RECT r = { x, 0, x + w, WIN_H };
-    DrawTextW(dc, s, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-}
-
 static void DrawLabel(HDC dc, int x, const wchar_t* s)
 {
     SelectObject(dc, g_fLbl);
     SetTextColor(dc, COL_MUTED);
     SetBkMode(dc, TRANSPARENT);
-    RECT r = { x, 0, x + 60, WIN_H };
+    RECT r = { x, 0, x + PX(60), g_h };
     DrawTextW(dc, s, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
-static void DrawValueRight(HDC dc, int right, const wchar_t* s, COLORREF c)
+static void DrawRight(HDC dc, HFONT f, int right, const wchar_t* s, COLORREF c)
 {
-    SelectObject(dc, g_fVal);
+    if (f) SelectObject(dc, f);
     SetTextColor(dc, c);
     SetBkMode(dc, TRANSPARENT);
-    RECT r = { right - 260, 0, right, WIN_H };
+    RECT r = { right - PX(280), 0, right, g_h };
     DrawTextW(dc, s, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
@@ -435,7 +496,8 @@ static COLORREF MixCol(COLORREF from, COLORREF to, double a)
 
 static void DrawPillButton(HDC dc)
 {
-    int x = g_gearRect.left, y = g_gearRect.top, w = GEAR_W, h = GEAR_H;
+    int x = g_gearRect.left, y = g_gearRect.top;
+    int w = g_gearRect.right - g_gearRect.left, h = g_gearRect.bottom - g_gearRect.top;
 
     double glow = g_hoverA;
     if (g_flash && (GetTickCount() - g_flashStart) < 700) glow = 1.0;
@@ -459,7 +521,7 @@ static void DrawPillButton(HDC dc)
     double barA = 1.0 - g_hoverA;
     if (barA > 0.02)
     {
-        int bw = 3, bh = 14, gapt = 4;
+        int bw = PX(3), bh = PX(14), gapt = PX(4);
         int total = 3 * bw + 2 * gapt;
         int bx = x + (w - total) / 2;
         int by = y + (h - bh) / 2;
@@ -498,6 +560,7 @@ static void BlendCapsule(COLORREF col, int alpha, int x0, int y0, int w, int h, 
     double cy = y0 + (h - 1) / 2.0;
     double fillX = x0 + prog * w;
     int cr = GetRValue(col), cg = GetGValue(col), cb = GetBValue(col);
+    int soft = PX(12);
 
     for (int y = y0; y < y0 + h; y++)
     {
@@ -516,8 +579,8 @@ static void BlendCapsule(COLORREF col, int alpha, int x0, int y0, int w, int h, 
             if (!cov) continue;
             double a = (double)alpha * cov / 4.0 / 255.0;
             double edge = fillX - x;                 // 前沿做 12px 柔化，避免一刀切的硬边
-            if (edge < 12.0) a *= (edge < 0 ? 0 : edge / 12.0);
-            unsigned char* p = bits + ((size_t)y * WIN_W + x) * 4;
+            if (edge < (double)soft) a *= (edge < 0 ? 0 : edge / (double)soft);
+            unsigned char* p = bits + ((size_t)y * g_w + x) * 4;
             p[0] = (unsigned char)(p[0] * (1 - a) + cb * a);
             p[1] = (unsigned char)(p[1] * (1 - a) + cg * a);
             p[2] = (unsigned char)(p[2] * (1 - a) + cr * a);
@@ -528,7 +591,7 @@ static void BlendCapsule(COLORREF col, int alpha, int x0, int y0, int w, int h, 
 static void Premultiply(void)
 {
     unsigned char* p = (unsigned char*)g_bitsFrame;
-    for (int i = 0; i < WIN_W * WIN_H; i++)
+    for (int i = 0; i < g_w * g_h; i++)
     {
         int a = g_alpha[i];
         if (a == 0) { p[0] = p[1] = p[2] = p[3] = 0; }
@@ -545,21 +608,23 @@ static void Premultiply(void)
 
 static void DrawFrame(void)
 {
-    BitBlt(g_dcFrame, 0, 0, WIN_W, WIN_H, g_dcBg, 0, 0, SRCCOPY);
+    BitBlt(g_dcFrame, 0, 0, g_w, g_h, g_dcBg, 0, 0, SRCCOPY);
 
-    int cy0 = (WIN_H - CAP_H) / 2;
+    int cy0 = (g_h - PX(BASE_CAP_H)) / 2;
+    int capH = PX(BASE_CAP_H);
+    int capPad = PX(BASE_CAP_PAD);
 
     // 1) 两个胶囊的底框 + 填充（填充更淡，别再压住文字）
     for (int i = 0; i < 2; i++)
     {
         COLORREF col = (i == 0) ? COL_CPU : COL_MEM;
-        BlendCapsule(col, 62, g_boxX[i], cy0, g_boxW[i], CAP_H, g_ratio[i]);
+        BlendCapsule(col, 62, g_boxX[i], cy0, g_boxW[i], capH, g_ratio[i]);
 
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(64, 70, 84));
         HGDIOBJ op = SelectObject(g_dcFrame, pen);
         HGDIOBJ ob = SelectObject(g_dcFrame, GetStockObject(HOLLOW_BRUSH));
-        RoundRect(g_dcFrame, g_boxX[i], cy0, g_boxX[i] + g_boxW[i], cy0 + CAP_H,
-                  CAP_H - 1, CAP_H - 1);
+        RoundRect(g_dcFrame, g_boxX[i], cy0, g_boxX[i] + g_boxW[i], cy0 + capH,
+                  capH - 1, capH - 1);
         SelectObject(g_dcFrame, op); SelectObject(g_dcFrame, ob);
         DeleteObject(pen);
     }
@@ -567,15 +632,25 @@ static void DrawFrame(void)
     // 2) 标签 / 数值（图标已去掉，文字直接贴胶囊内沿）
     for (int i = 0; i < 3; i++)
     {
-        int x = g_boxX[i] + (g_gauge[i] ? CAP_PAD : 0);
+        int x = g_boxX[i] + (g_gauge[i] ? capPad : 0);
         DrawLabel(g_dcFrame, x, g_lbl[i]);
 
-        int right = g_boxX[i] + g_boxW[i] - (g_gauge[i] ? CAP_PAD : 0);
-        COLORREF c = COL_CPU;
-        const wchar_t* s = g_sCpu;
-        if (i == 1) { c = COL_MEM; s = g_sMem; }
-        if (i == 2) { c = g_tValid ? COL_TEMP : COL_MUTED; s = g_sTemp; }
-        DrawValueRight(g_dcFrame, right, s, c);
+        int right = g_boxX[i] + g_boxW[i] - (g_gauge[i] ? capPad : 0);
+        if (i == 0)
+        {
+            DrawRight(g_dcFrame, g_fVal, right, g_sCpu, COL_CPU);
+        }
+        else if (i == 1)
+        {
+            // “74%” 大字给结论，“/4.2G free” 小字给余量
+            DrawRight(g_dcFrame, g_fSub, right, g_sMemSub, COL_MEM_SUB);
+            DrawRight(g_dcFrame, g_fVal, right - g_subW - PX(2), g_sMemPct, COL_MEM);
+        }
+        else
+        {
+            COLORREF c = g_tValid ? COL_TEMP : (g_sensStale ? COL_DEAD : COL_MUTED);
+            DrawRight(g_dcFrame, g_fVal, right, g_sTemp, c);
+        }
     }
 
     // 3) 右端长药丸
@@ -587,7 +662,7 @@ static void DrawFrame(void)
 static void PushLayer(void)
 {
     POINT pt = { g_posX, 0 };
-    SIZE  sz = { WIN_W, WIN_H };
+    SIZE  sz = { g_w, g_h };
     POINT src = { 0, 0 };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
     UpdateLayeredWindow(g_note, g_dcScreen, &pt, &sz, g_dcFrame, &src, 0, &bf, ULW_ALPHA);
@@ -599,12 +674,16 @@ static void Refresh(void)
     SampleMem();
     ReadSens();
 
-    swprintf_s(g_sCpu, 16, L"%.0f%%", g_cpu);
-    swprintf_s(g_sMem, 24, L"%.1f/%.1fG", g_memUsed, g_memTotal);
+    swprintf_s(g_sCpu, 16, L"%.0f%%", g_cpuEma);
+    double freeG = g_memTotal - g_memUsed;
+    if (freeG < 0) freeG = 0;
+    double pct = (g_memTotal > 0) ? (g_memUsed / g_memTotal * 100.0) : 0.0;
+    swprintf_s(g_sMemPct, 8, L"%.0f%%", pct);
+    swprintf_s(g_sMemSub, 24, L"/%.1fG free", freeG);
     if (g_tValid) swprintf_s(g_sTemp, 16, L"%.0f\u00B0C", g_temp);
-    else          wcscpy_s(g_sTemp, 16, L"--");
+    else          wcscpy_s(g_sTemp, 16, g_sensStale ? L"off" : L"--");
 
-    double t0 = g_cpu / 100.0;
+    double t0 = g_cpuEma / 100.0;
     double t1 = (g_memTotal > 0) ? (g_memUsed / g_memTotal) : 0.0;
     if (t0 < 0) t0 = 0; if (t0 > 1) t0 = 1;
     if (t1 < 0) t1 = 0; if (t1 > 1) t1 = 1;
@@ -658,6 +737,57 @@ static void AnimHover(void)
 }
 
 static void StartVisual(void) { SetTimer(g_note, 3, 20, NULL); }
+
+// ---------------- 全屏检测（前台全屏就自动藏起来） ----------------
+static bool IsFullscreenForeground(void)
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == g_note || fg == g_msg) return false;
+
+    wchar_t cls[64] = { 0 };
+    GetClassNameW(fg, cls, 64);
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd"))
+        return false;                                   // 桌面的几个壳窗口不算
+
+    // 独占全屏游戏 / 演示模式：系统自己就有明确状态
+    QUERY_USER_NOTIFICATION_STATE q = QUNS_ACCEPTS_NOTIFICATIONS;
+    if (SUCCEEDED(SHQueryUserNotificationState(&q)))
+        if (q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE) return true;
+
+    // 无边框全屏（浏览器 F11、播放器、视频）：铺满显示器 + 没有标题栏 + 不是“最大化”
+    RECT wr; if (!GetWindowRect(fg, &wr)) return false;
+    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    RECT mr = mi.rcMonitor;
+    const int tol = 2;
+    if (wr.left > mr.left + tol || wr.top > mr.top + tol ||
+        wr.right < mr.right - tol || wr.bottom < mr.bottom - tol) return false;
+
+    if (IsZoomed(fg)) return false;                     // 普通最大化窗口不算全屏
+    LONG style = GetWindowLongW(fg, GWL_STYLE);
+    if (style & WS_CAPTION) return false;
+    return true;
+}
+
+static void ToggleVisible(void)
+{
+    if (g_visible && !g_autoHidden)
+    {
+        ShowWindow(g_note, SW_HIDE);
+        KillTimer(g_note, 1);
+        g_visible = false;
+    }
+    else
+    {
+        g_visible = true;
+        g_autoHidden = false;
+        ShowWindow(g_note, SW_SHOWNOACTIVATE);
+        SetWindowPos(g_note, HWND_TOPMOST, g_posX, 0, g_w, g_h,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetTimer(g_note, 1, 1000, NULL);
+        Refresh();
+    }
+}
 
 // ---------------- 托盘 ----------------
 static HICON MakeTrayIcon(void)
@@ -773,25 +903,6 @@ static void TrayHintOnce(void)
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
 }
 
-static void ToggleVisible(void)
-{
-    if (g_visible)
-    {
-        ShowWindow(g_note, SW_HIDE);
-        KillTimer(g_note, 1);
-        g_visible = false;
-    }
-    else
-    {
-        ShowWindow(g_note, SW_SHOWNOACTIVATE);
-        SetWindowPos(g_note, HWND_TOPMOST, g_posX, 0, WIN_W, WIN_H,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(g_note, 1, 1000, NULL);
-        g_visible = true;
-        Refresh();
-    }
-}
-
 // 任务二接入：用 ShellExecuteW 拉起 Optimize.ps1 -Safe
 // 控制台以 SW_HIDE 启动 —— 否则黑框会盖在脚本最后弹出的汇总框上面
 static void DoOptimize(void)
@@ -825,7 +936,7 @@ static void DoOptimize(void)
 static void ShowTrayMenu(void)
 {
     HMENU mu = CreatePopupMenu();
-    AppendMenuW(mu, MF_STRING, ID_M_SHOW, g_visible ? L"隐藏" : L"显示");
+    AppendMenuW(mu, MF_STRING, ID_M_SHOW, (g_visible && !g_autoHidden) ? L"隐藏" : L"显示");
     AppendMenuW(mu, MF_STRING, ID_M_OPT,  L"优化");
     AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mu, MF_STRING, ID_M_QUIT, L"退出");
@@ -845,7 +956,7 @@ static void ShowTrayMenu(void)
     case ID_M_QUIT:
         UiLog("quit by menu\n");
         UnregisterHotKey(g_msg, ID_HOTKEY);
-    UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
+        UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         DestroyWindow(g_note);
         PostQuitMessage(0);
@@ -855,6 +966,48 @@ static void ShowTrayMenu(void)
 
 // 右端药丸不再弹菜单：双击直接跑优化，所以这里不需要 ShowGearMenu。
 // 显示/隐藏、退出 仍在托盘菜单（左右键同一个）与 Win+Alt+K 上。
+
+// 按 DPI 重建一切：尺寸、位图、alpha 掩码、背景、字体、排版、窗口位置。
+// 启动时和收到 WM_DPICHANGED 时都走这里（启动时窗口还没建，prc 传 NULL）。
+static void ApplyDpi(int ndpi, const RECT* prc)
+{
+    if (ndpi < 96) ndpi = 96;
+    g_dpi = ndpi;
+    g_w = PX(BASE_W); g_h = PX(BASE_H);
+    if (g_w > MAX_W) g_w = MAX_W;
+    if (g_h > MAX_H) g_h = MAX_H;
+
+    if (g_bmBg) { DeleteObject(g_bmBg); g_bmBg = NULL; }
+    if (g_bmFrame) { DeleteObject(g_bmFrame); g_bmFrame = NULL; }
+    {
+        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = g_w;
+        bi.bmiHeader.biHeight = -g_h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_bmBg = CreateDIBSection(g_dcBg, &bi, DIB_RGB_COLORS, &g_bitsBg, NULL, 0);
+        g_bmFrame = CreateDIBSection(g_dcFrame, &bi, DIB_RGB_COLORS, &g_bitsFrame, NULL, 0);
+        if (g_bmBg) SelectObject(g_dcBg, g_bmBg);
+        if (g_bmFrame) SelectObject(g_dcFrame, g_bmFrame);
+    }
+
+    BuildAlpha();
+    BuildBackground();
+    Layout();
+
+    int monW = prc ? (prc->right - prc->left) : GetSystemMetrics(SM_CXSCREEN);
+    int monX = prc ? prc->left : 0;
+    g_posX = monX + (monW - g_w) / 2;
+
+    if (g_note)
+    {
+        SetWindowPos(g_note, HWND_TOPMOST, g_posX, 0, g_w, g_h, SWP_NOACTIVATE);
+        Refresh();
+    }
+    UiLog("apply dpi: dpi=%d size=%dx%d posX=%d\n", g_dpi, g_w, g_h, g_posX);
+}
 
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -922,19 +1075,45 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 1)
         {
-            Refresh();
-            static int n = 0;
-            if (++n % 10 == 0)               // 每 10 秒重申置顶，防止被别的置顶窗口压住
-                SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            // 前台全屏就藏起来，退出全屏再回来（只在可见时判断）
+            bool fs = IsFullscreenForeground();
+            if (fs && g_visible && !g_autoHidden)
+            {
+                ShowWindow(h, SW_HIDE);
+                g_autoHidden = true;
+                UiLog("auto hide: fullscreen\n");
+            }
+            else if (!fs && g_autoHidden)
+            {
+                g_autoHidden = false;
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                SetWindowPos(h, HWND_TOPMOST, g_posX, 0, g_w, g_h,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                UiLog("auto show: fullscreen exit\n");
+            }
+
+            if (!g_autoHidden)
+            {
+                Refresh();
+                static int n = 0;
+                if (++n % 10 == 0)               // 每 10 秒重申置顶，防止被别的置顶窗口压住
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
         }
         else if (w == 2) AnimStep();
         else if (w == 3) AnimHover();
         return 0;
     case WM_DISPLAYCHANGE:
-        g_posX = (GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2;
-        SetWindowPos(h, HWND_TOPMOST, g_posX, 0, WIN_W, WIN_H, SWP_NOACTIVATE);
+        g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;
+        SetWindowPos(h, HWND_TOPMOST, g_posX, 0, g_w, g_h, SWP_NOACTIVATE);
         return 0;
+    case WM_DPICHANGED:
+        {
+            // 全套尺寸/位图/字体/排版按新 DPI 重建，位置用系统建议的矩形算
+            ApplyDpi((int)LOWORD(w), (const RECT*)l);
+            return 0;
+        }
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -964,7 +1143,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_M_QUIT:
             UiLog("quit by tray\n");
             UnregisterHotKey(g_msg, ID_HOTKEY);
-    UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
+            UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
             Shell_NotifyIconW(NIM_DELETE, &g_nid);
             DestroyWindow(g_note);
             PostQuitMessage(0);
@@ -992,30 +1171,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     { HDC dc = GetDC(NULL); if (dc) { g_dpi = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL, dc); } }
     if (g_dpi < 96) g_dpi = 96;
 
+    // 调试口：NOTCHMON_FORCE_DPI=96/192 让条按指定 DPI 构建（验证缩放用，正常运行不会设置）
+    {
+        wchar_t buf[16];
+        DWORD n = GetEnvironmentVariableW(L"NOTCHMON_FORCE_DPI", buf, 16);
+        if (n > 0 && n < 16)
+        {
+            int v = (int)wcstol(buf, NULL, 10);
+            if (v >= 96 && v <= 288) g_dpi = v;
+        }
+    }
+
     UiLogReset();
 
     // 位图与 DC 全部预建
     g_dcScreen = GetDC(NULL);
     g_dcBg = CreateCompatibleDC(g_dcScreen);
     g_dcFrame = CreateCompatibleDC(g_dcScreen);
-    {
-        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
-        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = WIN_W;
-        bi.bmiHeader.biHeight = -WIN_H;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        g_bmBg = CreateDIBSection(g_dcBg, &bi, DIB_RGB_COLORS, &g_bitsBg, NULL, 0);
-        g_bmFrame = CreateDIBSection(g_dcFrame, &bi, DIB_RGB_COLORS, &g_bitsFrame, NULL, 0);
-        if (g_bmBg) SelectObject(g_dcBg, g_bmBg);
-        if (g_bmFrame) SelectObject(g_dcFrame, g_bmFrame);
-    }
     g_brSep = CreateSolidBrush(COL_SEP);
 
-    BuildAlpha();
-    BuildBackground();
-    Layout();
+    ApplyDpi(g_dpi, NULL);      // 位图 / alpha 掩码 / 背景 / 字体 / 排版 / 初始位置
 
     SampleCpu(); SampleMem(); ReadSens();
 
@@ -1034,12 +1209,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     g_msg = CreateWindowExW(0, CLS_MSG, L"MiniMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 
-    g_posX = (GetSystemMetrics(SM_CXSCREEN) - WIN_W) / 2;
+    g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;
 
     g_note = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
                              WS_EX_NOACTIVATE,
                              CLS_NOTE, L"MiniMon", WS_POPUP,
-                             g_posX, 0, WIN_W, WIN_H, NULL, NULL, inst, NULL);
+                             g_posX, 0, g_w, g_h, NULL, NULL, inst, NULL);
 
     Refresh();
     ShowWindow(g_note, SW_SHOWNOACTIVATE);
@@ -1067,8 +1242,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         RegisterHotKey(g_msg, ID_HOTKEY_OPT, MOD_WIN | MOD_ALT, 'P');
     }
 
-    UiLog("start: dpi=%d posX=%d size=%dx%d alpha=%d hotkey=%d(vk=%c) err=%d optkey=%c\n",
-          g_dpi, g_posX, WIN_W, WIN_H, (int)LAYER_ALPHA, hkWhich, (char)hkVk, hkErr, (char)hkOptVk);
+    UiLog("start: v4 dpi=%d posX=%d size=%dx%d alpha=%d hotkey=%d(vk=%c) err=%d optkey=%c\n",
+          g_dpi, g_posX, g_w, g_h, (int)LAYER_ALPHA, hkWhich, (char)hkVk, hkErr, (char)hkOptVk);
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
@@ -1083,6 +1258,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_icon) DestroyIcon(g_icon);
     if (g_brSep) DeleteObject(g_brSep);
     if (g_fVal) DeleteObject(g_fVal);
+    if (g_fSub) DeleteObject(g_fSub);
     if (g_fLbl) DeleteObject(g_fLbl);
     if (g_fBtn) DeleteObject(g_fBtn);
     if (g_bmBg) DeleteObject(g_bmBg);

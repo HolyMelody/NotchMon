@@ -411,19 +411,21 @@ static HICON MakeTrayIcon(void)
     FillRect(dc, &all, bgb);
     DeleteObject(bgb);
 
-    HBRUSH barTop = CreateSolidBrush(COL_EDGE_TOP);
-    RECT rt = { 1, 1, N - 1, 4 };
-    FillRect(dc, &rt, barTop);
-    DeleteObject(barTop);
+    // 16px 的图标放在深色任务栏上，原来的“深底+3 根发丝线”等于隐形。
+    // 改成浅色芯片底 + 3 根 3px 粗彩条：深浅对比强，缩到 16px 也认得出来。
+    HBRUSH plate = CreateSolidBrush(RGB(228, 236, 247));
+    RECT rp = { 1, 1, N - 1, N - 1 };
+    FillRect(dc, &rp, plate);
+    DeleteObject(plate);
 
     HBRUSH b1 = CreateSolidBrush(COL_MEM);
-    RECT r1 = { 2, 6, 5, N - 3 };
+    RECT r1 = { 3, 4, 6, N - 4 };
     FillRect(dc, &r1, b1); DeleteObject(b1);
     HBRUSH b2 = CreateSolidBrush(COL_FREQ);
-    RECT r2 = { 6, 9, 9, N - 3 };
+    RECT r2 = { 7, 4, 10, N - 4 };
     FillRect(dc, &r2, b2); DeleteObject(b2);
     HBRUSH b3 = CreateSolidBrush(COL_TEMP);
-    RECT r3 = { 10, 7, 13, N - 3 };
+    RECT r3 = { 11, 4, 14, N - 4 };
     FillRect(dc, &r3, b3); DeleteObject(b3);
 
     // alpha：圆角 4px 的方底，四边各留 0.5px 抗锯齿
@@ -475,6 +477,30 @@ static void TrayAdd(void)
     wcscpy_s(g_nid.szTip, L"MiniMon 顶部监控条");
     BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_nid);
     UiLog("tray add=%d\n", (int)ok);
+}
+
+// 托盘图标注册是成功的（tray add=1、GetRect 也拿得到矩形），但任务栏那块被别的
+// 监控小挂件（CPU/RAM 胶囊）盖住，肉眼经常认不出来。所以启动时弹一次气泡，把三个入口写清楚。
+// 嫌烦的话删掉 WinMain 里那一行 TrayHintOnce() 即可。
+static void TrayHintOnce(void)
+{
+    NOTIFYICONIDENTIFIER ni;
+    ZeroMemory(&ni, sizeof(ni));
+    ni.cbSize = sizeof(ni);
+    ni.hWnd = g_msg;
+    ni.uID = ID_TRAY;
+    RECT r;
+    HRESULT hr = Shell_NotifyIconGetRect(&ni, &r);
+    UiLog("tray rect hr=0x%08X %d,%d %dx%d\n", (unsigned)hr, (int)r.left, (int)r.top,
+          (int)(r.right - r.left), (int)(r.bottom - r.top));
+
+    g_nid.uFlags |= NIF_INFO;
+    g_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    wcscpy_s(g_nid.szInfoTitle, L"NotchMon 已启动");
+    wcscpy_s(g_nid.szInfo, L"入口：任务栏通知区那个带三根彩条的小方块，左键/右键都弹同一个菜单。找不到就按 Win+Alt+O 直接优化，或双击桌面“一键优化.bat”。");
+    BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    UiLog("tray hint=%d\n", (int)ok);
+    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
 }
 
 static void ToggleVisible(void)
@@ -696,6 +722,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     g_icon = MakeTrayIcon();
     TrayAdd();
+    TrayHintOnce();
 
     // 主键 Win+Alt+M；被占用（1409 ERROR_HOTKEY_ALREADY_REGISTERED）则降级 Win+Alt+K
     int hkVk = 'M', hkWhich = 0, hkErr = 0;

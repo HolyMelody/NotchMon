@@ -843,7 +843,13 @@ static bool IsFullscreenForeground(void)
     // 独占全屏游戏 / 演示模式：系统自己就有明确状态
     QUERY_USER_NOTIFICATION_STATE q = QUNS_ACCEPTS_NOTIFICATIONS;
     if (SUCCEEDED(SHQueryUserNotificationState(&q)))
+    {
         if (q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE) return true;
+        // 锁屏 / 熄屏时 q == QUNS_NOT_PRESENT，此时前台是满屏的「Windows 默认锁屏界面」
+        // （CoreWindow 无标题栏、还铺满屏，会被下面的几何判据误判成全屏）。
+        // 这种状态下条子本来就没人看，但绝不能把它记账成“全屏隐藏”，否则解锁那一下要等下一拍才回来。
+        if (q == QUNS_NOT_PRESENT) return false;
+    }
 
     // 无边框全屏（浏览器 F11、播放器、视频）：铺满显示器 + 没有标题栏 + 不是“最大化”
     RECT wr; if (!GetWindowRect(fg, &wr)) return false;

@@ -1,0 +1,144 @@
+// MiniMonSens —— 温度采集进程（以最高权限运行：计划任务或一次 UAC）
+// 读 PawnIO + IntelMSR.bin，把温度写进共享内存 Local\MiniMonSens_v1
+// 只读 MSR，不写任何寄存器
+// 编译：g++ -O2 -s -mwindows -municode -o MiniMonSens.exe MiniMonSens.cpp
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+
+#define SENS_MAP_NAME L"Local\\MiniMonSens_v1"
+struct SensData
+{
+    double   tempC;
+    uint32_t valid;
+    uint32_t stagnant;
+    uint32_t stamp;
+    uint32_t reserved;
+};
+
+typedef long (__stdcall *fn_open)(HANDLE*);
+typedef long (__stdcall *fn_load)(HANDLE, const unsigned char*, size_t);
+typedef long (__stdcall *fn_exec)(HANDLE, const char*, const uint64_t*, size_t, uint64_t*, size_t, size_t*);
+typedef long (__stdcall *fn_close)(HANDLE);
+
+static fn_open  p_open = NULL;
+static fn_load  p_load = NULL;
+static fn_exec  p_exec = NULL;
+static fn_close p_close = NULL;
+
+static SensData*   g_sens = NULL;
+static HANDLE      g_h = NULL;
+static unsigned    g_tjmax = 0;
+
+static bool ReadMsr(uint64_t msr, uint64_t* val)
+{
+    size_t ret = 0;
+    uint64_t in[1] = { msr };
+    uint64_t out[1] = { 0 };
+    long rc = p_exec(g_h, "ioctl_read_msr", in, 1, out, 1, &ret);
+    if (rc >= 0 && ret == 1) { *val = out[0]; return true; }
+    return false;
+}
+
+// 让 exe 目录里的 IntelMSR.bin 被找到
+static bool LoadBlob(const wchar_t* exeDir)
+{
+    wchar_t path[MAX_PATH];
+    swprintf_s(path, MAX_PATH, L"%s\\IntelMSR.bin", exeDir);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD sz = GetFileSize(f, NULL);
+    unsigned char* blob = (unsigned char*)malloc(sz);
+    DWORD rd = 0;
+    ReadFile(f, blob, sz, &rd, NULL);
+    CloseHandle(f);
+    long rc = p_load(g_h, blob, sz);
+    free(blob);
+    return rc >= 0;
+}
+
+static double CpuPct(void)
+{
+    static ULONG64 pi = 0, pk = 0, pu = 0;
+    static bool has = false;
+    ULONG64 i = 0, k = 0, u = 0;
+    GetSystemTimes((FILETIME*)&i, (FILETIME*)&k, (FILETIME*)&u);
+    double pct = 0;
+    if (has)
+    {
+        ULONG64 di = i - pi, dk = k - pk, du = u - pu;
+        ULONG64 dt = dk + du;
+        if (dt > 0) pct = (1.0 - (double)di / (double)dt) * 100.0;
+    }
+    pi = i; pk = k; pu = u; has = true;
+    return pct;
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
+{
+    // 找自己的目录
+    wchar_t exePath[MAX_PATH];
+    GetModuleFileNameW(NULL, exePath, MAX_PATH);
+    wchar_t* slash = wcsrchr(exePath, L'\\');
+    if (slash) *slash = 0;
+
+    // 共享内存（先建，让 UI 能立刻看到“等待”状态）
+    HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(SensData), SENS_MAP_NAME);
+    if (!map) return 1;
+    g_sens = (SensData*)MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SensData));
+    if (!g_sens) return 1;
+    ZeroMemory(g_sens, sizeof(SensData));
+
+    HMODULE lib = LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll");
+    if (!lib) { g_sens->valid = 0; return 2; }
+    p_open  = (fn_open)GetProcAddress(lib, "pawnio_open");
+    p_load  = (fn_load)GetProcAddress(lib, "pawnio_load");
+    p_exec  = (fn_exec)GetProcAddress(lib, "pawnio_execute");
+    p_close = (fn_close)GetProcAddress(lib, "pawnio_close");
+
+    if (p_open && p_load && p_exec)
+    {
+        if (p_open(&g_h) >= 0 && LoadBlob(exePath))
+        {
+            uint64_t v = 0;
+            if (ReadMsr(0x1A2, &v)) g_tjmax = (unsigned)((v >> 16) & 0xFF);
+        }
+    }
+
+    uint32_t tick = 0;
+    double lastTemp = -999; uint32_t sameCount = 0; double hotSince = -1;
+    while (1)
+    {
+        uint64_t therm = 0;
+        bool ok = (g_h && g_tjmax > 0 && g_tjmax < 130 && ReadMsr(0x1B1, &therm));
+        if (ok)
+        {
+            unsigned off = (unsigned)((therm >> 16) & 0x7F);
+            double t = (double)g_tjmax - (double)off;
+            g_sens->tempC = t;
+            g_sens->valid = 1;
+
+            // 假值判定：CPU 高负载持续 60 秒、温度却一动不动
+            if (fabs(t - lastTemp) < 0.01) sameCount++; else sameCount = 0;
+            lastTemp = t;
+            double cpu = CpuPct();
+            if (cpu >= 70.0)
+            {
+                if (hotSince < 0) hotSince = (double)GetTickCount64();
+                else if ((double)GetTickCount64() - hotSince > 60000.0 && sameCount > 55) g_sens->stagnant = 1;
+            }
+            else { hotSince = -1; if (g_sens->stagnant == 0) sameCount = 0; }
+        }
+        else
+        {
+            g_sens->valid = 0;
+            g_sens->stagnant = 0;
+        }
+        g_sens->stamp = ++tick;
+        Sleep(1000);
+    }
+
+    if (p_close && g_h) p_close(g_h);
+    return 0;
+}

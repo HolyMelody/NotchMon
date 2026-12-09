@@ -1,0 +1,435 @@
+﻿<#
+  Optimize.ps1 —— NotchMon 一键优化
+  用法：
+    Optimize.ps1               等价 -Safe（零数据风险，默认）
+    Optimize.ps1 -Safe         结束空闲 node / 重启 audiodg 的 AudioSrv / 重启 WinShun / 退出 Altair
+    Optimize.ps1 -Aggressive   在 -Safe 基础上重启 explorer、结束 ImeService（执行前弹确认）
+    Optimize.ps1 -Full         在 -Aggressive 基础上，额外统计豆包 / WorkBuddy 占用（只提示不执行）
+
+  内部参数 -ServiceStep / -ResultFile 只给"提权重入"用，请不要手工传。
+  幂等：重复执行不会重复动手（同一动作 10 分钟内不重做），单步失败不中断后续。
+  日志：D:\Wu\NotchMon\optimize.log
+#>
+param(
+    [switch]$Safe,
+    [switch]$Aggressive,
+    [switch]$Full,
+    [string]$ServiceStep = '',
+    [string]$ResultFile  = ''
+)
+
+$ErrorActionPreference = 'Continue'
+
+$Root      = 'D:\Wu\NotchMon'
+$LogPath   = Join-Path $Root 'optimize.log'
+$StatePath = Join-Path $Root '.optstate.json'
+$COOLDOWN  = 600          # 秒；同一动作 10 分钟内不重复，保证连点两次不折腾
+
+$script:rec   = @()
+$script:notes = @()
+
+# ---------------- 基础 ----------------
+function LogLine([string]$s) {
+    $line = ('{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $s)
+    Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+
+function Say([string]$s) { Write-Host $s }
+
+function MBOf($bytes) {
+    if (-not $bytes) { return 0.0 }
+    return [math]::Round(([double]$bytes / 1MB), 1)
+}
+
+function PMOf([string]$name) {      # 同名多进程私有内存合计（字节）
+    $list = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+    if ($list.Count -eq 0) { return 0 }
+    $sum = 0
+    foreach ($p in $list) { $sum += $p.PM }
+    return $sum
+}
+
+function FreeGB {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if ($os) { return [math]::Round(([double]$os.FreePhysicalMemory * 1KB) / 1GB, 2) }
+    return 0
+}
+
+function Add-Rec([string]$step, [string]$target, $beforeBytes, $afterBytes, [string]$note) {
+    $b = MBOf $beforeBytes
+    $a = MBOf $afterBytes
+    $script:rec += [pscustomobject]@{ Step = $step; Target = $target; BeforeMB = $b; AfterMB = $a; Note = $note }
+    Say ('  {0,-9} {1,-12} {2,7} MB -> {3,7} MB   {4}' -f $step, $target, $b, $a, $note)
+    LogLine ('{0} | {1} | {2} MB -> {3} MB | {4}' -f $step, $target, $b, $a, $note)
+}
+
+function Add-Note([string]$step, [string]$note) {
+    $script:notes += $note
+    Say ('  {0,-9} {1}' -f $step, $note)
+    LogLine ('{0} | 跳过/提示 | {1}' -f $step, $note)
+}
+
+# ---------------- 冷却状态 ----------------
+function Get-State {
+    if (Test-Path -LiteralPath $StatePath) {
+        try { return (Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json) } catch { return $null }
+    }
+    return $null
+}
+
+function Test-Cooldown([string]$key) {
+    $st = Get-State
+    if (-not $st) { return $false }
+    $v = $st.$key
+    if (-not $v) { return $false }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    return (($now - [int64]$v) -lt $COOLDOWN)
+}
+
+function Set-State([string]$key, $val = $null) {
+    $st = Get-State
+    $o = @{}
+    if ($st) { foreach ($pp in $st.PSObject.Properties) { $o[$pp.Name] = $pp.Value } }
+    if ($null -eq $val) { $o[$key] = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() } else { $o[$key] = $val }
+    ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $StatePath -Encoding UTF8
+}
+
+# ---------------- 提权重入 ----------------
+function Invoke-Elevated([string]$step) {
+    $rf  = Join-Path $env:TEMP ('mmopt_' + [guid]::NewGuid().ToString('N') + '.json')
+    $arg = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+             '-ServiceStep', $step, '-ResultFile', $rf)
+    try {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -Verb RunAs -ErrorAction Stop | Out-Null
+    } catch {
+        Say ('  ! 提权被取消或失败：' + $_.Exception.Message)
+        return $null
+    }
+    for ($i = 0; $i -lt 60; $i++) {                 # 最多等 60 秒，等不到就当作跳过，绝不卡死
+        if (Test-Path -LiteralPath $rf) { break }
+        Start-Sleep -Milliseconds 1000
+    }
+    if (Test-Path -LiteralPath $rf) {
+        $r = $null
+        try { $r = Get-Content -LiteralPath $rf -Raw | ConvertFrom-Json } catch { }
+        Remove-Item -LiteralPath $rf -Force -ErrorAction SilentlyContinue
+        return $r
+    }
+    return $null
+}
+
+function Do-ServiceStep([string]$step) {
+    $res = [ordered]@{ step = $step; ok = $false; before = 0; after = 0; message = '' }
+    if ($step -eq 'AudioSrv') {
+        $res.before = (PMOf 'audiodg')
+        try {
+            Stop-Service -Name Audiosrv -Force -ErrorAction Stop
+            Start-Sleep -Seconds 1
+            Start-Service -Name Audiosrv -ErrorAction Stop
+            Start-Sleep -Seconds 5
+            $res.after   = (PMOf 'audiodg')
+            $res.ok      = $true
+            $res.message = 'AudioSrv 已重启'
+        } catch {
+            $res.message = $_.Exception.Message
+        }
+    }
+    ($res | ConvertTo-Json -Compress) | Set-Content -LiteralPath $ResultFile -Encoding UTF8
+}
+
+# ---------------- 判断豆包是否正在生成回复 ----------------
+function Test-DoubaoBusy {
+    $d = @(Get-Process -Name Doubao -ErrorAction SilentlyContinue)
+    if ($d.Count -eq 0) { return $false }
+    $t1 = 0.0
+    foreach ($p in $d) { $t1 += [double]$p.CPU }
+    Start-Sleep -Seconds 5
+    $t2 = 0.0
+    foreach ($p in @(Get-Process -Name Doubao -ErrorAction SilentlyContinue)) { $t2 += [double]$p.CPU }
+    $delta = $t2 - $t1
+    $pct   = ($delta / (5.0 * [Environment]::ProcessorCount)) * 100.0
+    Say ('  采样     豆包 5 秒 CPU Δ={0:N2}s，占整机 {1:N1}%' -f $delta, $pct)
+    LogLine ('豆包 5 秒 CPU 采样 Δ={0:N2}s 占整机 {1:N1}%' -f $delta, $pct)
+    return ($pct -gt 5.0)
+}
+
+# ---------------- 各档动作 ----------------
+function Step-IdleNode {
+    if (Test-DoubaoBusy) {
+        Add-Note 'node' '豆包最近 5 秒 CPU 超过 5%，判为正在生成回复 —— 跳过所有 node 动作'
+        return
+    }
+    $cps = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue)
+    if ($cps.Count -eq 0) { Add-Note 'node' '当前没有 node 进程'; return }
+
+    foreach ($c in $cps) {
+        $cmd = [string]$c.CommandLine
+        if ($cmd -match '(?i)doubao|agent|task') { continue }      # 正在跑的 agent/豆包任务，一律不碰
+        $p = Get-Process -Id $c.ProcessId -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        $cpuSec = [double]$p.CPU
+        $ageMin = ((Get-Date) - $p.StartTime).TotalMinutes
+        if ($cpuSec -ge 20) { continue }
+        if ($ageMin -lt 30)  { continue }
+        $before = $p.PM
+        try {
+            Stop-Process -Id $p.Id -Force -ErrorAction Stop
+            Start-Sleep -Milliseconds 400
+            Add-Rec 'node' ('PID ' + $p.Id) $before 0 ('空闲 node 已结束（CPU 累计 ' + [math]::Round($cpuSec,1) + 's，已运行 ' + [math]::Round($ageMin,0) + ' 分钟）')
+        } catch {
+            Add-Rec 'node' ('PID ' + $p.Id) $before $before ('结束失败：' + $_.Exception.Message)
+        }
+    }
+}
+
+function Wait-Audiodg {          # 等 audiodg 被音频流重建后再读数，避免"进程不在 = 0MB"的假回收
+    for ($i = 0; $i -lt 25; $i++) {
+        if ((PMOf 'audiodg') -gt 0) { break }
+        Start-Sleep -Milliseconds 1000
+    }
+    Start-Sleep -Seconds 3
+    return (PMOf 'audiodg')
+}
+
+function Step-Audio {
+    $pm = PMOf 'audiodg'
+    if ($pm -le 0) { Add-Note 'audio' 'audiodg 未运行，跳过'; return }
+    $mb = MBOf $pm
+    if ($mb -le 150) { Add-Note 'audio' ('audiodg 私有内存 ' + $mb + ' MB，未超 150MB，跳过'); return }
+    if (Test-Cooldown 'audio') { Add-Note 'audio' '10 分钟内已重启过 AudioSrv，跳过以免反复断音'; return }
+
+    if ($isAdmin) {
+        try {
+            Stop-Service -Name Audiosrv -Force -ErrorAction Stop
+            Start-Sleep -Seconds 1
+            Start-Service -Name Audiosrv -ErrorAction Stop
+        } catch {
+            Add-Rec 'audio' 'audiodg' $pm $pm ('重启 AudioSrv 失败：' + $_.Exception.Message)
+            return
+        }
+    } else {
+        Say '  audio     需要管理员权限，发起提权重入（会弹一次 UAC）'
+        $r = Invoke-Elevated 'AudioSrv'
+        if (-not $r) { Add-Note 'audio' ('提权未完成，跳过；audiodg 仍占 ' + $mb + ' MB（未改动）'); return }
+        if (-not $r.ok) { Add-Rec 'audio' 'audiodg' $pm $pm ('提权重入失败：' + $r.message); return }
+    }
+
+    Set-State 'audio'
+    $after = Wait-Audiodg
+    if ($after -le 0) {
+        Add-Rec 'audio' 'audiodg' $pm 0 'AudioSrv 已重启（断音 1-2 秒）；25 秒内没有音频流，audiodg 还没重建，等下次播放声音后再看稳态'
+    } else {
+        $amb = MBOf $after
+        if ($amb -lt ($mb * 0.9)) {
+            Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），audiodg 重建后 ' + $amb + ' MB；注意这部分内存会随音频流重建慢慢回涨')
+        } else {
+            Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），但 audiodg 重建后仍占 ' + $amb + ' MB —— 这部分是音频流的正常占用，重启不降低')
+        }
+    }
+}
+
+function Step-WinShun {
+    $pm = PMOf 'WinShun'
+    if ($pm -le 0) { Add-Note 'winshun' 'WinShun 未运行，跳过'; return }
+    $mb = MBOf $pm
+    if ($mb -le 300) { Add-Note 'winshun' ('WinShun 私有内存 ' + $mb + ' MB，未超 300MB，跳过'); return }
+    $st = Get-State
+    if ($st -and $st.winshun_bad) {
+        Add-Note 'winshun' ('WinShun 私有内存 ' + $mb + ' MB，但上次重启后它反而涨到 ' + $st.winshun_bad + ' MB（索引重建常驻），本次只提示不执行；想强来就删掉 .optstate.json 里的 winshun_bad')
+        return
+    }
+    if (Test-Cooldown 'winshun') { Add-Note 'winshun' '10 分钟内已重启过，跳过'; return }
+
+    try {
+        Get-Process -Name WinShun -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+        & schtasks.exe /run /tn WinShun 2>&1 | Out-Null
+        # 任务拉起有延迟，轮询 15 秒；仍不见就直连 exe 兜底，避免把人家的工具杀没了不还
+        for ($i = 0; $i -lt 15; $i++) {
+            if ((PMOf 'WinShun') -gt 0) { break }
+            Start-Sleep -Milliseconds 1000
+        }
+        $fallback = $false
+        if ((PMOf 'WinShun') -le 0) {
+            $fallback = $true
+            Start-Process 'E:\app\WinShun\WinShun.exe' -ArgumentList '--background' -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 5
+        }
+        $after = PMOf 'WinShun'
+        Set-State 'winshun'
+        if ($fallback) {
+            Add-Rec 'winshun' 'WinShun' $pm $after '计划任务没起来，已直接启动 exe 兜底（索引在 AppData\Local\WinShun\index.bin，不重建）；索引加载后内存会回涨'
+        } else {
+            Add-Rec 'winshun' 'WinShun' $pm $after '结束后按任务重启（索引在 AppData\Local\WinShun\index.bin，不重建）；索引加载后内存会回涨到 300MB 上下'
+        }
+    } catch {
+        Add-Rec 'winshun' 'WinShun' $pm $pm ('失败：' + $_.Exception.Message)
+    }
+}
+
+function Step-Altair {
+    $pm = PMOf 'altair'
+    if ($pm -le 0) { Add-Note 'altair' 'Altair App Store 未运行，跳过'; return }
+    $before = $pm
+    try {
+        Get-Process -Name altair -ErrorAction Stop | Stop-Process -Force -ErrorAction Stop
+        Start-Sleep -Milliseconds 500
+        Add-Rec 'altair' 'altair' $before 0 '常驻应用已退出（需要时从 E:\app\Altair App Store\altair.exe 重开）'
+    } catch {
+        Add-Rec 'altair' 'altair' $before $before ('结束失败：' + $_.Exception.Message)
+    }
+}
+
+function Step-Explorer {
+    $pm = PMOf 'explorer'
+    if ($pm -le 0) { Add-Note 'explorer' 'explorer 未运行，跳过'; return }
+    if (Test-Cooldown 'explorer') { Add-Note 'explorer' '10 分钟内已重启过，跳过'; return }
+    $before = $pm
+    try {
+        Stop-Process -Name explorer -Force -ErrorAction Stop
+        Start-Sleep -Seconds 5
+        if ((PMOf 'explorer') -le 0) { Start-Process 'explorer.exe' -ErrorAction SilentlyContinue; Start-Sleep -Seconds 3 }
+        $after = PMOf 'explorer'
+        Set-State 'explorer'
+        Add-Rec 'explorer' 'explorer.exe' $before $after '资源管理器已重启（所有文件夹窗口被关掉，复制/移动中的文件会中断）'
+    } catch {
+        Add-Rec 'explorer' 'explorer.exe' $before $before ('重启失败：' + $_.Exception.Message)
+        if ((PMOf 'explorer') -le 0) { Start-Process 'explorer.exe' -ErrorAction SilentlyContinue }
+    }
+}
+
+function Step-Ime {
+    $pm = PMOf 'ImeService'
+    if ($pm -le 0) { Add-Note 'ime' 'ImeService 未运行，跳过'; return }
+    $mb = MBOf $pm
+    if ($mb -le 100) { Add-Note 'ime' ('ImeService 私有内存 ' + $mb + ' MB，未超 100MB，跳过'); return }
+    if (Test-Cooldown 'ime') { Add-Note 'ime' '10 分钟内已结束过，跳过'; return }
+    $before = $pm
+    try {
+        Stop-Process -Name ImeService -Force -ErrorAction Stop
+        Start-Sleep -Seconds 6
+        $after = PMOf 'ImeService'
+        Set-State 'ime'
+        if ($after -le 0) {
+            Add-Rec 'ime' 'ImeService' $before 0 '已结束，但 6 秒内没被 ImeWatchdog 拉回 —— 输入法可能要到注销后才恢复'
+        } else {
+            Add-Rec 'ime' 'ImeService' $before $after '结束并由 ImeWatchdog 自动重启（本机实测可自恢复）'
+        }
+    } catch {
+        Add-Rec 'ime' 'ImeService' $before $before ('结束失败：' + $_.Exception.Message)
+    }
+}
+
+function Step-ReportOnly {
+    $d = @(Get-Process -Name Doubao -ErrorAction SilentlyContinue)
+    if ($d.Count -gt 0) {
+        $sum = 0
+        foreach ($p in $d) { $sum += $p.PM }
+        $big = ($d | Sort-Object PM -Descending | Select-Object -First 1)
+        Add-Note 'report' ('豆包：' + $d.Count + ' 个进程，私有内存合计 ' + (MBOf $sum) + ' MB（最大单个 ' + (MBOf $big.PM) + ' MB）—— 不自动关闭，关掉可回收约 ' + [math]::Round((MBOf $sum),0) + ' MB')
+    } else {
+        Add-Note 'report' '豆包未运行（0 进程）'
+    }
+
+    $wb = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match '(?i)workbuddy' })
+    if ($wb.Count -gt 0) {
+        $sum = 0
+        foreach ($p in $wb) { $sum += $p.PM }
+        Add-Note 'report' ('WorkBuddy：' + $wb.Count + ' 个进程，私有内存合计 ' + (MBOf $sum) + ' MB —— 不自动关闭，关掉可回收约 ' + [math]::Round((MBOf $sum),0) + ' MB')
+    } else {
+        Add-Note 'report' 'WorkBuddy 未运行（0 进程）'
+    }
+}
+
+# ---------------- 收尾：重启类动作的稳态读数 ----------------
+function Step-Resettle {
+    # 重启后头几秒的读数不可信（进程可能还没重建，或正在重新加载索引），收尾再测一次当稳态
+    $map = @{ 'audio' = 'audiodg'; 'winshun' = 'WinShun'; 'explorer' = 'explorer'; 'ime' = 'ImeService' }
+    foreach ($r in $script:rec) {
+        if ($map.ContainsKey($r.Step)) {
+            $now = MBOf (PMOf $map[$r.Step])
+            $r | Add-Member -NotePropertyName SettledMB -NotePropertyValue $now -Force
+            # 重启反而变胖的，记到状态里，下次就不再对着同一个坑跳
+            if ($r.Step -eq 'winshun' -and $now -gt ($r.BeforeMB * 1.2)) { Set-State 'winshun_bad' ([string]$now) }
+        }
+    }
+}
+
+# ---------------- 入口 ----------------
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+# 提权重入分支：只做一件事，写完结果就退出
+if ($ServiceStep -ne '') {
+    if (-not $ResultFile) { exit 3 }
+    Do-ServiceStep $ServiceStep
+    exit 0
+}
+
+$Mode = 'Safe'
+if ($Full) { $Mode = 'Full' } elseif ($Aggressive) { $Mode = 'Aggressive' }
+
+Say ''
+Say ('== NotchMon 一键优化 == 档位：' + $Mode + '   管理员：' + $isAdmin)
+Say ('   可用内存（前）：' + (FreeGB) + ' GB')
+LogLine ('===== 开始 mode=' + $Mode + ' admin=' + $isAdmin + ' =====')
+
+$freeBefore = FreeGB
+
+if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
+    $wsh = New-Object -ComObject WScript.Shell
+    $ask = $wsh.Popup("将执行会打断手头动作的步骤：`r`n`r`n1) 重启 explorer.exe —— 关闭所有资源管理器窗口，正在复制/移动的文件会中断`r`n2) 结束 ImeService —— 输入法闪一下，正在打但没上屏的字会丢`r`n`r`n继续吗？", 0, '确认（' + $Mode + '）', 4 + 48)
+    if ($ask -ne 6) { Say '   已取消（未做任何改动）'; LogLine '用户取消于确认框'; exit 4 }
+}
+
+# 第一档
+Step-IdleNode
+Step-Audio
+Step-WinShun
+Step-Altair
+
+# 第二档
+if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
+    Step-Explorer
+    Step-Ime
+}
+
+# 第三档：只统计
+if ($Mode -eq 'Full') { Step-ReportOnly }
+
+Step-Resettle
+
+# ---------------- 汇总 ----------------
+$reclaimed = 0.0
+foreach ($r in $script:rec) {
+    $sv = $r.SettledMB
+    if ($null -eq $sv) { $sv = $r.AfterMB }
+    if ($sv -lt $r.BeforeMB) { $reclaimed += ($r.BeforeMB - $sv) }
+}
+$freeNow = FreeGB
+
+$msg = '共回收 ' + [math]::Round($reclaimed, 0) + ' MB，当前可用 ' + $freeNow + ' GB'
+$msg += "`r`n"
+if ($script:rec.Count -eq 0) { $msg += "`r`n本次没有需要处理的项目（都未触发阈值或已处理过）。" }
+else {
+    foreach ($r in $script:rec) {
+        $sv = $r.SettledMB
+        if ($null -eq $sv) {
+            $msg += ('{0} {1}：{2} MB -> {3} MB' -f $r.Step, $r.Target, $r.BeforeMB, $r.AfterMB) + "`r`n"
+        } else {
+            $msg += ('{0} {1}：{2} MB -> {3} MB（收尾实测 {4} MB）' -f $r.Step, $r.Target, $r.BeforeMB, $r.AfterMB, $sv) + "`r`n"
+        }
+    }
+}
+if ($script:notes.Count -gt 0) {
+    $msg += "`r`n提示：`r`n"
+    foreach ($n in $script:notes) { $msg += ('· ' + $n) + "`r`n" }
+}
+$msg += "`r`n日志：" + $LogPath
+
+Say ''
+Say $msg
+LogLine ('===== 结束 reclaimed=' + [math]::Round($reclaimed,0) + 'MB free=' + $freeNow + 'GB =====')
+
+$wsh2 = New-Object -ComObject WScript.Shell
+[void]$wsh2.Popup($msg, 0, '一键优化汇总', 64)
+exit 0

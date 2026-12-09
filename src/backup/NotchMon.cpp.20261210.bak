@@ -1,0 +1,326 @@
+// MiniMon (C++ 版) —— 界面进程（普通权限，不弹 UAC）
+// 显示：CPU / 内存 / 频率 / 温度（温度来自 MiniMonSens.exe 写入的共享内存）
+// 编译：g++ -O2 -s -mwindows -municode -o MiniMon.exe MiniMon.cpp -lgdi32 -luser32 -lpdh
+#include <windows.h>
+#include <pdh.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <math.h>
+
+#pragma comment(lib, "pdh.lib")
+
+// ---------------- 共享内存布局（与 MiniMonSens.exe 一致） ----------------
+#define SENS_MAP_NAME  L"Local\\MiniMonSens_v1"
+struct SensData
+{
+    double   tempC;        // 摄氏度
+    uint32_t valid;        // 1 = 读到有效值
+    uint32_t stagnant;     // 1 = 传感器不更新（假值）
+    uint32_t stamp;        // reader 的心跳序号
+    uint32_t reserved;
+};
+
+// ---------------- 全局状态 ----------------
+static HDC        g_dc;
+static HWND       g_hwnd;
+static HFONT      g_fLabel, g_fValue, g_fSmall;
+static int        g_W, g_H, g_PAD, g_ROWH, g_LABW;
+static double     g_scale = 1.0;
+
+static double     g_cpu, g_memUsed, g_memTotal, g_memPct, g_freqMHz, g_freqPct;
+static ULONG64    g_pIdle, g_pKern, g_pUser;
+static bool       g_hasPrev;
+
+static HANDLE     g_map = NULL;
+static SensData*  g_sens = NULL;
+static double     g_temp = 0; static bool g_tValid = false, g_tStag = false;
+
+static PDH_HQUERY g_q = NULL; static PDH_HCOUNTER g_cFreq = NULL, g_cPctF = NULL;
+static bool       g_topmost = true;
+
+// 颜色
+static const COLORREF COL_BG      = RGB(20, 22, 27);
+static const COLORREF COL_BORDER  = RGB(52, 58, 70);
+static const COLORREF COL_LABEL   = RGB(136, 144, 160);
+static const COLORREF COL_CPU     = RGB(232, 238, 245);
+static const COLORREF COL_MEM     = RGB(110, 205, 240);
+static const COLORREF COL_FREQ    = RGB(250, 190, 110);
+static const COLORREF COL_TEMP    = RGB(245, 138, 138);
+static const COLORREF COL_MUTED   = RGB(110, 118, 132);
+
+// ---------------- 工具 ----------------
+static double Now(void) { return (double)GetTickCount64() / 1000.0; }
+
+static void SampleCpu(void)
+{
+    ULONG64 i = 0, k = 0, u = 0;
+    GetSystemTimes((FILETIME*)&i, (FILETIME*)&k, (FILETIME*)&u);
+    if (g_hasPrev)
+    {
+        ULONG64 di = i - g_pIdle, dk = k - g_pKern, du = u - g_pUser;
+        ULONG64 dt = dk + du;
+        if (dt > 0)
+        {
+            g_cpu = (1.0 - (double)di / (double)dt) * 100.0;
+            if (g_cpu < 0) g_cpu = 0; if (g_cpu > 100) g_cpu = 100;
+        }
+    }
+    g_pIdle = i; g_pKern = k; g_pUser = u; g_hasPrev = true;
+}
+
+static void SampleMem(void)
+{
+    MEMORYSTATUSEX ms; ZeroMemory(&ms, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms))
+    {
+        g_memTotal = ms.ullTotalPhys / 1073741824.0;
+        g_memUsed = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+        g_memPct = (double)ms.dwMemoryLoad;
+    }
+}
+
+static void InitPdh(void)
+{
+    if (PdhOpenQueryW(NULL, 0, &g_q) != ERROR_SUCCESS) { g_q = NULL; return; }
+    PdhAddCounterW(g_q, L"\\Processor Information(_Total)\\Processor Frequency", 0, &g_cFreq);
+    PdhAddCounterW(g_q, L"\\Processor Information(_Total)\\% of Maximum Frequency", 0, &g_cPctF);
+    PdhCollectQueryData(g_q);
+}
+
+static void SampleFreq(void)
+{
+    if (!g_q) return;
+    PdhCollectQueryData(g_q);
+    PDH_FMT_COUNTERVALUE v; ZeroMemory(&v, sizeof(v));
+    DWORD t = 0;
+    if (g_cFreq && PdhGetFormattedCounterValue(g_cFreq, PDH_FMT_DOUBLE, &t, &v) == ERROR_SUCCESS && v.CStatus == ERROR_SUCCESS)
+        g_freqMHz = v.doubleValue;
+    if (g_cPctF && PdhGetFormattedCounterValue(g_cPctF, PDH_FMT_DOUBLE, &t, &v) == ERROR_SUCCESS && v.CStatus == ERROR_SUCCESS)
+        g_freqPct = v.doubleValue;
+}
+
+static void ReadSens(void)
+{
+    if (!g_map)
+    {
+        g_map = OpenFileMappingW(FILE_MAP_READ, FALSE, SENS_MAP_NAME);
+        if (g_map) g_sens = (SensData*)MapViewOfFile(g_map, FILE_MAP_READ, 0, 0, sizeof(SensData));
+    }
+    if (!g_sens) { g_tValid = false; return; }
+    SensData s = *g_sens;                    // 单次拷贝，避免撕裂
+    g_tValid = s.valid == 1 && s.tempC > 1.0 && s.tempC < 125.0;
+    g_tStag  = s.stagnant == 1;
+    g_temp   = s.tempC;
+}
+
+// ---------------- 绘制 ----------------
+static void TextLeft(HDC dc, HFONT f, COLORREF c, int x, int y, int w, int h, const wchar_t* s)
+{
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    RECT r = { x, y, x + w, y + h };
+    DrawTextW(dc, s, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void TextRight(HDC dc, HFONT f, COLORREF c, int x, int y, int w, int h, const wchar_t* s)
+{
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    RECT r = { x, y, x + w, y + h };
+    DrawTextW(dc, s, -1, &r, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+static void Paint(HDC dc)
+{
+    if (!dc) return;
+
+    // 背景
+    RECT full = { 0, 0, g_W, g_H };
+    HBRUSH bg = CreateSolidBrush(COL_BG);
+    FillRect(dc, &full, bg);
+    DeleteObject(bg);
+
+    // 细边框（圆角，靠窗口区域裁切）
+    HPEN pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+    HBRUSH nullBrush = (HBRUSH)GetStockObject(HOLLOW_BRUSH);
+    SelectObject(dc, pen); SelectObject(dc, nullBrush);
+    RoundRect(dc, 0, 0, g_W, g_H, (int)(14 * g_scale), (int)(14 * g_scale));
+    DeleteObject(pen);
+
+    wchar_t buf[96];
+    int rowH = g_ROWH;
+
+    // 行 1：CPU
+    int y = g_PAD;
+    swprintf_s(buf, 96, L"%.0f%%", g_cpu);
+    TextLeft(dc, g_fLabel, COL_LABEL, g_PAD, y, g_LABW, rowH, L"CPU");
+    TextRight(dc, g_fValue, COL_CPU, g_PAD + g_LABW, y, g_W - 2 * g_PAD - g_LABW, rowH, buf);
+    // CPU 细进度条
+    {
+        int bx = g_PAD + g_LABW, by = y + rowH - (int)(3 * g_scale);
+        int bw = g_W - 2 * g_PAD - g_LABW, bh = (int)(2 * g_scale);
+        RECT rb = { bx, by, bx + bw, by + bh };
+        HBRUSH bgb = CreateSolidBrush(RGB(36, 40, 48));
+        FillRect(dc, &rb, bgb); DeleteObject(bgb);
+        int fillw = (int)(bw * (g_cpu / 100.0));
+        if (fillw > 0)
+        {
+            RECT rf = { bx, by, bx + fillw, by + bh };
+            HBRUSH fgb = CreateSolidBrush(g_cpu > 85 ? RGB(240, 120, 120) : (g_cpu > 60 ? RGB(245, 180, 100) : RGB(110, 200, 160)));
+            FillRect(dc, &rf, fgb); DeleteObject(fgb);
+        }
+    }
+
+    // 行 2：内存
+    y += rowH;
+    swprintf_s(buf, 96, L"%.1f / %.1f GB   %.0f%%", g_memUsed, g_memTotal, g_memPct);
+    TextLeft(dc, g_fLabel, COL_LABEL, g_PAD, y, g_LABW, rowH, L"内存");
+    TextRight(dc, g_fValue, COL_MEM, g_PAD + g_LABW, y, g_W - 2 * g_PAD - g_LABW, rowH, buf);
+
+    // 行 3：频率
+    y += rowH;
+    if (g_freqMHz > 1) swprintf_s(buf, 96, L"%.0f MHz   %.0f%%", g_freqMHz, g_freqPct);
+    else                wcscpy_s(buf, 96, L"--");
+    TextLeft(dc, g_fLabel, COL_LABEL, g_PAD, y, g_LABW, rowH, L"频率");
+    TextRight(dc, g_fValue, COL_FREQ, g_PAD + g_LABW, y, g_W - 2 * g_PAD - g_LABW, rowH, buf);
+
+    // 行 4：温度
+    y += rowH;
+    COLORREF tc = COL_TEMP;
+    if (!g_tValid)      { wcscpy_s(buf, 96, L"等待传感器…"); tc = COL_MUTED; }
+    else if (g_tStag)   { wcscpy_s(buf, 96, L"传感器不更新"); tc = COL_MUTED; }
+    else                swprintf_s(buf, 96, L"%.1f °C", g_temp);
+    TextLeft(dc, g_fLabel, COL_LABEL, g_PAD, y, g_LABW, rowH, L"温度");
+    TextRight(dc, g_fValue, tc, g_PAD + g_LABW, y, g_W - 2 * g_PAD - g_LABW, rowH, buf);
+
+}
+
+// ---- 临时调试日志 ----
+static void Dbg(const char* s)
+{
+    FILE* f = NULL;
+    if (fopen_s(&f, "C:\\Users\\xyh\\PCOpt-Backup\\Tools\\cpp-debug.log", "a") == 0 && f)
+    {
+        SYSTEMTIME st; GetLocalTime(&st);
+        fprintf(f, "%02d:%02d:%02d.%03d %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, s);
+        fclose(f);
+    }
+}
+// ---------------- 窗口 ----------------
+static void CreateFonts(void)
+{
+    int lh = (int)(-15 * g_scale);
+    int vh = (int)(-16 * g_scale);
+    g_fLabel = CreateFontW(lh, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_fValue = CreateFontW(vh, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
+    g_fSmall = CreateFontW((int)(-12 * g_scale), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+}
+
+static void MoveToCorner(HWND h, bool bottom)
+{
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int x = wa.right - g_W - (int)(18 * g_scale);
+    int y = bottom ? wa.bottom - g_H - (int)(18 * g_scale) : wa.top + (int)(16 * g_scale);
+    SetWindowPos(h, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, g_W, g_H, SWP_NOACTIVATE);
+}
+
+LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m)
+    {
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps; ZeroMemory(&ps, sizeof(ps)); BeginPaint(h, &ps); Paint(ps.hdc); EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_LBUTTONDOWN:
+        ReleaseCapture();
+        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        return 0;
+    case WM_RBUTTONUP:
+    {
+        HMENU mu = CreatePopupMenu();
+        AppendMenuW(mu, MF_STRING, 1, g_topmost ? L"取消置顶" : L"保持置顶");
+        AppendMenuW(mu, MF_STRING, 2, L"移回右上角");
+        AppendMenuW(mu, MF_STRING, 3, L"贴到右下角");
+        AppendMenuW(mu, MF_STRING, 4, L"重新连接温度");
+        AppendMenuW(mu, MF_STRING, 5, L"退出");
+        POINT p; GetCursorPos(&p);
+        int cmd = (int)TrackPopupMenu(mu, TPM_RETURNCMD | TPM_LEFTALIGN, p.x, p.y, 0, h, NULL);
+        DestroyMenu(mu);
+        if (cmd == 1) { g_topmost = !g_topmost; SetWindowPos(h, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        else if (cmd == 2) MoveToCorner(h, false);
+        else if (cmd == 3) MoveToCorner(h, true);
+        else if (cmd == 4) { if (g_sens) { UnmapViewOfFile(g_sens); g_sens = NULL; } if (g_map) { CloseHandle(g_map); g_map = NULL; } ReadSens(); InvalidateRect(h, NULL, FALSE); }
+        else if (cmd == 5) DestroyWindow(h);
+        return 0;
+    }
+    case WM_TIMER:
+        SampleCpu(); SampleMem(); SampleFreq(); ReadSens();
+        InvalidateRect(h, NULL, FALSE);
+        {   static int n = 0;
+            if (++n % 10 == 0) SetWindowPos(h, g_topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+        return 0;
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
+{
+    // 真正开启 DPI 感知（否则窗口坐标会被系统按 150% 再放大一次，跑到屏幕外）
+    {
+        typedef BOOL (WINAPI *fn_spdac)(HANDLE);
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        fn_spdac f2 = u ? (fn_spdac)GetProcAddress(u, "SetProcessDpiAwarenessContext") : NULL;
+        if (f2) f2((HANDLE)-4);          // PER_MONITOR_AWARE_V2
+        else SetProcessDPIAware();
+    }
+    int dpi = 96;
+    { HDC dc = GetDC(NULL); if (dc) { dpi = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL, dc); } }
+    g_scale = dpi / 96.0; if (g_scale < 1.0) g_scale = 1.0;
+
+    g_PAD = (int)(12 * g_scale);
+    g_ROWH = (int)(27 * g_scale);
+    g_LABW = (int)(42 * g_scale);
+    g_W = (int)(262 * g_scale);
+    g_H = g_PAD * 2 + g_ROWH * 4;
+
+    CreateFonts();
+    InitPdh();
+    SampleCpu(); SampleMem(); SampleFreq(); ReadSens();
+
+    WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"MiniMonCpp";
+    RegisterClassW(&wc);
+
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    g_hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED, L"MiniMonCpp", L"MiniMon",
+        WS_POPUP | WS_VISIBLE, wa.right - g_W - (int)(18 * g_scale), wa.top + (int)(16 * g_scale),
+        g_W, g_H, NULL, NULL, inst, NULL);
+
+    // 圆角 + 半透明
+    HRGN rgn = CreateRoundRectRgn(0, 0, g_W + 1, g_H + 1, (int)(14 * g_scale), (int)(14 * g_scale));
+    SetWindowRgn(g_hwnd, rgn, TRUE);
+    SetLayeredWindowAttributes(g_hwnd, 0, 252, LWA_ALPHA); 
+
+    SetTimer(g_hwnd, 1, 1000, NULL);
+    MoveToCorner(g_hwnd, false);      // 默认贴右上角
+    SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+    if (g_q) { PdhCloseQuery(g_q); }
+    if (g_sens) UnmapViewOfFile(g_sens);
+    if (g_map) CloseHandle(g_map);
+    return 0;
+}

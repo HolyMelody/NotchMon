@@ -213,11 +213,18 @@ function Invoke-IdleScan {
     }
     $say = { param([string]$s) if (-not $Quiet) { Write-Host $s } }
 
-    # 进度写盘：给界面卡片做倒计时用。格式 prog|<阶段>|<总秒>|<阶段起点 unix 秒>
-    function Idle-Prog([string]$label, [int]$sec) {
+    # 进度写盘：只换阶段名，起点/总时长沿用卡片已经报出去的那一份（不然倒计时会一次次重开、一次比一次长）
+    function Idle-Prog([string]$label) {
         try {
-            $t0 = [int][math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds)
-            [IO.File]::WriteAllText('D:\Wu\NotchMon\optimize_progress.txt', ('prog|' + $label + '|' + $sec + '|' + $t0),
+            $p = 'D:\Wu\NotchMon\optimize_progress.txt'
+            $start = 0; $total = 0
+            if (Test-Path -LiteralPath $p) {
+                $f = ([IO.File]::ReadAllText($p)) -split '\|'
+                if ($f.Count -ge 4) { $total = [int]$f[2]; $start = [long]$f[3] }
+            }
+            if ($start -le 0) { $start = [long][math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds) }
+            if ($total -le 0) { $total = 120 }
+            [IO.File]::WriteAllText($p, ('prog|' + $label + '|' + $total + '|' + $start),
                 (New-Object Text.UTF8Encoding($false)))
         } catch {}
     }
@@ -265,7 +272,7 @@ function Invoke-IdleScan {
 
     $avail0 = Idle-AvailMB
     & $logf ('观察 ' + $ObserveSec + ' 秒…（起点可用 ' + [math]::Round($avail0/1024,2) + ' GB）')
-    Idle-Prog '静观中' ($ObserveSec + 40)      # +40：观察完还要收页/复核，别让倒计时先跑到 0 卡住不动
+    Idle-Prog '静观中'
 
     $base = Idle-Snapshot
     # 命令行一次问全表：原来在分类循环里按进程逐条 Get-CimInstance，一百来个候选就是一两分钟，
@@ -381,7 +388,7 @@ function Invoke-IdleScan {
         & $logf ('可用只有 ' + [math]::Round($availAct/1024,2) + ' GB：这轮只关进程、不收工作集（内存越紧，收页越容易反噬）')
     }
     else {
-        Idle-Prog '收页中' ([int](@($A2).Count + @($A1).Count) + 20)
+        Idle-Prog '收页中'
         $n = 0
         foreach ($x in @($A2) + @($A1)) {
             $n++
@@ -431,7 +438,7 @@ function Invoke-IdleScan {
     }
 
     $avail1 = Idle-AvailMB
-    Idle-Prog '复核中' 15
+    Idle-Prog '复核中'
     Start-Sleep -Seconds 15
     $avail2 = Idle-AvailMB
     & $logf ('动手：收工作集 ' + $trimmed + ' 个（尝试 ' + $trimTry + ' 个）· 关进程 ' + $closed + ' 个 · 请求了没退 ' + $closeFail + ' 个')

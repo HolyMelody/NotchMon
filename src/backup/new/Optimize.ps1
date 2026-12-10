@@ -52,10 +52,18 @@ function LogLine([string]$s) {
 }
 
 function Say([string]$s) { Write-Host $s }
-function WriteProg([string]$label, [int]$sec) {        # 给界面卡片做倒计时：prog|<阶段>|<总秒>|<起点 unix 秒>
+function WriteProg([string]$label, [int]$sec = 0) {      # 只换阶段名：起点和总时长沿用卡片已经报出去的那一份
     try {
-        $t0 = [int][math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds)
-        [IO.File]::WriteAllText((Join-Path $Root 'optimize_progress.txt'), ('prog|' + $label + '|' + $sec + '|' + $t0),
+        $p = Join-Path $Root 'optimize_progress.txt'
+        $start = 0; $total = 0
+        if (Test-Path -LiteralPath $p) {
+            $f = ([IO.File]::ReadAllText($p)) -split '\|'
+            if ($f.Count -ge 4) { $total = [int]$f[2]; $start = [long]$f[3] }
+        }
+        if ($start -le 0) { $start = [long][math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds) }
+        if ($sec -le 0) { $sec = $total }
+        if ($sec -le 0) { $sec = 120 }
+        [IO.File]::WriteAllText($p, ('prog|' + $label + '|' + $sec + '|' + $start),
             (New-Object Text.UTF8Encoding($false)))
     } catch {}
 }
@@ -460,7 +468,7 @@ Say ''
 Say ('== NotchMon 一键优化 == 档位：' + $Mode + '   管理员：' + $isAdmin)
 Say ('   可用内存（前）：' + (FreeGB) + ' GB')
 LogLine ('===== 开始 mode=' + $Mode + ' admin=' + $isAdmin + ' =====')
-WriteProg '准备中' 15
+WriteProg '准备中'
 
 $freeBefore = FreeGB
 

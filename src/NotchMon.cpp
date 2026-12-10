@@ -1504,6 +1504,8 @@ static int     g_cdLeft = 20;                 // 还剩几秒自动消失
 static bool    g_cdHover = false;
 static bool    g_cdWaitLeave = false;
 static int     g_cdTicks = 0;                  // 硬上限：鼠标一直压着也不能赖着不走
+static long long g_runStartUnix = 0;           // 这一轮“点下去”的 unix 秒：倒计时只认它，阶段切换不重置
+static int     g_runTotal = 0;                 // 整轮预估秒数（点下去时按采样历史估一次）
 static FILETIME g_resSeen;
 
 static HFONT g_cfTitle = NULL, g_cfBig = NULL, g_cfRow = NULL, g_cfSmall = NULL, g_cfBtnC = NULL;
@@ -1956,12 +1958,15 @@ static bool CardProgress(wchar_t* label, int cap, int* total, long long* rem, in
     return true;
 }
 
-// 点下去先自己写一条「准备中」的进度：脚本是 powershell 起的，从 CreateProcess 到它真正开跑
-// 中间有十几秒（进程启动 + 脚本加载），不先落一条，卡片开头只能显示“跑了几秒”的干等
-static void CardWriteProg(const wchar_t* label, int sec)
+// 点下去先自己写一条进度：脚本是 powershell 起的，从 CreateProcess 到它真正开跑
+// 中间有十几秒（进程启动 + 脚本加载），不先落一条，卡片开头只能显示“跑了几秒”的干等。
+// start 固定成“点下去那一刻”：后面脚本换阶段只改标签，不重置起点，倒计时才会一路往下走。
+static void CardWriteProg(const wchar_t* label, int sec, long long startUnix)
 {
+    char lb[64] = "";
+    WideCharToMultiByte(CP_UTF8, 0, label, -1, lb, sizeof(lb) - 1, NULL, NULL);
     char buf[128];
-    int n = snprintf(buf, sizeof(buf), "prog|%ls|%d|%lld", label, sec, (long long)time(NULL));
+    int n = snprintf(buf, sizeof(buf), "prog|%s|%d|%lld", lb, sec, startUnix);
     if (n <= 0) return;
     HANDLE f = CreateFileW(PROGRESS_TXT, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1969,6 +1974,35 @@ static void CardWriteProg(const wchar_t* label, int sec)
     DWORD bw = 0;
     WriteFile(f, buf, (DWORD)n, &bw, NULL);
     CloseHandle(f);
+}
+
+// 整轮大概要多久：拿常驻采样历史的档数估——6 档以上约 1 分钟，3–5 档约 1 分半，没历史就要 2 分半
+static int RunEstimateSec(void)
+{
+    int ticks = 0, age = 9999;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(IDLE_HIST_TXT, GetFileExInfoStandard, &fa))
+    {
+        FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+        ULARGE_INTEGER a, b;
+        a.LowPart = nowFt.dwLowDateTime; a.HighPart = nowFt.dwHighDateTime;
+        b.LowPart = fa.ftLastWriteTime.dwLowDateTime; b.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+        age = (int)((a.QuadPart - b.QuadPart) / 10000000ULL);
+        HANDLE f = CreateFileW(IDLE_HIST_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            char buf[160]; DWORD n = 0;
+            ReadFile(f, buf, sizeof(buf) - 1, &n, NULL);
+            CloseHandle(f);
+            buf[n] = 0;
+            const char* t = strstr(buf, "ticks=");
+            if (t) ticks = atoi(t + 6);
+        }
+    }
+    if (age <= 30 && ticks >= 6) return 80;
+    if (ticks >= 3) return 110;
+    return 170;
 }
 
 // 进行中：把同一张卡片当成进度牌来用（不复用第二个窗口，避免两张卡叠在一起）
@@ -1986,12 +2020,14 @@ static void CardRunText(void)
     wcscpy_s(g_cTitleL, 32, L"优化进行中");
     wcsncpy_s(g_cTitleR, 48, label, _TRUNCATE);
 
-    if (hasProg && rem >= 0)
+    if (hasProg)
     {
-        int r = (int)rem;
+        int r = rem > 0 ? (int)rem : 0;
         swprintf_s(g_cHead, 80, L"剩 %d:%02d", r / 60, r % 60);
         if (age > 20)
             swprintf_s(g_cSub, 120, L"%ls · 脚本已 %d 秒没更新进度，可能卡住了", label, age);
+        else if (rem <= 0)
+            swprintf_s(g_cSub, 120, L"%ls · 收尾中，马上出结果", label);
         else
             swprintf_s(g_cSub, 120, L"%ls · 预计还要 %d 秒", label, r);
     }
@@ -2011,7 +2047,9 @@ static void CardShowRun(void)
     CardEnsure();
     if (!g_card) return;
     g_cardMode = 1;
-    CardWriteProg(L"准备中", 25);              // 先给一条本地进度，脚本起来后会用真实阶段覆盖
+    g_runStartUnix = (long long)time(NULL);
+    g_runTotal = RunEstimateSec();
+    CardWriteProg(L"准备中", g_runTotal, g_runStartUnix);   // 先把整轮总时长报出来，之后只换阶段名，不重开倒计时
     CardRunText();
     CardPaint();
     ShowWindow(g_card, SW_SHOWNOACTIVATE);

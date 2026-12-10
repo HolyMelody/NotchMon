@@ -202,7 +202,7 @@ function Invoke-IdleScan {
 
     # 用最后一次快照的现状（内存/窗口/名字）来出清单
     $fgPid = $base.FgPid
-    $A1 = @(); $A2 = @(); $B = @(); $C = 0
+    $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0
     foreach ($p in $base.Procs.Values) {
         if (-not $agg.ContainsKey($p.Pid)) { $C++; continue }
         $a = $agg[$p.Pid]
@@ -227,18 +227,27 @@ function Invoke-IdleScan {
             DCpu = [math]::Round($a.dC,3); DIoKB = [int]($a.dI/1KB)
             Wins = $p.Wins; Minim = $p.Minim; AgeMin = [int]$ageMin
         }
-        if ($p.Minim -gt 0) { $rec | Add-Member Why '最小化挂着（只收页，不关）'; $A2 += $rec; $B += $rec }
+        $whiteIt = Idle-IsWhite $p.Name $cmd
+        # 有窗口但真闲、又不是白名单里的“数据持有者”：发 WM_CLOSE 让它自己退
+        # （有未保存内容它会自己弹框问，这时就不再强来，只收页 —— 决定权还在你手上）
+        if (($p.Minim -gt 0 -or $p.Wins -gt 0) -and -not $whiteIt -and $wsMB -ge 30) {
+            $rec | Add-Member Why '有窗口但真闲（请求正常关闭）'; $A1g += $rec; $A2 += $rec
+        }
+        elseif ($p.Minim -gt 0) { $rec | Add-Member Why '最小化挂着（只收页，不关）'; $A2 += $rec; $B += $rec }
         elseif ($p.Wins -gt 0) { $rec | Add-Member Why '有窗口但没在动（只收页，不关）'; $A2 += $rec; $B += $rec }
-        elseif ((Idle-IsWhite $p.Name $cmd) -and $wsMB -ge 50) { $rec | Add-Member Why '白名单但无窗口（只收页，不关）'; $A2 += $rec }
+        elseif ($whiteIt -and $wsMB -ge 50) { $rec | Add-Member Why '白名单但无窗口（只收页，不关）'; $A2 += $rec }
         elseif ($wsMB -ge 100) { $rec | Add-Member Why '无窗口、真闲、够大（收页 + 关掉）'; $A1 += $rec }
         else { $rec | Add-Member Why '无窗口、小（只收页）'; $A2 += $rec }
     }
 
     $sum1 = [int](($A1 | Measure-Object WS -Sum).Sum)
     $sum2 = [int](($A2 | Measure-Object WS -Sum).Sum)
-    & $logf ('评估完成：A1 可关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 有窗口待定 ' + $B.Count + ' 个 · 其余 ' + $C)
+    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 待定 ' + $B.Count + ' 个 · 其余 ' + $C)
     foreach ($x in ($A1 | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A1] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB 跑了 ' + $x.AgeMin + ' 分')
+    }
+    foreach ($x in ($A1g | Sort-Object WS -Descending | Select-Object -First 8)) {
+        & $logf ('  [A1g] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's 跑了 ' + $x.AgeMin + ' 分（有窗口，请求关闭）')
     }
     foreach ($x in ($A2 | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A2] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB')
@@ -249,7 +258,7 @@ function Invoke-IdleScan {
 
     if (-not $Apply) {
         & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
-        return [pscustomobject]@{ A1 = $A1; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; GainMB = 0 }
+        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0 }
     }
 
     # 先收工作集（便宜、可逆、不丢状态）
@@ -259,8 +268,23 @@ function Invoke-IdleScan {
         $trimTry++
         if ([IdleWin]::Trim($x.Pid)) { $trimmed++ }
     }
-    # 再关“完全没有窗口”的（有窗口的一律不碰，超时也不强杀）
-    $closed = 0
+    # 1) 有窗口但真闲的：只发 WM_CLOSE 请它自己退，等 3 秒；弹了保存/确认框就不强来
+    $closed = 0; $closeFail = 0
+    foreach ($x in $A1g) {
+        $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        try {
+            if (-not $p.CloseMainWindow()) { $closeFail++; & $logf ('  没关：' + $x.Name + ' pid=' + $x.Pid + '（不接受 WM_CLOSE），只收了页'); continue }
+            $gone = $false
+            for ($i = 0; $i -lt 12; $i++) {
+                Start-Sleep -Milliseconds 250
+                if (-not (Get-Process -Id $x.Pid -ErrorAction SilentlyContinue)) { $gone = $true; break }
+            }
+            if ($gone) { $closed++; & $logf ('  已关（正常退出）：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）') }
+            else { $closeFail++; & $logf ('  没关：' + $x.Name + ' pid=' + $x.Pid + '（弹了保存/确认框或在忙，已放弃，不强杀）') }
+        } catch { $closeFail++ }
+    }
+    # 2) 完全没有窗口的：直接关（没有未保存状态可丢）
     foreach ($x in $A1) {
         $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
         if (-not $p) { continue }
@@ -278,14 +302,14 @@ function Invoke-IdleScan {
     $avail1 = Idle-AvailMB
     Start-Sleep -Seconds 15
     $avail2 = Idle-AvailMB
-    & $logf ('动手：收工作集 ' + $trimmed + ' 个（尝试 ' + $trimTry + ' 个）· 关进程 ' + $closed + ' 个')
+    & $logf ('动手：收工作集 ' + $trimmed + ' 个（尝试 ' + $trimTry + ' 个）· 关进程 ' + $closed + ' 个 · 请求了没退 ' + $closeFail + ' 个')
     & $logf ('可用：' + [math]::Round($avail0/1024,2) + ' GB → ' + [math]::Round($avail1/1024,2) + ' GB（+15 秒复核 ' + [math]::Round($avail2/1024,2) + ' GB）')
-    & $say ('收工作集 ' + $trimmed + ' 个、关 ' + $closed + ' 个；可用 ' + [math]::Round($avail0/1024,2) + ' → ' + [math]::Round($avail2/1024,2) + ' GB')
+    & $say ('收工作集 ' + $trimmed + ' 个、关 ' + $closed + ' 个（请求未退 ' + $closeFail + ' 个）；可用 ' + [math]::Round($avail0/1024,2) + ' → ' + [math]::Round($avail2/1024,2) + ' GB')
 
     return [pscustomobject]@{
-        A1 = $A1; A2 = $A2; B = $B; White = $C
+        A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C
         BeforeMB = $avail0; AfterMB = $avail2
-        Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry
+        Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry; CloseFail = $closeFail
         GainMB = [int]($avail2 - $avail0)
     }
 }

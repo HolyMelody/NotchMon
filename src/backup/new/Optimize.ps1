@@ -17,6 +17,7 @@ param(
     [switch]$NoElevate,          # 由界面双击调用时加：需要管理员的步骤只记一笔跳过，绝不弹 UAC
     [switch]$Idle,               # 追加一轮空闲扫描（观察→收工作集→只关无窗口的真闲进程）
     [int]$ObserveSec = 90,       # 空闲扫描的观察时长，10–180 秒
+    [switch]$NoPurge,            # 不想要“清 standby 待机内存”就加这个（默认在管理员身份下会做）
     [string]$ServiceStep = '',
     [string]$ResultFile  = ''
 )
@@ -27,6 +28,14 @@ $Root      = 'D:\Wu\NotchMon'
 $LogPath   = Join-Path $Root 'optimize.log'
 $StatePath = Join-Path $Root '.optstate.json'
 $COOLDOWN  = 600          # 秒；同一动作 10 分钟内不重复，保证连点两次不折腾
+
+# 排查用：目录里放一个 diag\trace_on 文件，就会把每一步写进 diag\task_trace.txt（平时不写，零负担）
+$script:traceOn = (Test-Path -LiteralPath (Join-Path $Root 'diag\trace_on'))
+function Trace([string]$m) {
+    if ($script:traceOn) {
+        Add-Content -LiteralPath (Join-Path $Root 'diag\task_trace.txt') -Value ((Get-Date -Format 'HH:mm:ss.fff') + '  ' + $m) -ErrorAction SilentlyContinue
+    }
+}
 
 # 日志轮转：超过 512 KB 就把上一份改名成 optimize.log.1（只留一份老账，不无限长大）
 if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Length -gt 512KB)) {
@@ -43,6 +52,49 @@ function LogLine([string]$s) {
 }
 
 function Say([string]$s) { Write-Host $s }
+
+# ---------------- 管理员相关（一次授权才有意义的那几件事） ----------------
+function Test-Admin {
+    try {
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { $false }
+}
+
+# 清 standby（待机）内存：Task Manager「清空 standby 列表」同一个系统调用，只能管理员做，一次能放出 GB
+function Invoke-PurgeStandby {
+    if (-not ('MemPurge' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class MemPurge {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct LUID { public uint Lo; public uint Hi; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct TP { public int Count; public LUID Luid; public int Attr; }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr h, int acc, out IntPtr tok);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LookupPrivilegeValueW(string host, string name, out LUID luid);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr tok, bool off, ref TP tp, int len, IntPtr prev, IntPtr ret);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("ntdll.dll")] static extern int NtSetSystemInformation(int infoClass, ref int info, int len);
+
+    // SeProfileSingleProcessPrivilege 默认在管理员令牌里是「禁用」的，必须先启用
+    public static bool EnablePrivilege(string name) {
+        IntPtr tok; if (!OpenProcessToken(GetCurrentProcess(), 0x28, out tok)) return false;
+        LUID luid; if (!LookupPrivilegeValueW(null, name, out luid)) return false;
+        TP tp = new TP(); tp.Count = 1; tp.Luid = luid; tp.Attr = 2;   // SE_PRIVILEGE_ENABLED
+        if (!AdjustTokenPrivileges(tok, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) return false;
+        return Marshal.GetLastWin32Error() == 0;                        // 1223 = 没这个特权
+    }
+    public static int Purge() { int v = 4; return NtSetSystemInformation(80, ref v, 4); }  // 80=SystemMemoryListInformation, 4=PurgeStandbyList
+}
+'@
+    }
+    [void][MemPurge]::EnablePrivilege('SeProfileSingleProcessPrivilege')
+    return [MemPurge]::Purge()
+}
+
 
 function MBOf($bytes) {
     if (-not $bytes) { return 0.0 }
@@ -383,7 +435,9 @@ function Step-Resettle {
 }
 
 # ---------------- 入口 ----------------
+Trace 'entry: 参数读完'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+Trace ('entry: isAdmin=' + $isAdmin)
 
 # 提权重入分支：只做一件事，写完结果就退出
 if ($ServiceStep -ne '') {
@@ -425,6 +479,32 @@ if ($Mode -eq 'Full') { Step-ReportOnly }
 
 Step-Resettle
 
+# ---------------- 清 standby（待机列表） ----------------
+# 和任务管理器「清空 standby 列表」是同一个系统调用；差额通常是 GB 级，但必须管理员身份。
+# 界面双击 → schtasks 跑 NotchMonOptimize（Highest）时天然就是管理员，所以“点一次 UAC 装任务”之后每次点都能用上。
+$purgeRes = $null
+$isAdmin = Test-Admin
+if ($isAdmin -and -not $NoPurge) {
+    try {
+        $pb = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory / 1024
+        Trace 'standby: 开始调用'
+        $st = Invoke-PurgeStandby
+        Trace ('standby: 返回 0x' + ('{0:X8}' -f $st))
+        Start-Sleep -Milliseconds 900
+        $pa = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory / 1024
+        if ($st -eq 0) {
+            $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; GainMB = [int]($pa - $pb); Status = 0 }
+            LogLine ('standby | 已清空待机列表：可用 ' + [math]::Round($pb/1024,2) + ' GB -> ' + [math]::Round($pa/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f [int]($pa - $pb)) + ' MB）')
+        } else {
+            LogLine ('standby | 调用失败 0x' + ('{0:X8}' -f $st) + '（令牌里没有 SeProfileSingleProcessPrivilege，或系统拒绝）')
+        }
+    } catch {
+        LogLine ('standby | 出错 ' + $_.Exception.Message + '（不影响后面的空闲扫描）')
+    }
+} elseif (-not $isAdmin) {
+    LogLine 'standby | 当前不是管理员，跳过清待机列表（跑一次 setup-optimize-task.ps1 装任务后，每次点击都是最高权限）'
+}
+
 # ---------------- 空闲扫描（只在 -Idle 时跑） ----------------
 # 逻辑：先静观 ObserveSec 秒（默认 90，可 10–180），按“这几十秒里动没动”分级，
 # 然后对真闲的收工作集（便宜、可逆），对“完全没有窗口”的真闲者才关进程。
@@ -455,6 +535,9 @@ foreach ($r in $script:rec) {
 }
 $freeNow = FreeGB
 
+if ($purgeRes) {
+    $msg += "`r`n清 standby：可用 " + [math]::Round($purgeRes.BeforeMB/1024,2) + ' GB → ' + [math]::Round($purgeRes.AfterMB/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB）' + "`r`n"
+}
 if ($idleRes) {
     # 以“空闲扫描”这条主线开口径：可用内存从观察起点一路算到此刻，别再用“共回收 0 MB”误导
     $msg = '当前可用 ' + $freeNow + ' GB（空闲扫描起点 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB）'
@@ -482,7 +565,9 @@ if ($script:notes.Count -gt 0) {
 if ($idleRes) {
     $msg += "`r`n空闲扫描（观察 $ObserveSec 秒）：收工作集 " + $idleRes.Trimmed + ' 个'
     if ($idleRes.TrimTry -gt $idleRes.Trimmed) { $msg += '（尝试 ' + $idleRes.TrimTry + ' 个，有 ' + ($idleRes.TrimTry - $idleRes.Trimmed) + ' 个被系统保护、没收动）' }
-    $msg += '、关进程 ' + $idleRes.Closed + ' 个；'
+    $msg += '、关进程 ' + $idleRes.Closed + ' 个'
+    if ($idleRes.CloseFail -gt 0) { $msg += '（另有 ' + $idleRes.CloseFail + ' 个有窗口的发了关闭请求但没退，弹框的没强杀）' }
+    $msg += '；'
     $msg += '可用 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB → ' + [math]::Round($idleRes.AfterMB/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f $idleRes.GainMB) + ' MB）' + "`r`n"
     if ($idleRes.B.Count -gt 0) {
         $msg += '有窗口但闲着（只收了内存页，没关）：'

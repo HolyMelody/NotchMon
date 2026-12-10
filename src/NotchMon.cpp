@@ -1015,6 +1015,9 @@ static void TrayHintOnce(void)
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
 }
 
+// 卡片模块在前面定义、这里先声明：点优化要立刻把“进行中”卡片亮出来
+static void CardShowRun(void);
+
 // 任务二接入：拉起 Optimize.ps1 -Safe
 // 改成 CreateProcess + 拿到进程句柄：药丸里的扫光以“脚本真的还在跑”为界，跑完立刻收束。
 // CREATE_NO_WINDOW：不弹黑框（否则黑框会盖在脚本最后弹出的汇总框上面）
@@ -1041,6 +1044,7 @@ static void DoOptimize(void)
     if (g_proc)                                  // 上一轮还在跑：动画照给，脚本不叠第二次
     {
         UiLog("optimize already running\n");
+        CardShowRun();                           // 上一轮还没收尾，把进度牌重新亮出来
         return;
     }
 
@@ -1051,6 +1055,7 @@ static void DoOptimize(void)
         return;
     }
     g_lastOpt = now2 ? now2 : 1;
+    CardShowRun();                               // 立刻给反馈：卡片先当秒表，结果出来再换内容
 
     // 1) 优先走最高权限计划任务：任务以 Highest 运行，脚本里「重启 AudioSrv」直接生效，全程不弹 UAC。
     //    任务没装时 schtasks 返回非 0，落到下面的直跑路径。
@@ -1198,7 +1203,9 @@ static CardRow g_cRows[CARD_ROWS];
 static int     g_cRowsN = 0;
 static wchar_t g_cHead[80] = L"", g_cDelta[28] = L"", g_cSub[120] = L"";
 static wchar_t g_cMute[180] = L"", g_cTime[24] = L"";
+static wchar_t g_cTitleL[32] = L"本次优化", g_cTitleR[48] = L"";
 static int     g_cDeltaKind = 0;
+static int     g_cardMode = 0;   // 0=结果卡 1=进行中 2=跑完但没拿到结果
 
 static HWND    g_card = NULL;
 static HDC     g_cdDc = NULL;
@@ -1410,20 +1417,17 @@ static void CardPaint(void)
     // 标题行：左边“本次优化”，右边时间 + 关闭按钮
     g_cdClose.left = R - PX(CD_PAD) - PX(20); g_cdClose.top = y - PX(4);
     g_cdClose.right = g_cdClose.left + PX(20); g_cdClose.bottom = g_cdClose.top + PX(20);
-    CDText(g_cdDc, g_cfSmall, L"本次优化", x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
+    CDText(g_cdDc, g_cfSmall, g_cTitleL, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
            COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    {
-        wchar_t tbuf[40];
-        swprintf_s(tbuf, 40, L"%ls 优化完成", g_cTime);
-        CDText(g_cdDc, g_cfSmall, tbuf, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
-               RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    }
+    CDText(g_cdDc, g_cfSmall, g_cTitleR, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
+           RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     // ✕
     CDText(g_cdDc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
            RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     y += PX(CD_TITLE_H);
 
     // 大字结论 + 右侧差值胶囊
+    if (g_cDelta[0])
     {
         // 差值画成一颗有色胶囊，一眼能看出涨还是跌
         COLORREF tc = (g_cDeltaKind == 2) ? COL_DROP : ((g_cDeltaKind == 1) ? COL_MUTED : COL_GAIN);
@@ -1442,6 +1446,11 @@ static void CardPaint(void)
         CDText(g_cdDc, g_cfTitle, g_cDelta, x1 - tw, ty, tw, th, tc,
                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         CDText(g_cdDc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD) - tw - PX(14), PX(CD_HEAD_H),
+               COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    else
+    {
+        CDText(g_cdDc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD), PX(CD_HEAD_H),
                COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     y += PX(CD_HEAD_H);
@@ -1588,14 +1597,54 @@ static void CardPaint(void)
     UiLog("card paint: %dx%d at %d,%d ok=%d err=%lu\n", TW, TH, pt.x, pt.y, (int)ok, (unsigned long)GetLastError());
 }
 
+static void CardEnsure(void)
+{
+    if (g_card) return;
+    g_card = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                             CLS_CARD, L"MiniMonResult", WS_POPUP,
+                             0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!g_card) UiLog("card create failed\n");
+}
+
+// 进行中：把同一张卡片当成进度牌来用（不复用第二个窗口，避免两张卡叠在一起）
+static void CardRunText(void)
+{
+    DWORD el = 0;
+    if (g_runStart) { DWORD now = GetTickCount(); el = (now > g_runStart) ? (now - g_runStart) / 1000 : 0; }
+
+    wcscpy_s(g_cTitleL, 32, L"优化进行中");
+    wcsncpy_s(g_cTitleR, 48, L"静观中", _TRUNCATE);
+    swprintf_s(g_cHead, 80, L"%lu:%02lu", (unsigned long)(el / 60), (unsigned long)(el % 60));
+    wcsncpy_s(g_cSub, 120, L"正在静观 · 90 秒后才动手，整轮约 2–3 分钟", _TRUNCATE);
+    wcsncpy_s(g_cMute, 180, L"出结果后这张卡自动换成结论卡", _TRUNCATE);
+    g_cDelta[0] = 0;
+    g_cRowsN = 0;
+    g_cDeltaKind = 1;
+}
+
+static void CardShowRun(void)
+{
+    CardEnsure();
+    if (!g_card) return;
+    g_cardMode = 1;
+    CardRunText();
+    CardPaint();
+    ShowWindow(g_card, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(g_card, 9, 1000, NULL);
+    UiLog("card run: shown\n");
+}
+
 static void CardShow(void)
 {
-    if (!g_card)
+    CardEnsure();
+    if (!g_card) return;
+    g_cardMode = 0;
+    wcscpy_s(g_cTitleL, 32, L"本次优化");
     {
-        g_card = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                                 CLS_CARD, L"MiniMonResult", WS_POPUP,
-                                 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
-        if (!g_card) { UiLog("card create failed\n"); return; }
+        wchar_t tbuf[48];
+        swprintf_s(tbuf, 48, L"%ls 优化完成", g_cTime);
+        wcsncpy_s(g_cTitleR, 48, tbuf, _TRUNCATE);
     }
     g_cdLeft = 20;
     g_cdTicks = 0;
@@ -1631,6 +1680,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 9)
         {
+            if (g_cardMode == 1) return 0;            // 进行中卡片不倒计时，等结果来换卡
             g_cdTicks++;
             if (g_cdTicks >= 45) { KillTimer(h, 9); ShowWindow(h, SW_HIDE); return 0; }   // 40 秒硬上限
             if (g_cdHover) return 0;                 // 鼠标压在上面就暂停倒计时
@@ -1742,6 +1792,26 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             // 优化结果落地就弹自绘卡片（脚本写文件 → 这里 1 秒内发现）
             CardPoll();
 
+            // 进行中卡片每秒刷一次秒表：点了之后马上有东西在动，不用干等两三分钟
+            if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
+            {
+                DWORD el = (g_runStart && GetTickCount() > g_runStart) ? (GetTickCount() - g_runStart) / 1000 : 0;
+                if (el > 300)                        // 计划任务那条路拿不到退出码，用 5 分钟兜住“根本没跑起来”
+                {
+                    g_cardMode = 2;
+                    wcsncpy_s(g_cTitleR, 48, L"超时", _TRUNCATE);
+                    wcsncpy_s(g_cSub, 120, L"等了 5 分钟也没等到结果", _TRUNCATE);
+                    wcsncpy_s(g_cMute, 180, L"点看日志能看到卡在哪一步；多半是计划任务卡在 Running", _TRUNCATE);
+                    g_cdLeft = 20; g_cdTicks = 0;
+                    CardPaint();
+                }
+                else
+                {
+                    CardRunText();
+                    CardPaint();
+                }
+            }
+
             // 优化脚本进程收尾：只记退出码、放掉句柄，动画自己走完（2.4 秒固定）
             if (g_proc && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0)
             {
@@ -1750,6 +1820,17 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 CloseHandle(g_proc);
                 g_proc = NULL;
                 UiLog("optimize done rc=%lu\n", (unsigned long)rc);
+
+                // 脚本退了但卡片还停在“进行中”：说明它没写出结果（早期报错），说清楚，别让进度牌一直转
+                if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
+                {
+                    g_cardMode = 2;
+                    wcsncpy_s(g_cTitleR, 48, L"已结束", _TRUNCATE);
+                    wcsncpy_s(g_cSub, 120, L"脚本已退出，但没有写出结果（多半是中途报错）", _TRUNCATE);
+                    wcsncpy_s(g_cMute, 180, L"点看日志能看到卡在哪一步；修好后重跑一次即可", _TRUNCATE);
+                    g_cdLeft = 20; g_cdTicks = 0;
+                    CardPaint();
+                }
             }
 
             // 前台全屏就藏起来，退出全屏再回来（只在可见时判断）
@@ -1843,6 +1924,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         HMODULE u = GetModuleHandleW(L"user32.dll");
         fn_spdac f2 = u ? (fn_spdac)GetProcAddress(u, "SetProcessDpiAwarenessContext") : NULL;
         if (!f2 || !f2((HANDLE)-4)) SetProcessDPIAware();
+    }
+
+    // 单实例：两个界面进程会各画一张卡片、各挂一个托盘图标，屏幕上看就是“几张卡叠在一起”
+    {
+        static HANDLE mtx = NULL;
+        mtx = CreateMutexW(NULL, TRUE, L"Local\\MiniMonUI_v1");
+        if (mtx && GetLastError() == ERROR_ALREADY_EXISTS)
+        {
+            FILE* f = _wfopen(L"D:\\Wu\\NotchMon\\diag\\ui.log", L"a, ccs=UTF-8");
+            if (f) { fwprintf(f, L"second instance blocked, exiting\n"); fclose(f); }
+            return 0;
+        }
     }
 
     { HDC dc = GetDC(NULL); if (dc) { g_dpi = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL, dc); } }

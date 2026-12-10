@@ -24,7 +24,7 @@ if ($To -eq 'old') {
     $files += @{ src = Join-Path $Bak 'NotchMon.exe.20261210.bak';     dst = Join-Path $Root 'NotchMon.exe';     size = 24064; sha = 'D25F337FA8D66AF7366BD42A1C0DBA1B27288896C7E02EF28A209F562ED601E4' }
     $files += @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 } else {
-    $files += @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 81408; sha = '' }
+    $files += @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 95232; sha = '' }
     $files += @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '' }
 }
 

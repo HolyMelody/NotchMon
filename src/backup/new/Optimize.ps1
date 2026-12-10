@@ -585,19 +585,23 @@ $msg += "`r`n日志：" + $LogPath
 $card = New-Object System.Collections.Generic.List[string]
 $card.Add('time|' + (Get-Date).ToString('HH:mm'))
 
-if ($idleRes) { $fromMB = [double]($idleRes.ActMB) } else { $fromMB = [double]$freeNow * 1024 + [double]$reclaimed }
+if ($purgeRes) { $fromMB = [double]$purgeRes.BeforeMB }   # 起点用“点下去那一刻”的可用，别把清 standby 的收益藏在起点里
+elseif ($idleRes) { $fromMB = [double]($idleRes.ActMB) }
+else { $fromMB = [double]$freeNow * 1024 + [double]$reclaimed }
 $toMB = [double]$freeNow * 1024
 $deltaMB = [int]($toMB - $fromMB)
 $dstyle = if ($deltaMB -ge 60) { 'g' } elseif ($deltaMB -le -60) { 'd' } else { 'n' }
 $card.Add(('head|{0:0.00} → {1:0.00} GB' -f ($fromMB / 1024), ($toMB / 1024)))
 $card.Add(('delta|{0}{1} MB|{2}' -f $(if ($deltaMB -ge 0) { '+' } else { '-' }), [math]::Abs($deltaMB), $dstyle))
 $subParts = @()
-if ($purgeRes) { $subParts += ('清 standby ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB') }
 if ($idleRes) { $subParts += ('观察 ' + $ObserveSec + ' 秒后实测') }
 if ($subParts.Count -gt 0) { $card.Add('sub|' + ($subParts -join ' · ')) }
 
 # 真回收：常规步骤实测差 + 关掉的进程（驻留大小按关那一刻算，写明是驻留，不冒充“实测差”）
 $gainRows = @()
+if ($purgeRes -and [int]$purgeRes.GainMB -gt 40) {
+    $gainRows += [pscustomobject]@{ MB = [int]$purgeRes.GainMB; Text = '清空待机列表（standby）' }
+}
 foreach ($r in $script:rec) {
     $sv = $r.SettledMB
     if ($null -eq $sv) { $sv = $r.AfterMB }

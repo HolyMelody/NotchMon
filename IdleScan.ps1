@@ -91,7 +91,7 @@ $IdleWhite = @(    'system','registry','memory compression','idle','smss','csrss
     'vmmem','vmwp','wslservice','docker','vmmemwsl',
     'audiodg','spoolsv','taskhostw','dllhost','wmiprvse','officeclicktorun','office',
     'mihomo','clash','v2ray','sing-box','nekoray',
-    'notchmon','notchmonsens','winshun','winshunlite','devinservice',
+    'notchmon','notchmonsens','winshun','winshunlite','devinservice','devin',
     'powershell','pwsh','conhost','windowsterminal',
     'doubao','workbuddy',
     'chrome','msedge','msedgewebview2','firefox','brave','opera','vivaldi','browser',
@@ -323,17 +323,20 @@ function Invoke-IdleScan {
     }
 
     $sum1 = [int](($A1 | Measure-Object WS -Sum).Sum)
+    # A1g 的项同时也在 A2 里（先收页再请求关闭），汇总时要去重，别把同一块内存算两遍
+    $A2rep = @($A2 | Where-Object { $_.Why -ne '有窗口但真闲（请求正常关闭）' })
     $sum2 = [int](($A2 | Measure-Object WS -Sum).Sum)
+    $sum2r = [int](($A2rep | Measure-Object WS -Sum).Sum)
     $expNote = ''
     if ($script:PolExpired -gt 0) { $expNote = '（另有过期失效 ' + $script:PolExpired + ' 条）' }
-    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个' + $expNote + ' · 其余 ' + $C)
+    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 收页 ' + $A2rep.Count + ' 个（驻留 ' + $sum2r + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个' + $expNote + ' · 其余 ' + $C)
     foreach ($x in ($A1 | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A1] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB 跑了 ' + $x.AgeMin + ' 分')
     }
     foreach ($x in ($A1g | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A1g] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's 跑了 ' + $x.AgeMin + ' 分（有窗口，请求关闭）')
     }
-    foreach ($x in ($A2 | Sort-Object WS -Descending | Select-Object -First 8)) {
+    foreach ($x in ($A2rep | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A2] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB')
     }
     foreach ($x in ($B | Sort-Object WS -Descending | Select-Object -First 8)) {
@@ -341,7 +344,7 @@ function Invoke-IdleScan {
     }
 
     if (-not $Apply) {
-        & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
+        & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2rep.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2r) + ' MB')
         return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks }
     }
 

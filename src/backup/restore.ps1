@@ -1,8 +1,11 @@
 ﻿<#
   restore.ps1 —— NotchMon 版本回滚 / 重放
   用法：
-    restore.ps1            恢复旧版（2026-12-10 改造前：四行竖排卡片 393x196，带拖动和右键菜单）
-    restore.ps1 -To new    切回新版（700x48 单行三项 CPU/MEM/TEMP、鼠标穿透、托盘+热键）
+    restore.ps1 -Check      只核对：两套备份是否齐全、哈希是否对得上、当前装的是哪一套（不改任何文件）
+    restore.ps1 -To old     恢复旧版（2026-12-10 改造前：四行竖排卡片 393x196，带拖动和右键菜单）
+    restore.ps1 -To new     切回新版（700x48 单行三项 CPU/MEM/TEMP、鼠标穿透、托盘+热键）
+
+  注意：不带参数只打印用法，不会动手（早先默认 -To old，敲错的代价太大）。
 
   为什么必须成对替换：
     新版 SensData 删了 stagnant、加了 freqMHz 和 magic，结构变了。
@@ -11,7 +14,8 @@
 #>
 param(
     [ValidateSet('old', 'new')]
-    [string]$To = 'old'
+    [string]$To,
+    [switch]$Check
 )
 
 $ErrorActionPreference = 'Stop'
@@ -19,18 +23,48 @@ $Root = 'D:\Wu\NotchMon'
 $Bak  = Join-Path $Root 'src\backup'
 $NewD = Join-Path $Bak 'new'
 
-$files = @()
-if ($To -eq 'old') {
-    $files += @{ src = Join-Path $Bak 'NotchMon.exe.20261210.bak';     dst = Join-Path $Root 'NotchMon.exe';     size = 24064; sha = 'D25F337FA8D66AF7366BD42A1C0DBA1B27288896C7E02EF28A209F562ED601E4' }
-    $files += @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
-} else {
-    $files += @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 118272; sha = 'C5916E767A6E7E34CC6FC01CB65E19DE20241483C439FE818790CEFE600C907E' }
-    $files += @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '435CC063F79713F152E0EE4F093F280FA1D70683024137CE0D46BF547A3D5A4D' }
-    $files += @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 32875; sha = '749EE93BE24106174D40248D4EFA64974D67313B26C8D9447ACDB15255C0F4D7' }
-    $files += @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 22462; sha = '81F0CDB995B2640EE1952A4AEF91CEE5DED1CBEB4E442AD50B789915BE7C2F49' }
+$oldFiles = @(
+    @{ src = Join-Path $Bak 'NotchMon.exe.20261210.bak';     dst = Join-Path $Root 'NotchMon.exe';     size = 24064; sha = 'D25F337FA8D66AF7366BD42A1C0DBA1B27288896C7E02EF28A209F562ED601E4' }
+    @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
+)
+$newFiles = @(
+    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 118272; sha = 'C5916E767A6E7E34CC6FC01CB65E19DE20241483C439FE818790CEFE600C907E' }
+    @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '435CC063F79713F152E0EE4F093F280FA1D70683024137CE0D46BF547A3D5A4D' }
+    @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 32875; sha = '749EE93BE24106174D40248D4EFA64974D67313B26C8D9447ACDB15255C0F4D7' }
+    @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 22754; sha = '0B570FB74C420DF02C42ADF8A081D785F4C0B86589F6E7C0288D88DF920EBFD1' }
+)
+
+function Show-Set($title, $list) {
+    Write-Host ("  [" + $title + "]")
+    foreach ($f in $list) {
+        $srcOK = Test-Path -LiteralPath $f.src
+        $srcLen = if ($srcOK) { (Get-Item -LiteralPath $f.src).Length } else { 0 }
+        $srcHash = if ($srcOK) { (Get-FileHash -LiteralPath $f.src -Algorithm SHA256).Hash } else { '' }
+        $dstOK = Test-Path -LiteralPath $f.dst
+        $dstLen = if ($dstOK) { (Get-Item -LiteralPath $f.dst).Length } else { 0 }
+        $newOK = ($srcOK -and $srcLen -eq $f.size -and $srcHash -eq $f.sha)
+        $installed = ($dstOK -and $dstLen -eq $f.size)
+        Write-Host ("    " + (Split-Path $f.dst -Leaf).PadRight(16) + " 备份 " + $(if ($newOK) { 'OK' } else { '坏/缺' }) + " (" + $srcLen + ")   盘上 " + $(if ($installed) { '是这一套' } else { '不是' }) + " (" + $dstLen + ")")
+    }
 }
 
-Write-Host ("== NotchMon 回滚到 " + $To + " 版 ==")
+if ($Check) {
+    Write-Host '== NotchMon 备份与当前版本核对 =='
+    Show-Set 'old' $oldFiles
+    Show-Set 'new' $newFiles
+    $ui = @(Get-Process -Name NotchMon -ErrorAction SilentlyContinue)
+    $sens = @(Get-Process -Name NotchMonSens -ErrorAction SilentlyContinue)
+    Write-Host ("  进程：UI " + $ui.Count + " 个，reader " + $sens.Count + " 个")
+    return
+}
+
+if (-not $To) {
+    Write-Host '用法：restore.ps1 -Check | restore.ps1 -To old | restore.ps1 -To new'
+    Write-Host '（不带参数不动手）'
+    return
+}
+
+$files = if ($To -eq 'old') { $oldFiles } else { $newFiles }
 
 foreach ($f in $files) {
     if (-not (Test-Path -LiteralPath $f.src)) { throw ("缺少备份文件: " + $f.src) }

@@ -213,6 +213,15 @@ function Invoke-IdleScan {
     }
     $say = { param([string]$s) if (-not $Quiet) { Write-Host $s } }
 
+    # 进度写盘：给界面卡片做倒计时用。格式 prog|<阶段>|<总秒>|<阶段起点 unix 秒>
+    function Idle-Prog([string]$label, [int]$sec) {
+        try {
+            $t0 = [int][math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds)
+            [IO.File]::WriteAllText('D:\Wu\NotchMon\optimize_progress.txt', ('prog|' + $label + '|' + $sec + '|' + $t0),
+                (New-Object Text.UTF8Encoding($false)))
+        } catch {}
+    }
+
     # ---------------- 常驻采样历史（NotchMon.exe 每 10 秒写一次 idle_hist.txt） ----------------
     # 有 ≥6 档（≈60 秒）历史：观察窗口缩到 6 秒，只做“现在确实没动”的确认；
     # 没有历史（刚开机 / 界面没起）：退回 90 秒现场观察，行为与以前一致。
@@ -240,9 +249,14 @@ function Invoke-IdleScan {
         } catch { $hist = @{}; $histTicks = 0 }
     }
     $quick = ($histTicks -ge 6 -and $hist.Count -gt 0)
+    $half = ($histTicks -ge 3 -and $hist.Count -gt 0)
     if ($ObserveSec -lt 4) { $ObserveSec = 4 }
     if ($quick -and $ObserveSec -gt 6) { $ObserveSec = 6 }
-    if ($quick) {
+    elseif ($half -and $ObserveSec -gt 20) { $ObserveSec = 20; $quick = $true }
+    if ($quick -and $histTicks -lt 6) {
+        & $logf ('证据：常驻采样 ' + $histTicks + ' 档（≈' + ($histTicks * 10) + ' 秒，' + $histAge + ' 秒前刚更新，' + $hist.Count + ' 个进程）→ 现场补 ' + $ObserveSec + ' 秒确认')
+    }
+    elseif ($quick) {
         & $logf ('证据：常驻采样 ' + $histTicks + ' 档（≈' + ($histTicks * 10) + ' 秒，' + $histAge + ' 秒前刚更新，' + $hist.Count + ' 个进程）→ 现场只补 ' + $ObserveSec + ' 秒确认')
     }
     else {
@@ -251,8 +265,17 @@ function Invoke-IdleScan {
 
     $avail0 = Idle-AvailMB
     & $logf ('观察 ' + $ObserveSec + ' 秒…（起点可用 ' + [math]::Round($avail0/1024,2) + ' GB）')
+    Idle-Prog '静观中' ($ObserveSec + 40)      # +40：观察完还要收页/复核，别让倒计时先跑到 0 卡住不动
 
     $base = Idle-Snapshot
+    # 命令行一次问全表：原来在分类循环里按进程逐条 Get-CimInstance，一百来个候选就是一两分钟，
+    # 这才是“说 6 秒、实际扫了 5 分钟”的主因（日志时间戳能对上）
+    $cmdMap = @{}
+    try {
+        foreach ($c in (Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Select-Object ProcessId, CommandLine)) {
+            if ($c.ProcessId) { $cmdMap[[int]$c.ProcessId] = [string]$c.CommandLine }
+        }
+    } catch {}
     $agg = @{}
     $deadline = (Get-Date).AddSeconds($ObserveSec)   # 按墙钟算：说 90 秒就 90 秒，不被采样开销拖长
     while ((Get-Date) -lt $deadline) {
@@ -297,7 +320,7 @@ function Invoke-IdleScan {
         if ($p.Start) { try { $ageMin = ((Get-Date) - $p.Start).TotalMinutes } catch {} }
         if ($ageMin -lt $MinAgeMin) { $CSkip++; $C++; continue }   # 刚起来的别碰
         $cmd = ''
-        try { $cmd = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.Pid) -ErrorAction SilentlyContinue).CommandLine } catch {}
+        try { $cmd = [string]$cmdMap[[int]$p.Pid] } catch {}
 
         # 连“收工作集”都不该碰的：收了立刻长回去，或收了会卡（WSL 换页/杀毒重扫/豆包正在说话）
         $trimBlock = $false
@@ -345,17 +368,28 @@ function Invoke-IdleScan {
 
     if (-not $Apply) {
         & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2rep.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2r) + ' MB')
-        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks }
+        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks; ObservedSec = $ObserveSec }
     }
 
-    # 先收工作集（便宜、可逆、不丢状态）
+    # 先收工作集（便宜、可逆、不丢状态），但要限速：
+    # 十来个进程在同一瞬间 EmptyWorkingSet 会把页错误打满，机器看着像卡死（上一轮 -1130 MB 冒烟就是这么来的）
     $availAct = Idle-AvailMB          # 动手前这一刻的可用内存：卡片拿它当“起点”，不含前面 90 秒的自然波动
     $trimmed = 0
     $trimTry = 0
     $trimMB = 0
-    foreach ($x in @($A2) + @($A1)) {
-        $trimTry++
-        if ([IdleWin]::Trim($x.Pid)) { $trimmed++; $trimMB += [int]$x.WS }
+    if ($availAct -lt 3072) {
+        & $logf ('可用只有 ' + [math]::Round($availAct/1024,2) + ' GB：这轮只关进程、不收工作集（内存越紧，收页越容易反噬）')
+    }
+    else {
+        Idle-Prog '收页中' ([int](@($A2).Count + @($A1).Count) + 20)
+        $n = 0
+        foreach ($x in @($A2) + @($A1)) {
+            $n++
+            if ($n -gt 3) { Start-Sleep -Milliseconds 600; $n = 1 }   # 每批最多 3 个，批间 0.6 秒
+            $trimTry++
+            if ([IdleWin]::Trim($x.Pid)) { $trimmed++; $trimMB += [int]$x.WS }
+            Start-Sleep -Milliseconds 300
+        }
     }
     # 1) 有窗口但真闲的：只发 WM_CLOSE 请它自己退，等 3 秒；弹了保存/确认框就不强来
     $closed = 0; $closeFail = 0
@@ -397,6 +431,7 @@ function Invoke-IdleScan {
     }
 
     $avail1 = Idle-AvailMB
+    Idle-Prog '复核中' 15
     Start-Sleep -Seconds 15
     $avail2 = Idle-AvailMB
     & $logf ('动手：收工作集 ' + $trimmed + ' 个（尝试 ' + $trimTry + ' 个）· 关进程 ' + $closed + ' 个 · 请求了没退 ' + $closeFail + ' 个')
@@ -407,7 +442,7 @@ function Invoke-IdleScan {
         A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C
         BeforeMB = $avail0; AfterMB = $avail2
         Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry; CloseFail = $closeFail
-        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks
+        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks; ObservedSec = $ObserveSec
         GainMB = [int]($avail2 - $avail0)
     }
 }

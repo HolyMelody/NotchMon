@@ -52,6 +52,13 @@ function LogLine([string]$s) {
 }
 
 function Say([string]$s) { Write-Host $s }
+function WriteProg([string]$label, [int]$sec) {        # 给界面卡片做倒计时：prog|<阶段>|<总秒>|<起点 unix 秒>
+    try {
+        $t0 = [int][math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalSeconds)
+        [IO.File]::WriteAllText((Join-Path $Root 'optimize_progress.txt'), ('prog|' + $label + '|' + $sec + '|' + $t0),
+            (New-Object Text.UTF8Encoding($false)))
+    } catch {}
+}
 
 # ---------------- 管理员相关（一次授权才有意义的那几件事） ----------------
 function Test-Admin {
@@ -453,6 +460,7 @@ Say ''
 Say ('== NotchMon 一键优化 == 档位：' + $Mode + '   管理员：' + $isAdmin)
 Say ('   可用内存（前）：' + (FreeGB) + ' GB')
 LogLine ('===== 开始 mode=' + $Mode + ' admin=' + $isAdmin + ' =====')
+WriteProg '准备中' 15
 
 $freeBefore = FreeGB
 
@@ -594,7 +602,11 @@ $dstyle = if ($deltaMB -ge 60) { 'g' } elseif ($deltaMB -le -60) { 'd' } else { 
 $card.Add(('head|{0:0.00} → {1:0.00} GB' -f ($fromMB / 1024), ($toMB / 1024)))
 $card.Add(('delta|{0}{1} MB|{2}' -f $(if ($deltaMB -ge 0) { '+' } else { '-' }), [math]::Abs($deltaMB), $dstyle))
 $subParts = @()
-if ($idleRes) { $subParts += ('观察 ' + $ObserveSec + ' 秒后实测') }
+if ($idleRes) {
+    $obsUsed = $ObserveSec
+    if ($idleRes.PSObject.Properties['ObservedSec'] -and [int]$idleRes.ObservedSec -gt 0) { $obsUsed = [int]$idleRes.ObservedSec }
+    $subParts += ('观察 ' + $obsUsed + ' 秒后实测')
+}
 if ($subParts.Count -gt 0) { $card.Add('sub|' + ($subParts -join ' · ')) }
 
 # 真回收：常规步骤实测差 + 关掉的进程（驻留大小按关那一刻算，写明是驻留，不冒充“实测差”）
@@ -663,11 +675,19 @@ $cardShown = $false
 if ($uiOn) {
     try {
         [IO.File]::WriteAllText($resPath, ($card -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 100
-            if (Test-Path -LiteralPath $ackPath) {
-                $ai = (Get-Item -LiteralPath $ackPath).LastWriteTime
-                if ($null -eq $ackSeen -or $ai -gt $ackSeen) { $cardShown = $true; break }
+        # 等界面回执，最多两轮 6 秒；第二轮先把文件重写一遍（新时间戳），
+        # 免得界面那边刚好错过了第一次时间戳变化就彻底没反应
+        for ($round = 0; $round -lt 2 -and -not $cardShown; $round++) {
+            if ($round -eq 1) {
+                Start-Sleep -Milliseconds 300
+                [IO.File]::WriteAllText($resPath, ($card -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+            }
+            for ($i = 0; $i -lt 60; $i++) {
+                Start-Sleep -Milliseconds 100
+                if (Test-Path -LiteralPath $ackPath) {
+                    $ai = (Get-Item -LiteralPath $ackPath).LastWriteTime
+                    if ($null -eq $ackSeen -or $ai -gt $ackSeen) { $cardShown = $true; break }
+                }
             }
         }
         LogLine ('card | 写入 ' + $resPath + '，界面回执=' + $cardShown)
@@ -678,10 +698,11 @@ if ($uiOn) {
     LogLine 'card | 界面没在跑，直接弹文本框'
 }
 
+Remove-Item -LiteralPath (Join-Path $Root 'optimize_progress.txt') -Force -ErrorAction SilentlyContinue
+
 if (-not $cardShown) {
     $wsh2 = New-Object -ComObject WScript.Shell
-    # 界面双击触发的（-NoElevate）让汇总框 15 秒自动消失，不用专门回来点确定；手动跑脚本时仍然等你点
-    $popTimeout = $(if ($NoElevate) { 15 } else { 0 })
-    [void]$wsh2.Popup($msg, $popTimeout, '一键优化汇总', 64)
+    # 卡片没出来才兜底：这个框不再自动消失（15 秒闪一下就走，等于没给结果）
+    [void]$wsh2.Popup($msg, 0, '一键优化汇总', 64)
 }
 exit 0

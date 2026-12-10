@@ -25,6 +25,8 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
+#include <time.h>
+#include <string.h>
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
@@ -1236,6 +1238,7 @@ struct IdleEnt
 
 static IdleEnt g_idle[600];
 static int g_idleN = 0, g_idleTicks = 0;
+static bool g_idleResync = false;      // 从上一份历史继承后，第一档只对齐 CPU/IO 基线，不累计 delta
 
 static int IdleIdx(DWORD pid)
 {
@@ -1267,18 +1270,99 @@ static void IdleFeed(DWORD pid, const wchar_t* leaf, int wsMB,
     }
     else
     {
-        unsigned long long dCpu = cpuNow > g_idle[idx].cpuPrev ? cpuNow - g_idle[idx].cpuPrev : 0;
-        unsigned long long dIo  = ioNow  > g_idle[idx].ioPrev  ? ioNow  - g_idle[idx].ioPrev  : 0;
-        int moved = (dCpu > 200000ULL || dIo > 204800ULL) ? 1 : 0;   // 0.02 秒 CPU 或 200 KB IO 算“动过”
-        g_idle[idx].actMask = (unsigned short)(((g_idle[idx].actMask << 1) | moved) & 0x0FFF);
-        g_idle[idx].cpuSum += dCpu; g_idle[idx].ioSum += dIo;
-        g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
-        if (g_idle[idx].ticksSeen < IDLE_KEEP) g_idle[idx].ticksSeen++;
+        if (g_idleResync && !g_idle[idx].seen)
+        {
+            g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;   // 只对齐基线，别把重启前那段算成“这一档动过”
+        }
+        else
+        {
+            unsigned long long dCpu = cpuNow > g_idle[idx].cpuPrev ? cpuNow - g_idle[idx].cpuPrev : 0;
+            unsigned long long dIo  = ioNow  > g_idle[idx].ioPrev  ? ioNow  - g_idle[idx].ioPrev  : 0;
+            int moved = (dCpu > 200000ULL || dIo > 204800ULL) ? 1 : 0;   // 0.02 秒 CPU 或 200 KB IO 算“动过”
+            g_idle[idx].actMask = (unsigned short)(((g_idle[idx].actMask << 1) | moved) & 0x0FFF);
+            g_idle[idx].cpuSum += dCpu; g_idle[idx].ioSum += dIo;
+            g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
+            if (g_idle[idx].ticksSeen < IDLE_KEEP) g_idle[idx].ticksSeen++;
+        }
     }
     wcsncpy_s(g_idle[idx].name, 64, leaf, 63);
     g_idle[idx].wsMB = wsMB; g_idle[idx].ageSec = ageSec;
     g_idle[idx].wins = 0; g_idle[idx].minim = 0;
     g_idle[idx].seen = true;
+}
+
+// 启动时把上一份 idle_hist.txt 继承下来：不然每次重启进程，历史从 0 档开始，
+// 头一分钟里“优化”只能退回 90 秒现场观察（这就是“既然一直采样，为什么启动后还要等 3 分钟”）
+static void IdleLoadHist(void)
+{
+    HANDLE f = CreateFileW(IDLE_HIST_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(IDLE_HIST_TXT, GetFileExInfoStandard, &fa)) { CloseHandle(f); return; }
+    FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER a, b;
+    a.LowPart = nowFt.dwLowDateTime; a.HighPart = nowFt.dwHighDateTime;
+    b.LowPart = fa.ftLastWriteTime.dwLowDateTime; b.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    int ageSec = (int)((a.QuadPart - b.QuadPart) / 10000000ULL);
+    if (ageSec > 180) { CloseHandle(f); return; }   // 太旧就别继承：拿十分钟前的“闲”去关进程不安全
+
+    static char buf[96 * 1024];
+    DWORD n = 0;
+    ReadFile(f, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(f);
+    if (!n) return;
+    buf[n] = 0;
+
+    int ticks = 0;
+    char* line = buf;
+    while (line && *line)
+    {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        char* s = line;
+        while (*s == '\r' || *s == ' ') s++;
+        if (*s == '#')
+        {
+            const char* t = strstr(s, "ticks=");
+            if (t) ticks = atoi(t + 6);
+        }
+        else if (*s && g_idleN < 600)
+        {
+            char* fld[10];
+            int nf = 1;
+            fld[0] = s;
+            for (char* q = s; *q && nf < 10; q++) if (*q == '|') { *q = 0; fld[nf++] = q + 1; }
+            if (nf >= 10)
+            {
+                IdleEnt& e = g_idle[g_idleN];
+                ZeroMemory(&e, sizeof(e));
+                e.pid = (DWORD)strtoul(fld[0], NULL, 10);
+                if (MultiByteToWideChar(CP_UTF8, 0, fld[1], -1, e.name, 63) <= 0)
+                    wcsncpy_s(e.name, 64, L"?", _TRUNCATE);
+                e.wsMB = atoi(fld[2]); e.ageSec = atoi(fld[3]);
+                e.ticksSeen = atoi(fld[4]);
+                int act = atoi(fld[5]);
+                e.wins = atoi(fld[8]); e.minim = atoi(fld[9]);
+                if (e.ticksSeen < 1) e.ticksSeen = 1;
+                if (e.ticksSeen > IDLE_KEEP) e.ticksSeen = IDLE_KEEP;
+                if (act < 0) act = 0;
+                if (act > 12) act = 12;
+                e.actMask = act > 0 ? (unsigned short)((1u << act) - 1) : (unsigned short)0;
+                int tk = e.ticksSeen;
+                e.cpuSum = (unsigned long long)atoi(fld[6]) * 10000ULL * (unsigned long long)tk;
+                e.ioSum  = (unsigned long long)atoi(fld[7]) * 1024ULL * (unsigned long long)tk;
+                e.seen = false;                 // 交给第一档采样去确认这进程还在
+                g_idleN++;
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    if (ticks > IDLE_KEEP) ticks = IDLE_KEEP;
+    if (ticks < 1) ticks = 1;
+    g_idleTicks = ticks;
+    g_idleResync = true;
+    UiLog("idle hist: carried %d pids, ticks=%d, age=%ds\n", g_idleN, g_idleTicks, ageSec);
 }
 
 // 一次 NtQuerySystemInformation 拿全表（1–3 ms），比 300 次 OpenProcess 便宜一个数量级。
@@ -1356,11 +1440,14 @@ static void IdleSample(void)
     for (int i = 0; i < g_idleN; i++) if (g_idle[i].seen) g_idle[w++] = g_idle[i];
     g_idleN = w;
     if (g_idleTicks < IDLE_KEEP) g_idleTicks++;
+    g_idleResync = false;                       // 第一档走完，后面恢复正常差分
 
     // 整轮写一次文件（168 行逐行 WriteFile 要 20 ms，攒起来一次写只要 1 ms）
     static char obuf[96 * 1024];
     int o = 0;
-    o += snprintf(obuf + o, sizeof(obuf) - o, "# interval=10 ticks=%d keep=%d\r\n", g_idleTicks, IDLE_KEEP);
+    o += snprintf(obuf + o, sizeof(obuf) - o, "# interval=10 ticks=%d keep=%d ts=%llu\r\n",
+                  g_idleTicks, IDLE_KEEP,
+                  (unsigned long long)(nowT / 10000000ULL - 11644473600ULL));
     for (int i = 0; i < g_idleN && o < (int)sizeof(obuf) - 512; i++)
     {
         IdleEnt& e = g_idle[i];
@@ -1392,6 +1479,7 @@ static void IdleSample(void)
 #define CLS_POL   L"NotchMonPolicy"
 #define RESULT_TXT L"D:\\Wu\\NotchMon\\optimize_result.txt"
 #define RESULT_ACK L"D:\\Wu\\NotchMon\\optimize_result.ack"
+#define PROGRESS_TXT L"D:\\Wu\\NotchMon\\optimize_progress.txt"   // 进行中的阶段/总时长，给倒计时用
 
 enum { CK_GAIN = 0, CK_NOM = 1, CK_DROP = 2 };
 struct CardRow { wchar_t label[160]; wchar_t val[28]; int kind; };
@@ -1823,17 +1911,96 @@ static void CardEnsure(void)
     if (!g_card) UiLog("card create failed\n");
 }
 
+// 读 optimize_progress.txt：prog|<阶段名>|<总秒>|<阶段开始的 unix 秒>
+// 返回 true = 读到有效内容；ageSec 回传这个文件多少秒没更新（用来感知“脚本卡住了”）
+static bool CardProgress(wchar_t* label, int cap, int* total, long long* rem, int* ageSec)
+{
+    HANDLE h = CreateFileW(PROGRESS_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[512]; DWORD n = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(h);
+    if (n == 0) return false;
+    buf[n] = 0;
+    wchar_t wbuf[512];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)n, wbuf, 500);
+    if (wn <= 0) return false;
+    wbuf[wn] = 0;
+    for (wchar_t* p = wbuf; *p; p++) if (*p == L'\r' || *p == L'\n') { *p = 0; break; }
+
+    wchar_t* f[5] = { wbuf, NULL, NULL, NULL, NULL };
+    int nf = 1;
+    for (wchar_t* q = wbuf; *q && nf < 5; q++) if (*q == L'|') { *q = 0; f[nf++] = q + 1; }
+    if (nf < 4 || wcscmp(f[0], L"prog")) return false;
+
+    if (label && cap > 1) wcsncpy_s(label, cap, f[1], _TRUNCATE);
+    int tot = _wtoi(f[2]);
+    long long start = _wtoi64(f[3]);
+    if (tot <= 0 || start <= 0) return false;
+    if (total) *total = tot;
+    if (rem) *rem = (long long)tot - ((long long)time(NULL) - start);
+    if (ageSec)
+    {
+        *ageSec = 9999;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (GetFileAttributesExW(PROGRESS_TXT, GetFileExInfoStandard, &fa))
+        {
+            FILETIME now; GetSystemTimeAsFileTime(&now);
+            ULARGE_INTEGER a, b;
+            a.LowPart = now.dwLowDateTime; a.HighPart = now.dwHighDateTime;
+            b.LowPart = fa.ftLastWriteTime.dwLowDateTime; b.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+            *ageSec = (int)((a.QuadPart - b.QuadPart) / 10000000ULL);
+        }
+    }
+    return true;
+}
+
+// 点下去先自己写一条「准备中」的进度：脚本是 powershell 起的，从 CreateProcess 到它真正开跑
+// 中间有十几秒（进程启动 + 脚本加载），不先落一条，卡片开头只能显示“跑了几秒”的干等
+static void CardWriteProg(const wchar_t* label, int sec)
+{
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "prog|%ls|%d|%lld", label, sec, (long long)time(NULL));
+    if (n <= 0) return;
+    HANDLE f = CreateFileW(PROGRESS_TXT, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD bw = 0;
+    WriteFile(f, buf, (DWORD)n, &bw, NULL);
+    CloseHandle(f);
+}
+
 // 进行中：把同一张卡片当成进度牌来用（不复用第二个窗口，避免两张卡叠在一起）
 static void CardRunText(void)
 {
+    wchar_t label[40] = L"静观中";
+    int total = 0;
+    long long rem = 0;
+    int age = 9999;
+    bool hasProg = CardProgress(label, 40, &total, &rem, &age);
+
     DWORD el = 0;
     if (g_runStart) { DWORD now = GetTickCount(); el = (now > g_runStart) ? (now - g_runStart) / 1000 : 0; }
 
     wcscpy_s(g_cTitleL, 32, L"优化进行中");
-    wcsncpy_s(g_cTitleR, 48, L"静观中", _TRUNCATE);
-    swprintf_s(g_cHead, 80, L"%lu:%02lu", (unsigned long)(el / 60), (unsigned long)(el % 60));
-    wcsncpy_s(g_cSub, 120, L"正在静观 · 90 秒后才动手，整轮约 2–3 分钟", _TRUNCATE);
-    wcsncpy_s(g_cMute, 180, L"出结果后这张卡自动换成结论卡", _TRUNCATE);
+    wcsncpy_s(g_cTitleR, 48, label, _TRUNCATE);
+
+    if (hasProg && rem >= 0)
+    {
+        int r = (int)rem;
+        swprintf_s(g_cHead, 80, L"剩 %d:%02d", r / 60, r % 60);
+        if (age > 20)
+            swprintf_s(g_cSub, 120, L"%ls · 脚本已 %d 秒没更新进度，可能卡住了", label, age);
+        else
+            swprintf_s(g_cSub, 120, L"%ls · 预计还要 %d 秒", label, r);
+    }
+    else
+    {
+        swprintf_s(g_cHead, 80, L"%lu:%02lu", (unsigned long)(el / 60), (unsigned long)(el % 60));
+        wcsncpy_s(g_cSub, 120, L"正在静观 · 出结果后这张卡自动换成结论卡", _TRUNCATE);
+    }
+    wcsncpy_s(g_cMute, 180, L"任务没结束前这张卡不会自己消失", _TRUNCATE);
     g_cDelta[0] = 0;
     g_cRowsN = 0;
     g_cDeltaKind = 1;
@@ -1844,6 +2011,7 @@ static void CardShowRun(void)
     CardEnsure();
     if (!g_card) return;
     g_cardMode = 1;
+    CardWriteProg(L"准备中", 25);              // 先给一条本地进度，脚本起来后会用真实阶段覆盖
     CardRunText();
     CardPaint();
     ShowWindow(g_card, SW_SHOWNOACTIVATE);
@@ -1884,9 +2052,31 @@ static void CardPoll(void)
     static bool seeded = false;
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExW(RESULT_TXT, GetFileExInfoStandard, &fa)) return;
-    if (!seeded) { g_resSeen = fa.ftLastWriteTime; seeded = true; return; }
-    if (CompareFileTime(&fa.ftLastWriteTime, &g_resSeen) <= 0) return;
-    g_resSeen = fa.ftLastWriteTime;
+
+    DWORD ageSec = 0;
+    {
+        FILETIME now; GetSystemTimeAsFileTime(&now);
+        ULARGE_INTEGER a, b;
+        a.LowPart = now.dwLowDateTime; a.HighPart = now.dwHighDateTime;
+        b.LowPart = fa.ftLastWriteTime.dwLowDateTime; b.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+        ageSec = (DWORD)((a.QuadPart - b.QuadPart) / 10000000ULL);
+    }
+
+    if (!seeded)
+    {
+        seeded = true;
+        g_resSeen = fa.ftLastWriteTime;
+        // 启动时看到的是「本进程启动之前写的旧结果」才当已消费；本进程启动后新写出来的照常弹。
+        // 早先这里无条件 return，把「本轮第一份结果」吞掉了，界面永远不回执。
+        FILETIME ct, et, kt, ut;
+        if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut) &&
+            CompareFileTime(&fa.ftLastWriteTime, &ct) < 0) return;
+    }
+    else
+    {
+        if (CompareFileTime(&fa.ftLastWriteTime, &g_resSeen) <= 0) return;
+        g_resSeen = fa.ftLastWriteTime;
+    }
     if (CardLoad()) CardShow();
 }
 
@@ -1897,7 +2087,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 9)
         {
-            if (g_cardMode == 1) return 0;            // 进行中卡片不倒计时，等结果来换卡
+            if (g_cardMode == 1) { CardRunText(); CardPaint(); return 0; }   // 进行中：每秒刷倒计时，永不自动收
             g_cdTicks++;
             if (g_cdTicks >= 45) { KillTimer(h, 9); ShowWindow(h, SW_HIDE); return 0; }   // 40 秒硬上限
             if (g_cdHover) return 0;                 // 鼠标压在上面就暂停倒计时
@@ -2895,7 +3085,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     Refresh();
     ShowWindow(g_note, SW_SHOWNOACTIVATE);
     SetTimer(g_note, 1, 1000, NULL);
-    IdleSample();                                  // 先落一档，别让 idle_hist.txt 等到 10 秒后才出现
+    IdleLoadHist();                                // 先把上一份采样历史继承下来（>6 档就能直接走 6 秒快路径）
+    IdleSample();                                  // 再落一档，别让 idle_hist.txt 等到 10 秒后才出现
     SetTimer(g_note, 4, 10000, NULL);              // 常驻空闲采样：10 秒一档
 
     g_icon = MakeTrayIcon();

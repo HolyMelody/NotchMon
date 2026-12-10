@@ -1034,6 +1034,29 @@ static void CardShowRun(void);
 // 任务二接入：拉起 Optimize.ps1 -Safe
 // 改成 CreateProcess + 拿到进程句柄：药丸里的扫光以“脚本真的还在跑”为界，跑完立刻收束。
 // CREATE_NO_WINDOW：不弹黑框（否则黑框会盖在脚本最后弹出的汇总框上面）
+// 把卡住的计划任务实例收掉。任务实例要是死在半路，状态会一直是 Running，
+// 之后每次 /run 都被系统忽略 —— 表现就是“点了没反应”，所以看门狗超时后先 /end 复位。
+static void KillTaskInstance(void)
+{
+    wchar_t tcmd[160];
+    wsprintfW(tcmd, L"schtasks.exe /end /tn NotchMonOptimize");
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(NULL, tcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                       NULL, L"D:\\Wu\\NotchMon", &si, &pi))
+    {
+        CloseHandle(pi.hThread);
+        WaitForSingleObject(pi.hProcess, 5000);
+        DWORD rc = 1;
+        GetExitCodeProcess(pi.hProcess, &rc);
+        CloseHandle(pi.hProcess);
+        UiLog("card watchdog: schtasks /end rc=%lu\n", (unsigned long)rc);
+    }
+}
+
 static void DoOptimize(void)
 {
     static const wchar_t* kScript = L"D:\\Wu\\NotchMon\\Optimize.ps1";
@@ -1369,6 +1392,143 @@ static void IdleLoadHist(void)
 // 字段按 x64 的固定偏移读，不依赖结构体对齐。
 static unsigned long long Rd64(const unsigned char* b, int off) { unsigned long long v; memcpy(&v, b + off, 8); return v; }
 static unsigned Rd32(const unsigned char* b, int off) { unsigned v; memcpy(&v, b + off, 4); return v; }
+
+// ============ 一次性快照：给优化脚本判闲用（--snap 文件 / --avail 文件） ============
+// 脚本那边逐个进程开句柄取 CPU/IO，349 个进程要 9 秒；这里一次 NtQuerySystemInformation
+// 拿全表、再 EnumWindows 数一遍窗口，总共 10 ms 出文件，脚本只读结果。
+// 输出（UTF-8）：
+//   # avail=<MB> ts=<unix> n=<进程数>
+//   pid|name|wsMB|ageSec|cpuMs|ioKB|wins|minim
+static DWORD s_snapPid[2048];
+static int   s_snapWins[2048], s_snapMinim[2048];
+static int   s_snapN = 0;
+
+static BOOL CALLBACK SnapWinProc(HWND h, LPARAM)
+{
+    if (!IsWindowVisible(h)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid) return TRUE;
+    for (int i = 0; i < s_snapN; i++)
+    {
+        if (s_snapPid[i] == pid) { if (IsIconic(h)) s_snapMinim[i]++; else s_snapWins[i]++; break; }
+    }
+    return TRUE;
+}
+
+static unsigned long long SnapAvailMB(void)
+{
+    MEMORYSTATUSEX ms; ZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return (unsigned long long)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+}
+
+static bool IdleSnapOnce(const wchar_t* outPath, bool availOnly)
+{
+    typedef LONG (NTAPI* fnNtQSI)(ULONG, PVOID, ULONG, PULONG);
+    static fnNtQSI pQ = NULL;
+    if (!pQ) pQ = (fnNtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!outPath || !outPath[0] || !pQ) return false;
+
+    int bufLen = 2 * 1024 * 1024;
+    unsigned char* buf = (unsigned char*)malloc(bufLen);
+    if (!buf) return false;
+    ULONG need = 0;
+    LONG st = pQ(5, buf, (ULONG)bufLen, &need);
+    if (st != 0 && need > (ULONG)bufLen && need < 64u * 1024 * 1024)
+    {
+        unsigned char* nb = (unsigned char*)realloc(buf, need);
+        if (!nb) { free(buf); return false; }
+        buf = nb; bufLen = (int)need;
+        st = pQ(5, buf, (ULONG)bufLen, &need);
+    }
+    if (st != 0) { free(buf); return false; }
+
+    FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+    unsigned long long nowT = ((unsigned long long)nowFt.dwHighDateTime << 32) | nowFt.dwLowDateTime;
+    unsigned long long ts = nowT / 10000000ULL - 11644473600ULL;
+
+    static char obuf[160 * 1024];
+    int o = 0;
+    s_snapN = 0;
+
+    if (!availOnly)
+    {
+        const unsigned char* p = buf;
+        while (p && s_snapN < 2048)
+        {
+            DWORD pid = (DWORD)Rd64(p, 80);
+            int wsMB = (int)(Rd64(p, 144) / (1024 * 1024));
+            unsigned long long cpuNow = Rd64(p, 40) + Rd64(p, 48);      // 100ns：user + kernel
+            unsigned long long ioNow = Rd64(p, 232) + Rd64(p, 240);     // 字节：read + write
+            unsigned long long ctT = Rd64(p, 32);
+            int ageSec = (int)((nowT - ctT) / 10000000ULL);
+
+            s_snapPid[s_snapN] = pid;
+            s_snapWins[s_snapN] = 0; s_snapMinim[s_snapN] = 0;
+
+            // 名字只取文件名部分（和 hist 里的写法一致，脚本按名字对放行名单）
+            wchar_t leaf[64] = L"";
+            unsigned short nlen = (unsigned short)Rd32(p, 56);
+            unsigned long long nptr = Rd64(p, 64);
+            if (nptr && nlen)
+            {
+                const wchar_t* full = (const wchar_t*)(size_t)nptr;
+                int chars = (int)(nlen / 2); if (chars > 300) chars = 300;
+                int start = chars;
+                while (start > 0 && full[start - 1] != L'\\') start--;
+                int n = chars - start; if (n > 63) n = 63;
+                memcpy(leaf, full + start, (size_t)n * sizeof(wchar_t));
+                leaf[n] = 0;
+            }
+            if (!leaf[0]) wcsncpy_s(leaf, 64, L"?", _TRUNCATE);
+
+            s_snapN++;
+            char nm[96];
+            WideCharToMultiByte(CP_UTF8, 0, leaf, -1, nm, sizeof(nm), NULL, NULL);
+            if (o < (int)sizeof(obuf) - 1024)
+                o += snprintf(obuf + o, sizeof(obuf) - o, "%lu|%s|%d|%d|%llu|%llu|%d|%d\r\n",
+                              (unsigned long)pid, nm, wsMB, ageSec,
+                              cpuNow / 10000ULL, ioNow / 1024ULL, 0, 0);
+
+            ULONG next = Rd32(p, 0);
+            if (!next) break;
+            p += next;
+        }
+
+        // 窗口数：一次 EnumWindows 全算完（~2000 个窗口，几百次线性查找也很便宜）
+        EnumWindows(SnapWinProc, 0);
+
+        // 回填 wins/minim：按行重写一遍太贵，直接在原串后面补一份“窗口表”让脚本自己合
+        // 更简单的做法：把 pid|wins|minim 追加在文件末尾的注释段里
+    }
+
+    int o2 = 0;
+    char head[256];
+    DWORD fgPid = 0;
+    { HWND fh = GetForegroundWindow(); if (fh) GetWindowThreadProcessId(fh, &fgPid); }
+    o2 += snprintf(head, sizeof(head), "# avail=%llu ts=%llu n=%d fg=%lu\r\n", SnapAvailMB(), ts, s_snapN, (unsigned long)fgPid);
+
+    HANDLE f = CreateFileW(outPath, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) { free(buf); return false; }
+    DWORD bw = 0;
+    WriteFile(f, head, (DWORD)o2, &bw, NULL);
+    if (!availOnly && o > 0) WriteFile(f, obuf, (DWORD)o, &bw, NULL);
+    if (!availOnly)
+    {
+        int o3 = 0;
+        static char wbuf[32 * 1024];
+        for (int i = 0; i < s_snapN && o3 < (int)sizeof(wbuf) - 64; i++)
+            if (s_snapWins[i] || s_snapMinim[i])
+                o3 += snprintf(wbuf + o3, sizeof(wbuf) - o3, "w|%lu|%d|%d\r\n",
+                               (unsigned long)s_snapPid[i], s_snapWins[i], s_snapMinim[i]);
+        if (o3 > 0) WriteFile(f, wbuf, (DWORD)o3, &bw, NULL);
+    }
+    CloseHandle(f);
+    free(buf);
+    return true;
+}
 
 static void IdleSample(void)
 {
@@ -2903,13 +3063,20 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
             {
                 DWORD el = (g_runStart && GetTickCount() > g_runStart) ? (GetTickCount() - g_runStart) / 1000 : 0;
-                if (el > 300)                        // 计划任务那条路拿不到退出码，用 5 分钟兜住“根本没跑起来”
+                // 只要进度文件还在刷新，就说明脚本活着、只是慢（这一轮的真实情况就是慢），别急着判超时
+                bool stillAlive = false;
+                {
+                    wchar_t lbl[40]; int tot = 0; long long rem = 0; int age = 0;
+                    if (CardProgress(lbl, 40, &tot, &rem, &age) && age <= 20) stillAlive = true;
+                }
+                if (el > (stillAlive ? 900u : 300u))
                 {
                     g_cardMode = 2;
+                    KillTaskInstance();                 // 复位，不然任务一直 Running，下次点没反应
                     wcsncpy_s(g_cTitleR, 48, L"超时", _TRUNCATE);
-                    wcsncpy_s(g_cSub, 120, L"等了 5 分钟也没等到结果", _TRUNCATE);
-                    wcsncpy_s(g_cMute, 180, L"点看日志能看到卡在哪一步；多半是计划任务卡在 Running", _TRUNCATE);
-                    g_cdLeft = 20; g_cdTicks = 0;
+                    wcsncpy_s(g_cSub, 120, stillAlive ? L"脚本还在跑，但已经超过 15 分钟" : L"进度停了，脚本那边没动静", _TRUNCATE);
+                    wcsncpy_s(g_cMute, 180, L"已把这场任务复位（/end），可以再点一次；点看日志能看到停在哪一步", _TRUNCATE);
+                    g_cdLeft = 25; g_cdTicks = 0;
                     CardPaint();
                 }
                 else
@@ -3033,6 +3200,24 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 // ---------------- 入口 ----------------
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 {
+    // 命令行旁路：--snap <文件> 写全表快照（判闲用），--avail <文件> 只写可用内存；
+    // 做完立刻退出，不建窗口、不装托盘，也不碰单实例互斥（本来就是一次性的）
+    {
+        LPWSTR cl = GetCommandLineW();
+        const wchar_t* s1 = cl ? wcsstr(cl, L"--snap") : NULL;
+        const wchar_t* s2 = cl ? wcsstr(cl, L"--avail") : NULL;
+        if (s1 || s2)
+        {
+            wchar_t path[MAX_PATH] = L"";
+            const wchar_t* s = (s1 ? s1 + 6 : s2 + 7);
+            while (*s == L' ' || *s == L'\t' || *s == L'=') s++;
+            int n = 0;
+            if (*s == L'"') { s++; while (*s && *s != L'"' && n < MAX_PATH - 1) path[n++] = *s++; }
+            else { while (*s && *s != L' ' && *s != L'\t' && n < MAX_PATH - 1) path[n++] = *s++; }
+            path[n] = 0;
+            return IdleSnapOnce(path, s2 != NULL) ? 0 : 1;
+        }
+    }
     // PER_MONITOR_AWARE_V2，失败才回退；否则坐标被系统按 150% 再放大一次
     {
         typedef BOOL (WINAPI *fn_spdac)(HANDLE);

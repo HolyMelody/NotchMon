@@ -68,6 +68,32 @@ function WriteProg([string]$label, [int]$sec = 0) {      # 只换阶段名：起
     } catch {}
 }
 
+# ---------------- 整轮时间预算 ----------------
+# 计划任务一旦卡住，状态会一直是 Running，之后每次 /run 都被忽略（点一下毫无反应）。
+# 所以脚本自己在门口看着：超过预算就写下“停在哪个阶段”的结果卡再退出，任务立刻回到 Ready。
+$script:T0 = Get-Date
+$script:BudgetSec = 300
+
+function Exit-Budget([string]$stage) {
+    $el = [int](((Get-Date) - $script:T0).TotalSeconds)
+    if ($el -le $script:BudgetSec) { return }
+    $freeMB = FreeMB
+    $freeGB2 = [math]::Round(($freeMB * 1MB) / 1GB, 2)
+    $card = @(
+        ('time|' + (Get-Date).ToString('HH:mm')),
+        ('head|{0:0.00} → {0:0.00} GB' -f $freeGB2),
+        ('mute|超时退出：停在「' + $stage + '」，已 ' + $el + ' 秒（预算 ' + $script:BudgetSec + ' 秒）'),
+        ('mute|这一步没做完，日志里有走到哪一步')
+    )
+    try {
+        $rp = Join-Path $Root 'optimize_result.txt'
+        [IO.File]::WriteAllText($rp, ($card -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+    } catch {}
+    Remove-Item -LiteralPath (Join-Path $Root 'optimize_progress.txt') -Force -ErrorAction SilentlyContinue
+    LogLine ('===== 超时退出：停在「' + $stage + '」，已 ' + $el + ' 秒 =====')
+    exit 0
+}
+
 # ---------------- 管理员相关（一次授权才有意义的那几件事） ----------------
 function Test-Admin {
     try {
@@ -132,10 +158,24 @@ function WSOf([string]$name) {      # 同名多进程工作集（真正占着的
     return $sum
 }
 
+function FreeMB {
+    # .NET 直读可用物理内存（0.03 秒）。原来 Get-CimInstance Win32_OperatingSystem 一次实测 3.6 秒，
+    # 一轮里要问五六次，机器一忙就是二十多秒白等
+    try {
+        if (-not ('Microsoft.VisualBasic.Devices.ComputerInfo' -as [type])) {
+            Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        }
+        $ci = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
+        return [double]($ci.AvailablePhysicalMemory / 1MB)
+    } catch {
+        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+        if ($os) { return [double]($os.FreePhysicalMemory / 1024) }
+        return 0
+    }
+}
+
 function FreeGB {
-    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-    if ($os) { return [math]::Round(([double]$os.FreePhysicalMemory * 1KB) / 1GB, 2) }
-    return 0
+    return [math]::Round(((FreeMB) * 1MB) / 1GB, 2)
 }
 
 function Add-Rec([string]$step, [string]$target, $beforeBytes, $afterBytes, [string]$note) {
@@ -494,6 +534,7 @@ if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
 if ($Mode -eq 'Full') { Step-ReportOnly }
 
 Step-Resettle
+Exit-Budget '常规步骤'
 
 # ---------------- 清 standby（待机列表） ----------------
 # 和任务管理器「清空 standby 列表」是同一个系统调用；差额通常是 GB 级，但必须管理员身份。
@@ -502,12 +543,12 @@ $purgeRes = $null
 $isAdmin = Test-Admin
 if ($isAdmin -and -not $NoPurge) {
     try {
-        $pb = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory / 1024
+        $pb = [double](FreeMB)
         Trace 'standby: 开始调用'
         $st = Invoke-PurgeStandby
         Trace ('standby: 返回 0x' + ('{0:X8}' -f $st))
         Start-Sleep -Milliseconds 900
-        $pa = [double](Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue).FreePhysicalMemory / 1024
+        $pa = [double](FreeMB)
         if ($st -eq 0) {
             $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; GainMB = [int]($pa - $pb); Status = 0 }
             LogLine ('standby | 已清空待机列表：可用 ' + [math]::Round($pb/1024,2) + ' GB -> ' + [math]::Round($pa/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f [int]($pa - $pb)) + ' MB）')
@@ -521,11 +562,15 @@ if ($isAdmin -and -not $NoPurge) {
     LogLine 'standby | 当前不是管理员，跳过清待机列表（跑一次 setup-optimize-task.ps1 装任务后，每次点击都是最高权限）'
 }
 
+Exit-Budget '清 standby'
+
 # ---------------- 空闲扫描（只在 -Idle 时跑） ----------------
 # 逻辑：先静观 ObserveSec 秒（默认 90，可 10–180），按“这几十秒里动没动”分级，
 # 然后对真闲的收工作集（便宜、可逆），对“完全没有窗口”的真闲者才关进程。
 $idleRes = $null
 if ($Idle) {
+    WriteProg '加载模块'
+    Exit-Budget '加载模块'
     $idleMod = Join-Path $Root 'IdleScan.ps1'
     if (Test-Path -LiteralPath $idleMod) {
         Say ''
@@ -541,6 +586,7 @@ if ($Idle) {
         Say '   找不到 IdleScan.ps1，跳过空闲扫描'
     }
 }
+Exit-Budget '空闲扫描'
 
 # ---------------- 汇总 ----------------
 $reclaimed = 0.0

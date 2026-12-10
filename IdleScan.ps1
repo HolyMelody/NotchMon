@@ -78,10 +78,44 @@ public class IdleWin {
         CloseHandle(h);
         return ok;
     }
+
+    // 可用物理内存：GlobalMemoryStatusEx 是纯内核调用，0 毫秒；
+    // 原来走 Get-CimInstance Win32_OperatingSystem 一次要 3.6 秒，一轮里要问 4 次
+    [StructLayout(LayoutKind.Sequential)] public struct MemStatus {
+        public uint dwLength; public uint dwMemoryLoad;
+        public ulong ullTotalPhys; public ulong ullAvailPhys;
+        public ulong ullTotalPageFile; public ulong ullAvailPageFile;
+        public ulong ullTotalVirtual; public ulong ullAvailVirtual;
+        public ulong ullAvailExtendedVirtual;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GlobalMemoryStatusEx(ref MemStatus m);
+    public static long AvailMBs() {
+        MemStatus m = new MemStatus(); m.dwLength = (uint)Marshal.SizeOf(typeof(MemStatus));
+        if (!GlobalMemoryStatusEx(ref m)) return 0;
+        return (long)(m.ullAvailPhys / 1048576UL);
+    }
 }
 '@
 
-if (-not ('IdleWin' -as [type])) { Add-Type -TypeDefinition $IdleWinSrc -ErrorAction Stop }
+# 编译好的程序集缓存成 dll：原来每次 dot-source 都要现编一遍 C#，实测量 11.1 秒，
+# 机器一忙（cargo/豆包）还能更久，卡片就一直停在“准备中”。缓存后加载只要几十毫秒。
+$IdleDllDir = 'D:\Wu\NotchMon\bin'
+$IdleDll    = Join-Path $IdleDllDir 'IdleWin.dll'
+if (-not ('IdleWin' -as [type])) {
+    if (-not (Test-Path -LiteralPath $IdleDll)) {
+        try {
+            New-Item -ItemType Directory -Force -Path $IdleDllDir | Out-Null
+            Add-Type -TypeDefinition $IdleWinSrc -OutputAssembly $IdleDll -ErrorAction SilentlyContinue
+        } catch {}
+    }
+    $loaded = $false
+    if (Test-Path -LiteralPath $IdleDll) {
+        try { Add-Type -Path $IdleDll -ErrorAction Stop; $loaded = $true } catch { $loaded = $false }
+    }
+    if (-not $loaded -or -not ('IdleWin' -as [type])) {
+        Add-Type -TypeDefinition $IdleWinSrc -ErrorAction Stop      # 缓存坏了/目录不可写：退回现编
+    }
+}
 
 # 白名单：名字命中就排除；系统/服务宿主/安全/代理/输入法/浏览器/工作软件一律不碰
 $IdleWhite = @(    'system','registry','memory compression','idle','smss','csrss','wininit','winlogon',
@@ -158,13 +192,62 @@ function Idle-IsWhite([string]$name, [string]$cmd) {    if (-not $name) { return
 }
 
 function Idle-AvailMB {
-    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-    if (-not $os) { return 0 }
-    return [int]($os.FreePhysicalMemory / 1024)
+    # GlobalMemoryStatusEx（C# 里 0 毫秒）；原来 Get-CimInstance Win32_OperatingSystem 一次 3.6 秒
+    try { return [int][IdleWin]::AvailMBs() } catch { return 0 }
 }
 
-# 一次快照：只要 Get-Process + 窗口图 + IO 计数（没有 WMI，快）
+$SnapExe = 'D:\Wu\NotchMon\NotchMon.exe'
+$SnapOut = 'D:\Wu\NotchMon\diag\snap_run.txt'
+
+# 原生一次性快照：NotchMon.exe --snap <文件>。337 个进程 0.1 秒出全表（PowerShell 逐进程
+# 开句柄要 9 秒，机器一忙就是几十秒，这才是“说 6 秒实际 3 分钟”的主因）
 function Idle-Snapshot {
+    if (Test-Path -LiteralPath $SnapExe) {
+        try {
+            Remove-Item -LiteralPath $SnapOut -Force -ErrorAction SilentlyContinue
+            & $SnapExe --snap $SnapOut | Out-Null
+            if (Test-Path -LiteralPath $SnapOut) {
+                $fgv = 0
+                $win = @{}
+                $rows = @()
+                foreach ($ln in [IO.File]::ReadAllLines($SnapOut, [Text.Encoding]::UTF8)) {
+                    if ($ln.StartsWith('#')) {
+                        if ($ln -match 'fg=(\d+)') { $fgv = [int]$matches[1] }
+                        continue
+                    }
+                    if ($ln.StartsWith('w|')) {
+                        $wf = $ln.Split('|')
+                        if ($wf.Count -ge 4) { $win[[int]$wf[1]] = @([int]$wf[2], [int]$wf[3]) }
+                        continue
+                    }
+                    $rows += $ln
+                }
+                $d = @{}
+                foreach ($ln in $rows) {
+                    $f = $ln.Split('|')
+                    if ($f.Count -lt 8) { continue }
+                    $k = [int]$f[0]
+                    if ($k -le 0) { continue }
+                    $w = 0; $m = 0
+                    if ($win.ContainsKey($k)) { $w = $win[$k][0]; $m = $win[$k][1] }
+                    $age = [int]$f[3]
+                    if ($age -lt 0) { $age = 0 }
+                    $d[$k] = [pscustomobject]@{
+                        Pid = $k; Name = $f[1]
+                        WS = [int64]([int64]$f[2] * 1048576); PM = [int64]0
+                        CPU = ([double]$f[4]) / 1000.0
+                        IO = [int64]([int64]$f[5] * 1024)
+                        Start = (Get-Date).AddSeconds(-$age); Wins = $w; Minim = $m
+                    }
+                }
+                if ($d.Count -gt 0) { return @{ Procs = $d; FgPid = $fgv; Fast = $true } }
+            }
+        } catch { }
+    }
+    return (Idle-SnapshotLegacy)
+}
+
+function Idle-SnapshotLegacy {
     $fg = [uint32]0
     $maps = $null
     try { $maps = [IdleWin]::MapWindows([ref]$fg) } catch {}
@@ -184,7 +267,7 @@ function Idle-Snapshot {
             }
         } catch { }
     }
-    return @{ Procs = $d; FgPid = [int]$fg }
+    return @{ Procs = $d; FgPid = [int]$fg; Fast = $false }
 }
 
 function Invoke-IdleScan {
@@ -286,6 +369,7 @@ function Invoke-IdleScan {
     $agg = @{}
     $deadline = (Get-Date).AddSeconds($ObserveSec)   # 按墙钟算：说 90 秒就 90 秒，不被采样开销拖长
     while ((Get-Date) -lt $deadline) {
+        Idle-Prog '静观中'          # 观察期间每轮摸一次进度文件：卡片就不会把“正在等”误判成“卡住了”
         $left = [math]::Min(5, [math]::Max(1, ($deadline - (Get-Date)).TotalSeconds))
         Start-Sleep -Milliseconds ([int]([math]::Min(5, $left) * 1000))
         $cur = Idle-Snapshot
@@ -310,10 +394,9 @@ function Invoke-IdleScan {
     $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0; $CAct = 0; $CSkip = 0; $CPol = 0
     foreach ($p in $base.Procs.Values) {
         if (-not $agg.ContainsKey($p.Pid)) { $C++; continue }
-        # 放行名单：命中就整条跳过（不统计在“在动/太小”里，名单不该被算成“没碰”）
-        $polPath = ''
-        try { $polPath = [string]$p.Path } catch {}
-        if (Idle-PolicyHit $p.Name $polPath) { $CPol++; $C++; continue }
+        # 放行名单：先按名字对（零成本）；路径要等“确实闲着、又够大”才去问，
+        # 不然 337 个进程逐个取 Path 就要 6 秒（还不含权限被拒的异常开销）
+        if (Idle-PolicyHit $p.Name '') { $CPol++; $C++; continue }
         $a = $agg[$p.Pid]
         # 历史否决：过去两分钟里动过一次（哪怕这 6 秒刚好安静），也不当闲置 —— 主要是防周期醒来的进程被误杀
         $h = if ($hist.Count -gt 0) { $hist[$p.Pid] } else { $null }
@@ -326,6 +409,12 @@ function Invoke-IdleScan {
         $ageMin = 999
         if ($p.Start) { try { $ageMin = ((Get-Date) - $p.Start).TotalMinutes } catch {} }
         if ($ageMin -lt $MinAgeMin) { $CSkip++; $C++; continue }   # 刚起来的别碰
+        # 走到这里说明它“真闲、够大、跑得够久”，才值得花一次句柄去取路径对名单
+        if ($script:PolPaths.Count -gt 0) {
+            $polPath = ''
+            try { $polPath = [string](Get-Process -Id $p.Pid -ErrorAction Stop).Path } catch {}
+            if ($polPath -and (Idle-PolicyHit $p.Name $polPath)) { $CPol++; $C++; continue }
+        }
         $cmd = ''
         try { $cmd = [string]$cmdMap[[int]$p.Pid] } catch {}
 

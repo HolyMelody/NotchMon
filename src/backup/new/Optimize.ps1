@@ -610,11 +610,12 @@ foreach ($r in $script:rec) {
 }
 if ($idleRes -and $idleRes.ClosedList) {
     foreach ($c in @($idleRes.ClosedList)) {
-        if ($c) { $gainRows += [pscustomobject]@{ MB = [int]$c.WS; Text = ($c.Name + ' · ' + $c.How + '（驻留）') } }
+        if ($c) { $gainRows += [pscustomobject]@{ MB = [int]$c.WS; Text = ($c.Name + ' · ' + $c.How + '（驻留）'); Path = [string]$c.Path } }
     }
 }
 foreach ($g in ($gainRows | Sort-Object MB -Descending | Select-Object -First 5)) {
-    $card.Add('gain|' + $g.MB + '|' + $g.Text)
+    if ($g.Path) { $card.Add('gain|' + $g.MB + '|' + $g.Text + '|' + $g.Path) }   # 第 4 段给「放行名单」窗指认用
+    else { $card.Add('gain|' + $g.MB + '|' + $g.Text) }
 }
 
 # 名义收页：EmptyWorkingSet 只是把页让出去，活进程过两三分钟就摸回来，所以标 ≈

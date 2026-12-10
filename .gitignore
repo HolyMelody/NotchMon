@@ -12,3 +12,7 @@ diag/
 !src/backup/baseline/
 optimize_result.txt
 optimize_result.ack
+
+# 放行名单是用户自己的偏好数据，不入库
+policy.jsonl
+

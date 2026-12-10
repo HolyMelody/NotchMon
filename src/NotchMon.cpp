@@ -49,6 +49,7 @@ struct SensData
 #define ID_M_SHOW 1001
 #define ID_M_OPT  1002
 #define ID_M_QUIT 1003
+#define ID_M_POL  1004         // 放行名单（白名单）管理窗
 
 #define BASE_DPI 144          // 设计基线：150% 缩放。所有 BASE_* 都是这个 DPI 下的像素
 #define MAX_W 1400            // 缓冲区上限（覆盖到 300% 缩放）
@@ -1112,11 +1113,14 @@ static void DoOptimize(void)
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
 }
 
+static void PolOpen(void);
+
 static void ShowTrayMenu(void)
 {
     HMENU mu = CreatePopupMenu();
     AppendMenuW(mu, MF_STRING, ID_M_SHOW, (g_visible && !g_autoHidden) ? L"隐藏" : L"显示");
     AppendMenuW(mu, MF_STRING, ID_M_OPT,  L"优化");
+    AppendMenuW(mu, MF_STRING, ID_M_POL,  L"放行名单…");
     AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mu, MF_STRING, ID_M_QUIT, L"退出");
     SetMenuDefaultItem(mu, ID_M_OPT, FALSE);
@@ -1132,6 +1136,7 @@ static void ShowTrayMenu(void)
     {
     case ID_M_SHOW: ToggleVisible(); break;
     case ID_M_OPT:  DoOptimize();    break;
+    case ID_M_POL:  PolOpen();       break;
     case ID_M_QUIT:
         UiLog("quit by menu\n");
         UnregisterHotKey(g_msg, ID_HOTKEY);
@@ -1192,6 +1197,7 @@ static void ApplyDpi(int ndpi, const RECT* prc)
 // 优化脚本把结论写成 optimize_result.txt（UTF-8，竖线分隔），这里读进来画一张卡片，
 // 版式是“结论先行”：大字给可用内存变化 → 收益按贡献排序 → 回落单独一段 → 没动只给计数。
 #define CLS_CARD  L"MiniMonCard"
+#define CLS_POL   L"MiniMonPolicy"
 #define RESULT_TXT L"D:\\Wu\\NotchMon\\optimize_result.txt"
 #define RESULT_ACK L"D:\\Wu\\NotchMon\\optimize_result.ack"
 
@@ -1213,7 +1219,7 @@ static HDC     g_cdMeas = NULL;              // 量字宽专用的兼容 DC（�
 static HBITMAP g_cdBm = NULL;
 static void*   g_cdBits = NULL;
 static int     g_cdW = 0, g_cdH = 0, g_cdDpi = 0;
-static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0};
+static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0}, g_cdPolBtn = {0,0,0,0};
 static int     g_cdLeft = 20;                 // 还剩几秒自动消失
 static bool    g_cdHover = false;
 static bool    g_cdWaitLeave = false;
@@ -1222,6 +1228,7 @@ static FILETIME g_resSeen;
 
 static HFONT g_cfTitle = NULL, g_cfBig = NULL, g_cfRow = NULL, g_cfSmall = NULL, g_cfBtnC = NULL;
 static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l);
+static void PolOpen(void);
 
 // 卡片设计尺寸（144dpi 基线，实际走 PX()）
 static const int CD_W = 560, CD_PAD = 26, CD_TITLE_H = 30, CD_HEAD_H = 52;
@@ -1258,14 +1265,14 @@ static bool CardLoad(void)
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
 
-    char buf[8192]; DWORD n = 0;
+    char buf[20480]; DWORD n = 0;
     ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
     CloseHandle(h);
     if (n == 0) return false;
     buf[n] = 0;
 
-    wchar_t wbuf[8192];
-    int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)n, wbuf, 8180);
+    wchar_t wbuf[20480];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)n, wbuf, 20460);
     if (wn <= 0) return false;
     wbuf[wn] = 0;
 
@@ -1282,16 +1289,16 @@ static bool CardLoad(void)
     {
         wchar_t* e = p;
         while (*e && *e != L'\r' && *e != L'\n') e++;
-        wchar_t line[420];
+        wchar_t line[760];
         int len = (int)(e - p);
-        if (len > 419) len = 419;
-        wcsncpy_s(line, 420, p, len);
+        if (len > 759) len = 759;
+        wcsncpy_s(line, 760, p, len);
         line[len] = 0;
 
-        // 切三段
-        wchar_t* f[4] = { line, NULL, NULL, NULL };
+        // 切四段（gain 行的第 4 段是可执行路径，给「放行名单」用）
+        wchar_t* f[5] = { line, NULL, NULL, NULL, NULL };
         int nf = 1;
-        for (wchar_t* q = line; *q && nf < 4; q++)
+        for (wchar_t* q = line; *q && nf < 5; q++)
             if (*q == L'|') { *q = 0; f[nf++] = q + 1; }
 
         const wchar_t* tag = f[0];
@@ -1532,17 +1539,19 @@ static void CardPaint(void)
         y += muteH;
     }
 
-    // 底部两个按钮（右对齐）：看日志 / 知道了
+    // 底部三个按钮（右对齐）：看日志 / 放行名单 / 知道了
     int bw = PX(92), bh = PX(32), bgap = PX(10);
     int by = B - PX(CD_PAD) - bh + PX(6);
     g_cdOkBtn.right = x1; g_cdOkBtn.left = x1 - bw; g_cdOkBtn.top = by; g_cdOkBtn.bottom = by + bh;
-    g_cdLogBtn.right = g_cdOkBtn.left - bgap; g_cdLogBtn.left = g_cdLogBtn.right - bw;
+    g_cdPolBtn.right = g_cdOkBtn.left - bgap; g_cdPolBtn.left = g_cdPolBtn.right - bw;
+    g_cdPolBtn.top = by; g_cdPolBtn.bottom = by + bh;
+    g_cdLogBtn.right = g_cdPolBtn.left - bgap; g_cdLogBtn.left = g_cdLogBtn.right - bw;
     g_cdLogBtn.top = by; g_cdLogBtn.bottom = by + bh;
 
-    struct { RECT* rc; const wchar_t* txt; bool primary; } btn[2] = {
-        { &g_cdLogBtn, L"看日志", false }, { &g_cdOkBtn, L"知道了", true }
+    struct { RECT* rc; const wchar_t* txt; bool primary; } btn[3] = {
+        { &g_cdLogBtn, L"看日志", false }, { &g_cdPolBtn, L"放行名单", false }, { &g_cdOkBtn, L"知道了", true }
     };
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 3; i++)
     {
         RECT* r = btn[i].rc;
         HBRUSH br = CreateSolidBrush(btn[i].primary ? RGB(38, 44, 54) : RGB(28, 32, 39));
@@ -1713,6 +1722,10 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 ShellExecuteW(NULL, L"open", L"notepad.exe", L"D:\\Wu\\NotchMon\\optimize.log", NULL, SW_SHOWNORMAL);
                 KillTimer(h, 9); ShowWindow(h, SW_HIDE);
             }
+            else if (PtInRect(&g_cdPolBtn, pt))
+            {
+                PolOpen();                       // 名单窗自己开，卡片留在这儿，看完名单还能回到结论
+            }
             else if (PtInRect(&g_cdOkBtn, pt))
             {
                 KillTimer(h, 9); ShowWindow(h, SW_HIDE);
@@ -1721,6 +1734,542 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
+}
+
+// ---------------- 放行名单窗口（按需创建、关掉即毁，平时零 CPU 零内存） ----------------
+// 数据就一个文件：policy.jsonl（每行一个 JSON，exe 现名单、on 生效开关）。
+// 窗口只在点托盘「放行名单…」或卡片上那个按钮时才建；关掉时连 DIB 一起释放，基线内存不涨。
+#define POLICY_TXT L"D:\\Wu\\NotchMon\\policy.jsonl"
+
+struct PolRow { wchar_t name[64]; wchar_t exe[300]; wchar_t added[24]; int on; };
+struct PolCand { wchar_t label[72]; wchar_t exe[300]; int mb; };
+
+#define POL_MAX      40
+#define POL_CAND_MAX 6
+#define POL_LIST_SHOW 10
+
+static PolRow  g_pr[POL_MAX];
+static int     g_prN = 0;
+static PolCand g_pc[POL_CAND_MAX];
+static int     g_pcN = 0;
+static wchar_t g_polNote[200] = L"";
+
+static HWND    g_pol = NULL;
+static HDC     g_polDc = NULL, g_polMeas = NULL;
+static HBITMAP g_polBm = NULL;
+static void*   g_polBits = NULL;
+static int     g_polW = 0, g_polH = 0, g_polTW = 0, g_polTH = 0, g_polDpi = 0;
+static int     g_polDibW = 0, g_polDibH = 0;
+static HFONT   g_pfTitle = NULL, g_pfRow = NULL, g_pfSmall = NULL, g_pfBtn = NULL;
+static RECT    g_polCloseRc = {0,0,0,0};
+
+struct PolHit { RECT rc; int type; int idx; };
+static PolHit g_phits[64];
+static int    g_phitN = 0;
+#define PH_CLOSE  1
+#define PH_OPENF  2
+#define PH_DISMISS 3
+#define PH_TOGGLE 4
+#define PH_DEL    5
+#define PH_ALLOW  6
+
+static void PolOpen(void);
+static void PolCloseWindow(const char* why);
+
+// 极简 JSON 读：只认 "key":"value" 与 "key":true/false，够用且不用引入解析器
+static bool PolKeyStr(const char* ln, const char* key, char* out, int cap)
+{
+    char pat[64]; _snprintf(pat, 64, "\"%s\"", key);
+    const char* p = strstr(ln, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++; while (*p == ' ') p++;
+    if (*p != '"') return false;
+    p++;
+    int k = 0;
+    while (*p && *p != '"' && k < cap - 1) out[k++] = *p++;
+    out[k] = 0;
+    return true;
+}
+
+static bool PolKeyBool(const char* ln, const char* key, bool def)
+{
+    char pat[64]; _snprintf(pat, 64, "\"%s\"", key);
+    const char* p = strstr(ln, pat);
+    if (!p) return def;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return def;
+    p++; while (*p == ' ') p++;
+    return (*p == 't' || *p == 'T' || *p == '1');
+}
+
+static void PolLoad(void)
+{
+    g_prN = 0;
+    HANDLE h = CreateFileW(POLICY_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    static char buf[16384]; DWORD n = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(h);
+    if (n == 0) return;
+    buf[n] = 0;
+
+    char* p = buf;
+    while (*p && g_prN < POL_MAX)
+    {
+        char* e = p; while (*e && *e != '\r' && *e != '\n') e++;
+        char save = *e; *e = 0;
+        if (*p == '{')
+        {
+            char exe[320] = "", nm[72] = "", ad[28] = "";
+            PolKeyStr(p, "exe", exe, 320);
+            PolKeyStr(p, "name", nm, 72);
+            PolKeyStr(p, "added", ad, 28);
+            if (exe[0] || nm[0])
+            {
+                PolRow& r = g_pr[g_prN];
+                ZeroMemory(&r, sizeof(r));
+                MultiByteToWideChar(CP_UTF8, 0, nm, -1, r.name, 64);
+                MultiByteToWideChar(CP_UTF8, 0, exe, -1, r.exe, 300);
+                MultiByteToWideChar(CP_UTF8, 0, ad, -1, r.added, 24);
+                r.on = PolKeyBool(p, "on", true) ? 1 : 0;
+                g_prN++;
+            }
+        }
+        *e = save;
+        p = e; while (*p == '\r' || *p == '\n') p++;
+    }
+}
+
+static void PolSave(void)
+{
+    static char out[65536];
+    int o = 0;
+    for (int i = 0; i < g_prN && o < 64000; i++)
+    {
+        char exe[900] = "", nm[220] = "", ad[120] = "";
+        WideCharToMultiByte(CP_UTF8, 0, g_pr[i].exe, -1, exe, 900, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, g_pr[i].name, -1, nm, 220, NULL, NULL);
+        WideCharToMultiByte(CP_UTF8, 0, g_pr[i].added, -1, ad, 120, NULL, NULL);
+        o += _snprintf(out + o, 65536 - o, "{\"exe\":\"%s\",\"name\":\"%s\",\"on\":%s,\"added\":\"%s\"}\r\n",
+                       exe, nm, g_pr[i].on ? "true" : "false", ad);
+        if (o < 0 || o > 65000) break;
+    }
+    HANDLE h = CreateFileW(POLICY_TXT, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { UiLog("policy write failed\n"); return; }
+    DWORD w = 0;
+    WriteFile(h, out, (DWORD)o, &w, NULL);
+    CloseHandle(h);
+    UiLog("policy saved: %d entries\n", g_prN);
+}
+
+// 把一条进程加进名单（已存在就重新启用，不重复堆行）
+static void PolAdd(const wchar_t* name, const wchar_t* exe)
+{
+    for (int i = 0; i < g_prN; i++)
+    {
+        bool same = (exe && exe[0]) ? (_wcsicmp(g_pr[i].exe, exe) == 0) : (_wcsicmp(g_pr[i].name, name) == 0);
+        if (same) { g_pr[i].on = 1; PolSave(); return; }
+    }
+    if (g_prN >= POL_MAX) { wcsncpy_s(g_polNote, 200, L"名单已满（40 条），请先删掉不再需要的", _TRUNCATE); return; }
+    PolRow& r = g_pr[g_prN++];
+    ZeroMemory(&r, sizeof(r));
+    wcsncpy_s(r.name, 64, name, _TRUNCATE);
+    wcsncpy_s(r.exe, 300, exe ? exe : L"", _TRUNCATE);
+    SYSTEMTIME st; GetLocalTime(&st);
+    swprintf_s(r.added, 24, L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    r.on = 1;
+    PolSave();
+}
+
+// 本轮关掉的进程（从 optimize_result.txt 的 gain 行第 4 段读出来）
+static void PolLoadCands(void)
+{
+    g_pcN = 0;
+    HANDLE h = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    static char buf[16384]; DWORD n = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(h);
+    if (n == 0) return;
+    buf[n] = 0;
+
+    wchar_t wbuf[16384];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)n, wbuf, 16370);
+    if (wn <= 0) return;
+    wbuf[wn] = 0;
+
+    wchar_t* p = wbuf;
+    while (*p && g_pcN < POL_CAND_MAX)
+    {
+        wchar_t* e = p; while (*e && *e != L'\r' && *e != L'\n') e++;
+        wchar_t line[900];
+        int len = (int)(e - p); if (len > 899) len = 899;
+        wcsncpy_s(line, 900, p, len); line[len] = 0;
+
+        wchar_t* f[5] = { line, NULL, NULL, NULL, NULL };
+        int nf = 1;
+        for (wchar_t* q = line; *q && nf < 5; q++) if (*q == L'|') { *q = 0; f[nf++] = q + 1; }
+
+        if (!wcscmp(f[0], L"gain") && nf >= 4 && f[3][0])
+        {
+            PolCand& c = g_pc[g_pcN++];
+            ZeroMemory(&c, sizeof(c));
+            wcsncpy_s(c.exe, 300, f[3], _TRUNCATE);
+            wcsncpy_s(c.label, 72, f[2], _TRUNCATE);
+            // 名字取标签第一段（“Devin · 结束进程（驻留）” → “Devin”）
+            for (wchar_t* q = c.label; *q; q++)
+                if (*q == L' ' && q[1] == L'\xb7') { *q = 0; break; }
+            c.mb = _wtoi(f[1]);
+            // 路径 → 可执行名，便于显示
+            if (!c.label[0])
+            {
+                const wchar_t* b = wcsrchr(c.exe, L'\\');
+                wcsncpy_s(c.label, 72, b ? b + 1 : c.exe, _TRUNCATE);
+            }
+        }
+        p = e; while (*p == L'\r' || *p == L'\n') p++;
+    }
+}
+
+static void PolFonts(void)
+{
+    if (g_polDpi == g_dpi && g_pfTitle) return;
+    g_polDpi = g_dpi;
+    if (g_pfTitle) DeleteObject(g_pfTitle);
+    if (g_pfRow)   DeleteObject(g_pfRow);
+    if (g_pfSmall) DeleteObject(g_pfSmall);
+    if (g_pfBtn)   DeleteObject(g_pfBtn);
+    g_pfTitle = CreateFontW(-MulDiv(125, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_pfRow   = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_pfSmall = CreateFontW(-MulDiv(95, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_pfBtn   = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+}
+
+static void PolBtn(HDC dc, RECT* r, const wchar_t* txt, bool primary, HFONT f)
+{
+    HBRUSH br = CreateSolidBrush(primary ? RGB(38, 44, 54) : RGB(28, 32, 39));
+    HGDIOBJ ob = SelectObject(dc, br);
+    HPEN pen = CreatePen(PS_SOLID, 1, primary ? RGB(96, 108, 128) : RGB(58, 64, 78));
+    HGDIOBJ op = SelectObject(dc, pen);
+    RoundRect(dc, r->left, r->top, r->right, r->bottom, PX(10), PX(10));
+    SelectObject(dc, op); SelectObject(dc, ob);
+    DeleteObject(pen); DeleteObject(br);
+    CDText(dc, f, txt, r->left, r->top, r->right - r->left, r->bottom - r->top,
+           primary ? COL_CPU : RGB(176, 186, 200), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+static void PolPaint(void)
+{
+    PolFonts();
+
+    const int M = PX(12);
+    const int W = PX(520);
+    const int PAD = PX(22);
+    int listShown = g_prN > POL_LIST_SHOW ? POL_LIST_SHOW : g_prN;
+    int candShown = g_pcN > POL_CAND_MAX ? POL_CAND_MAX : g_pcN;
+
+    int H = PAD + PX(28) + PX(22)                       // 标题 + 说明
+          + PX(10) + PX(28) + (candShown > 0 ? candShown * PX(34) : PX(28)) + PX(8)
+          + PX(28) + (listShown > 0 ? listShown * PX(44) : PX(28))
+          + (g_prN > POL_LIST_SHOW ? PX(22) : 0)
+          + PX(14) + PX(36) + PAD;
+
+    int TW = W + 2 * M, TH = H + 2 * M;
+    g_polW = W; g_polH = H;
+    g_polTW = TW; g_polTH = TH;
+
+    if (!g_polDc || g_polDibW != TW || g_polDibH != TH)
+    {
+        if (g_polBm) { DeleteObject(g_polBm); g_polBm = NULL; }
+        if (g_polDc) { DeleteDC(g_polDc); g_polDc = NULL; }
+        g_polDc = CreateCompatibleDC(g_dcScreen);
+        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = TW;
+        bi.bmiHeader.biHeight = -TH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_polBm = CreateDIBSection(g_polDc, &bi, DIB_RGB_COLORS, &g_polBits, NULL, 0);
+        if (g_polBm) SelectObject(g_polDc, g_polBm);
+        g_polDibW = TW; g_polDibH = TH;
+    }
+    if (!g_polDc || !g_polBits) return;
+
+    unsigned char* bits = (unsigned char*)g_polBits;
+    for (int yy = 0; yy < TH; yy++)
+    {
+        double t = (double)(yy - M) / (double)(H > 1 ? H - 1 : 1);
+        if (t < 0) t = 0; if (t > 1) t = 1;
+        int r = (int)(GetRValue(COL_BG_TOP) + (GetRValue(COL_BG_BOT) - GetRValue(COL_BG_TOP)) * t);
+        int g = (int)(GetGValue(COL_BG_TOP) + (GetGValue(COL_BG_BOT) - GetGValue(COL_BG_TOP)) * t);
+        int b = (int)(GetBValue(COL_BG_TOP) + (GetBValue(COL_BG_BOT) - GetBValue(COL_BG_TOP)) * t);
+        for (int xx = 0; xx < TW; xx++)
+        {
+            unsigned char* p = bits + ((size_t)yy * TW + xx) * 4;
+            p[0] = (unsigned char)b; p[1] = (unsigned char)g; p[2] = (unsigned char)r; p[3] = 0;
+        }
+    }
+
+    int L = M, T = M, R = M + W, B = M + H;
+    int x0 = L + PAD, x1 = R - PAD;
+    int y = T + PAD;
+    g_phitN = 0;
+
+    g_polCloseRc.left = R - PAD - PX(18); g_polCloseRc.top = y - PX(2);
+    g_polCloseRc.right = g_polCloseRc.left + PX(20); g_polCloseRc.bottom = g_polCloseRc.top + PX(22);
+    CDText(g_polDc, g_pfTitle, L"放行名单", x0, y, W - 2 * PAD - PX(40), PX(28),
+           RGB(230, 236, 246), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    CDText(g_polDc, g_pfRow, L"\u2715", g_polCloseRc.left, g_polCloseRc.top, PX(20), PX(22),
+           RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    { PolHit& hh = g_phits[g_phitN++]; hh.rc = g_polCloseRc; hh.type = PH_CLOSE; hh.idx = 0; }
+    y += PX(28);
+
+    CDText(g_polDc, g_pfSmall, L"名单里的进程不会被收页或关闭；停用只是暂时不生效",
+           x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += PX(22);
+
+    if (g_polNote[0])
+    {
+        CDText(g_polDc, g_pfSmall, g_polNote, x0, y, W - 2 * PAD, PX(22),
+               COL_TEMP, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += PX(8);
+
+    // 本轮关掉的候选
+    {
+        wchar_t hd[160];
+        swprintf_s(hd, 160, L"本轮关掉的 %d 个（点「放行」= 以后别再关它）", g_pcN);
+        CDText(g_polDc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += PX(28);
+        if (candShown == 0)
+        {
+            CDText(g_polDc, g_pfSmall, L"本轮没有关掉任何进程", x0 + PX(2), y, W - 2 * PAD, PX(28),
+                   RGB(110, 118, 132), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            y += PX(28);
+        }
+        else
+        {
+            for (int i = 0; i < candShown; i++)
+            {
+                bool already = false;
+                for (int k = 0; k < g_prN; k++)
+                    if (g_pr[k].on && ((g_pc[i].exe[0] && _wcsicmp(g_pr[k].exe, g_pc[i].exe) == 0) ||
+                                       _wcsicmp(g_pr[k].name, g_pc[i].label) == 0)) already = true;
+                CDText(g_polDc, g_pfRow, g_pc[i].label, x0 + PX(2), y, W - 2 * PAD - PX(76), PX(34),
+                       already ? RGB(130, 170, 150) : RGB(206, 212, 224),
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                if (already)
+                {
+                    CDText(g_polDc, g_pfSmall, L"已放行", x1 - PX(60), y, PX(60), PX(34),
+                           RGB(110, 160, 138), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+                else
+                {
+                    RECT rb = { x1 - PX(60), y + PX(5), x1, y + PX(5) + PX(24) };
+                    PolBtn(g_polDc, &rb, L"放行", false, g_pfBtn);
+                    PolHit& hh = g_phits[g_phitN++]; hh.rc = rb; hh.type = PH_ALLOW; hh.idx = i;
+                }
+                y += PX(34);
+            }
+        }
+        y += PX(8);
+    }
+
+    // 分隔线
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(46, 52, 64));
+        HGDIOBJ op = SelectObject(g_polDc, pen);
+        MoveToEx(g_polDc, x0, y, NULL); LineTo(g_polDc, x1, y);
+        SelectObject(g_polDc, op); DeleteObject(pen);
+        y += PX(6);
+    }
+
+    // 现有名单
+    {
+        wchar_t hd[80];
+        swprintf_s(hd, 80, L"现有放行 %d 条", g_prN);
+        CDText(g_polDc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += PX(28);
+        if (listShown == 0)
+        {
+            CDText(g_polDc, g_pfSmall, L"还没有条目：上面点「放行」，也可以直接改文件",
+                   x0 + PX(2), y, W - 2 * PAD, PX(28), RGB(110, 118, 132),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            y += PX(28);
+        }
+        for (int i = 0; i < listShown; i++)
+        {
+            int dy = y;
+            CDText(g_polDc, g_pfRow, g_pr[i].name, x0 + PX(2), dy + PX(2), W - 2 * PAD - PX(190), PX(20),
+                   g_pr[i].on ? RGB(206, 212, 224) : RGB(120, 128, 144),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            CDText(g_polDc, g_pfSmall, g_pr[i].added, x0, dy + PX(2), W - 2 * PAD - PX(160), PX(20),
+                   RGB(104, 112, 126), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            wchar_t sub[400];
+            swprintf_s(sub, 400, L"%ls%ls", g_pr[i].exe[0] ? g_pr[i].exe : L"按进程名",
+                       g_pr[i].on ? L"" : L"  （已停用）");
+            CDText(g_polDc, g_pfSmall, sub, x0 + PX(2), dy + PX(20), W - 2 * PAD - PX(150), PX(18),
+                   RGB(104, 112, 126), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            RECT rbDel = { x1 - PX(52), dy + PX(9), x1, dy + PX(9) + PX(26) };
+            RECT rbTog = { rbDel.left - PX(8) - PX(58), rbDel.top, rbDel.left - PX(8), rbDel.bottom };
+            PolBtn(g_polDc, &rbTog, g_pr[i].on ? L"停用" : L"启用", false, g_pfBtn);
+            PolBtn(g_polDc, &rbDel, L"删掉", false, g_pfBtn);
+            { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbTog; hh.type = PH_TOGGLE; hh.idx = i; }
+            { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbDel; hh.type = PH_DEL; hh.idx = i; }
+            y += PX(44);
+        }
+        if (g_prN > POL_LIST_SHOW)
+        {
+            wchar_t more[80];
+            swprintf_s(more, 80, L"还有 %d 条没显示，点「打开文件」看全文", g_prN - POL_LIST_SHOW);
+            CDText(g_polDc, g_pfSmall, more, x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            y += PX(22);
+        }
+    }
+
+    // 底部按钮
+    {
+        int by = B - PAD - PX(36) + PX(4);
+        RECT rbClose = { x1 - PX(76), by, x1, by + PX(36) };
+        RECT rbOpen  = { rbClose.left - PX(10) - PX(96), by, rbClose.left - PX(10), by + PX(36) };
+        PolBtn(g_polDc, &rbOpen, L"打开文件", false, g_pfBtn);
+        PolBtn(g_polDc, &rbClose, L"关闭", true, g_pfBtn);
+        { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbOpen; hh.type = PH_OPENF; hh.idx = 0; }
+        { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbClose; hh.type = PH_DISMISS; hh.idx = 0; }
+    }
+
+    // 透明通道：圆角抗锯齿 + 外圈淡阴影（与卡片同一套算法）
+    int rad = PX(18);
+    for (int py = 0; py < TH; py++)
+    {
+        for (int px = 0; px < TW; px++)
+        {
+            double sd = CardSdf(px + 0.5, py + 0.5, L, T, R, B, rad);
+            unsigned char* p = bits + ((size_t)py * TW + px) * 4;
+            if (sd <= 0)
+            {
+                double cov = 0.5 - sd;
+                if (cov < 0) cov = 0; if (cov > 1) cov = 1;
+                int a = (int)(cov * 255.0 + 0.5);
+                p[0] = (unsigned char)((p[0] * a + 127) / 255);
+                p[1] = (unsigned char)((p[1] * a + 127) / 255);
+                p[2] = (unsigned char)((p[2] * a + 127) / 255);
+                p[3] = (unsigned char)a;
+            }
+            else
+            {
+                double k = 1.0 - sd / (double)M;
+                if (k < 0) k = 0;
+                double sa = 0.32 * pow(k, 1.8);
+                int a = (int)(sa * 255.0 + 0.5);
+                p[0] = p[1] = p[2] = 0;
+                p[3] = (unsigned char)a;
+            }
+        }
+    }
+
+    POINT pt = { 0, 0 }, src = { 0, 0 };
+    SIZE sz = { TW, TH };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    pt.x = (wa.right - wa.left - TW) / 2 + wa.left;
+    pt.y = (wa.bottom - wa.top - TH) / 2 + wa.top;
+    UpdateLayeredWindow(g_pol, g_dcScreen, &pt, &sz, g_polDc, &src, 0, &bf, ULW_ALPHA);
+    if (g_pol)
+        SetWindowPos(g_pol, NULL, pt.x, pt.y, TW, TH, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void PolFreeCanvas(void)
+{
+    if (g_polBm) { DeleteObject(g_polBm); g_polBm = NULL; }
+    if (g_polDc) { DeleteDC(g_polDc); g_polDc = NULL; }
+    if (g_polMeas) { DeleteDC(g_polMeas); g_polMeas = NULL; }
+    g_polBits = NULL;
+    g_polW = g_polH = g_polTW = g_polTH = 0;
+    g_polDibW = g_polDibH = 0;
+}
+
+static void PolCloseWindow(const char* why)
+{
+    if (g_pol) { DestroyWindow(g_pol); g_pol = NULL; }
+    PolFreeCanvas();
+    if (g_pfTitle) { DeleteObject(g_pfTitle); g_pfTitle = NULL; }
+    if (g_pfRow)   { DeleteObject(g_pfRow);   g_pfRow = NULL; }
+    if (g_pfSmall) { DeleteObject(g_pfSmall); g_pfSmall = NULL; }
+    if (g_pfBtn)   { DeleteObject(g_pfBtn);   g_pfBtn = NULL; }
+    g_polDpi = 0;
+    UiLog("policy window closed: %s\n", why ? why : "?");
+}
+
+static LRESULT CALLBACK PolProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m)
+    {
+    case WM_LBUTTONDOWN:
+        {
+            POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
+            for (int i = 0; i < g_phitN; i++)
+            {
+                if (!PtInRect(&g_phits[i].rc, pt)) continue;
+                int t = g_phits[i].type, idx = g_phits[i].idx;
+                if (t == PH_CLOSE)   { PolCloseWindow("x");   return 0; }
+                if (t == PH_DISMISS) { PolCloseWindow("btn"); return 0; }
+                if (t == PH_OPENF)
+                {
+                    if (GetFileAttributesW(POLICY_TXT) == INVALID_FILE_ATTRIBUTES)
+                    {
+                        HANDLE ff = CreateFileW(POLICY_TXT, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                                FILE_ATTRIBUTE_NORMAL, NULL);
+                        if (ff != INVALID_HANDLE_VALUE) CloseHandle(ff);
+                    }
+                    ShellExecuteW(NULL, L"open", L"notepad.exe", POLICY_TXT, NULL, SW_SHOWNORMAL);
+                    return 0;
+                }
+                if (t == PH_ALLOW && idx < g_pcN) { PolAdd(g_pc[idx].label, g_pc[idx].exe); PolPaint(); return 0; }
+                if (t == PH_TOGGLE && idx < g_prN) { g_pr[idx].on = g_pr[idx].on ? 0 : 1; PolSave(); PolPaint(); return 0; }
+                if (t == PH_DEL && idx < g_prN)
+                {
+                    for (int k = idx; k + 1 < g_prN; k++) g_pr[k] = g_pr[k + 1];
+                    g_prN--;
+                    PolSave(); PolPaint(); return 0;
+                }
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void PolOpen(void)
+{
+    g_polNote[0] = 0;
+    PolLoad();
+    PolLoadCands();
+
+    if (!g_pol)
+    {
+        g_pol = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                                CLS_POL, L"MiniMonPolicy", WS_POPUP,
+                                0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        if (!g_pol) { UiLog("policy window create failed\n"); return; }
+    }
+    PolPaint();
+    ShowWindow(g_pol, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_pol, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UiLog("policy window: %d entries, %d cands, %dx%d\n", g_prN, g_pcN, g_polTW, g_polTH);
 }
 
 // ---------------- 窗口过程 ----------------
@@ -1898,6 +2447,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         {
         case ID_M_SHOW: ToggleVisible(); return 0;
         case ID_M_OPT:  DoOptimize();    return 0;
+        case ID_M_POL:  PolOpen();       return 0;
         case ID_M_QUIT:
             UiLog("quit by tray\n");
             UnregisterHotKey(g_msg, ID_HOTKEY);
@@ -1989,6 +2539,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     wcard.hInstance = inst;
     wcard.lpszClassName = CLS_CARD;
     RegisterClassW(&wcard);
+
+    WNDCLASSW wpol; ZeroMemory(&wpol, sizeof(wpol));
+    wpol.lpfnWndProc = PolProc;
+    wpol.hInstance = inst;
+    wpol.lpszClassName = CLS_POL;
+    RegisterClassW(&wpol);
 
     g_msg = CreateWindowExW(0, CLS_MSG, L"MiniMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 

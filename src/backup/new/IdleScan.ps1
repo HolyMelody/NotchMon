@@ -111,6 +111,38 @@ $IdleTrimBlock = @(
     'doubao','notchmon','notchmonsens','powershell','pwsh','conhost'
 )
 
+# 放行名单（policy.jsonl，由界面「放行名单…」窗和卡片按钮维护）：命中的进程一律不动，连收页都不碰
+$script:PolNames = @()    # 精确进程名（小写、不含 .exe）
+$script:PolPaths = @()    # 全路径（小写、反斜杠）
+$script:PolCount = 0
+$PolFile = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'policy.jsonl'
+if (-not (Test-Path -LiteralPath $PolFile)) { $PolFile = Join-Path (Split-Path -Parent $PSCommandPath) 'policy.jsonl' }
+if (Test-Path -LiteralPath $PolFile) {
+    foreach ($ln in @(Get-Content -LiteralPath $PolFile -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        $t = ([string]$ln).Trim()
+        if (-not $t -or -not $t.StartsWith('{')) { continue }
+        try { $o = $t | ConvertFrom-Json } catch { continue }
+        if (-not $o) { continue }
+        if ($null -ne $o.on -and -not [bool]$o.on) { continue }        # 停用的条目留着但不生效
+        if ($o.name) { $script:PolNames += ([string]$o.name).ToLower() }
+        if ($o.exe)  { $script:PolPaths += ([string]$o.exe).ToLower().Replace('/', '\') }
+    }
+    $script:PolCount = $script:PolNames.Count + $script:PolPaths.Count
+}
+
+function Idle-PolicyHit([string]$name, [string]$path) {
+    if ($script:PolNames.Count -gt 0) {
+        $n = ([string]$name).ToLower()
+        if ($n.EndsWith('.exe')) { $n = $n.Substring(0, $n.Length - 4) }
+        foreach ($w in $script:PolNames) { if ($n -eq $w) { return $true } }
+    }
+    if ($path -and $script:PolPaths.Count -gt 0) {
+        $xp = ([string]$path).ToLower().Replace('/', '\')
+        foreach ($w in $script:PolPaths) { if ($xp -eq $w) { return $true } }
+    }
+    return $false
+}
+
 function Idle-IsWhite([string]$name, [string]$cmd) {    if (-not $name) { return $true }
     $n = $name.ToLower()
     foreach ($w in $IdleWhite) { if ($n -eq $w) { return $true } }   # 只认全名，别用子串：'idle' 会误伤 idleblob 这类
@@ -202,9 +234,13 @@ function Invoke-IdleScan {
 
     # 用最后一次快照的现状（内存/窗口/名字）来出清单
     $fgPid = $base.FgPid
-    $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0; $CAct = 0; $CSkip = 0
+    $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0; $CAct = 0; $CSkip = 0; $CPol = 0
     foreach ($p in $base.Procs.Values) {
         if (-not $agg.ContainsKey($p.Pid)) { $C++; continue }
+        # 放行名单：命中就整条跳过（不统计在“在动/太小”里，名单不该被算成“没碰”）
+        $polPath = ''
+        try { $polPath = [string]$p.Path } catch {}
+        if (Idle-PolicyHit $p.Name $polPath) { $CPol++; $C++; continue }
         $a = $agg[$p.Pid]
         $wsMB = [int]($p.WS / 1MB)
         $idle = ($a.n -gt 0 -and $a.zeros -eq $a.n -and $a.dC -lt 0.05 -and $a.dI -lt 200KB)
@@ -242,7 +278,7 @@ function Invoke-IdleScan {
 
     $sum1 = [int](($A1 | Measure-Object WS -Sum).Sum)
     $sum2 = [int](($A2 | Measure-Object WS -Sum).Sum)
-    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 待定 ' + $B.Count + ' 个 · 其余 ' + $C)
+    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个 · 其余 ' + $C)
     foreach ($x in ($A1 | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A1] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB 跑了 ' + $x.AgeMin + ' 分')
     }
@@ -258,7 +294,7 @@ function Invoke-IdleScan {
 
     if (-not $Apply) {
         & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
-        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip }
+        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip; Policy = $CPol }
     }
 
     # 先收工作集（便宜、可逆、不丢状态）
@@ -276,6 +312,7 @@ function Invoke-IdleScan {
     foreach ($x in $A1g) {
         $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
         if (-not $p) { continue }
+        $xp2 = ''; try { $xp2 = [string]$p.Path } catch {}      # 路径要在关之前记，关完对象就失效了
         try {
             if (-not $p.CloseMainWindow()) { $closeFail++; & $logf ('  没关：' + $x.Name + ' pid=' + $x.Pid + '（不接受 WM_CLOSE），只收了页'); continue }
             $gone = $false
@@ -285,7 +322,7 @@ function Invoke-IdleScan {
             }
             if ($gone) {
                 $closed++
-                $closedList += [pscustomobject]@{ Name = $x.Name; WS = [int]$x.WS; How = '关闭窗口' }
+                $closedList += [pscustomobject]@{ Name = $x.Name; WS = [int]$x.WS; How = '关闭窗口'; Path = $xp2 }
                 & $logf ('  已关（正常退出）：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）')
             }
             else { $closeFail++; & $logf ('  没关：' + $x.Name + ' pid=' + $x.Pid + '（弹了保存/确认框或在忙，已放弃，不强杀）') }
@@ -295,13 +332,14 @@ function Invoke-IdleScan {
     foreach ($x in $A1) {
         $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
         if (-not $p) { continue }
+        $xp2 = ''; try { $xp2 = [string]$p.Path } catch {}
         try {
             if ($p.MainWindowHandle -ne 0) { $p.CloseMainWindow() | Out-Null }
             else { Stop-Process -Id $x.Pid -Force -ErrorAction SilentlyContinue }
             Start-Sleep -Milliseconds 400
             if (-not (Get-Process -Id $x.Pid -ErrorAction SilentlyContinue)) {
                 $closed++
-                $closedList += [pscustomobject]@{ Name = $x.Name; WS = [int]$x.WS; How = '结束进程' }
+                $closedList += [pscustomobject]@{ Name = $x.Name; WS = [int]$x.WS; How = '结束进程'; Path = $xp2 }
                 & $logf ('  已关：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）')
             }
         } catch {}
@@ -318,7 +356,7 @@ function Invoke-IdleScan {
         A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C
         BeforeMB = $avail0; AfterMB = $avail2
         Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry; CloseFail = $closeFail
-        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip
+        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip; Policy = $CPol
         GainMB = [int]($avail2 - $avail0)
     }
 }

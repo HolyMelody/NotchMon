@@ -634,11 +634,14 @@ foreach ($d in ($dropRows | Sort-Object MB -Descending | Select-Object -First 3)
 }
 
 $muteParts = @()
+# 一行收益都没有的时候，先说清“为什么空”，否则卡片像出错
+$hasGain = ($gainRows.Count -gt 0) -or ($idleRes -and [int]$idleRes.Trimmed -gt 0) -or ($purgeRes -and [int]$purgeRes.GainMB -gt 0)
+if (-not $hasGain) { $muteParts += '没有可回收的闲置进程' }
 if ($idleRes) {
     $muteParts += ('没碰 ' + [int]$idleRes.White + ' 个：在动 ' + [int]$idleRes.Active + ' · 太小或刚启动 ' + [int]$idleRes.Skip)
     if ([int]$idleRes.CloseFail -gt 0) { $muteParts += ('请求了没退 ' + [int]$idleRes.CloseFail + ' 个') }
 }
-if ($script:notes.Count -gt 0) { $muteParts += ('提示 ' + $script:notes.Count + ' 条（见日志）') }
+if ($script:notes.Count -gt 0) { $muteParts += ('提示 ' + $script:notes.Count + ' 条') }
 if ($muteParts.Count -gt 0) { $card.Add('mute|' + ($muteParts -join ' · ')) }
 
 $resPath = Join-Path $Root 'optimize_result.txt'

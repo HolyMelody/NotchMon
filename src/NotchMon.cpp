@@ -1202,6 +1202,7 @@ static int     g_cDeltaKind = 0;
 
 static HWND    g_card = NULL;
 static HDC     g_cdDc = NULL;
+static HDC     g_cdMeas = NULL;              // 量字宽专用的兼容 DC（画布还没建时也能量)
 static HBITMAP g_cdBm = NULL;
 static void*   g_cdBits = NULL;
 static int     g_cdW = 0, g_cdH = 0, g_cdDpi = 0;
@@ -1346,10 +1347,20 @@ static void CardPaint(void)
     int M = PX(CD_SHADOW);
     int W = PX(CD_W);
     int gains = CardGainRows(), drops = CardDropRows();
+
+    // 尾行（没碰多少项）可能很长：一行放不下就折成两行，不许打省略号糊过去
+    int muteH = 0;
+    if (g_cMute[0])
+    {
+        if (!g_cdMeas) g_cdMeas = CreateCompatibleDC(g_dcScreen);
+        SelectObject(g_cdMeas, g_cfSmall);
+        muteH = (TextW(g_cdMeas, g_cMute) > (W - 2 * PX(CD_PAD))) ? PX(46) : PX(26);
+    }
+
     int bodyH = PX(CD_PAD) + PX(CD_TITLE_H) + PX(CD_HEAD_H) + (g_cSub[0] ? PX(CD_SUB_H) : 0) + PX(6);
     if (gains > 0) bodyH += PX(CD_SEC_H) + gains * PX(CD_ROW_H) + PX(6);
     if (drops > 0) bodyH += PX(CD_SEC_H) + drops * PX(CD_ROW_H) + PX(6);
-    if (g_cMute[0]) bodyH += PX(26);
+    if (muteH > 0) bodyH += muteH;
     bodyH += PX(CD_FOOT_H) + PX(CD_PAD);
     int H = bodyH;
     int TW = W + 2 * M, TH = H + 2 * M;
@@ -1498,9 +1509,18 @@ static void CardPaint(void)
 
     if (g_cMute[0])
     {
-        CDText(g_cdDc, g_cfSmall, g_cMute, x0, y, W - 2 * PX(CD_PAD), PX(26),
-               RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        y += PX(26);
+        if (muteH > PX(30))
+        {
+            // 折两行：允许在两行内换行，不用省略号
+            CDText(g_cdDc, g_cfSmall, g_cMute, x0, y + PX(2), W - 2 * PX(CD_PAD), muteH,
+                   RGB(120, 128, 144), DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+        else
+        {
+            CDText(g_cdDc, g_cfSmall, g_cMute, x0, y, W - 2 * PX(CD_PAD), muteH,
+                   RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        y += muteH;
     }
 
     // 底部两个按钮（右对齐）：看日志 / 知道了

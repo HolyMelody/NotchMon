@@ -14,6 +14,7 @@ param(
     [switch]$Safe,
     [switch]$Aggressive,
     [switch]$Full,
+    [switch]$NoElevate,          # 由界面双击调用时加：需要管理员的步骤只记一笔跳过，绝不弹 UAC
     [string]$ServiceStep = '',
     [string]$ResultFile  = ''
 )
@@ -209,6 +210,11 @@ function Step-Audio {
     if ($pm -le 0) { Add-Note 'audio' 'audiodg 未运行，跳过'; return }
     $mb = MBOf $pm
     if ($mb -le 150) { Add-Note 'audio' ('audiodg 私有内存 ' + $mb + ' MB，未超 150MB，跳过'); return }
+    $st = Get-State
+    if ($st -and $st.audio_futile) {
+        Add-Note 'audio' ('audiodg 占 ' + $mb + ' MB；上次重启 AudioSrv 后并没有下降（' + $st.audio_futile + ' MB），说明这是音频流的正常占用，不再尝试（想再试一次就删掉 .optstate.json 里的 audio_futile）')
+        return
+    }
     if (Test-Cooldown 'audio') { Add-Note 'audio' '10 分钟内已重启过 AudioSrv，跳过以免反复断音'; return }
 
     if ($isAdmin) {
@@ -221,6 +227,10 @@ function Step-Audio {
             return
         }
     } else {
+        if ($NoElevate) {
+            Add-Note 'audio' ('audiodg 占 ' + $mb + ' MB，但重启 AudioSrv 要管理员；本次按 -NoElevate 静默跳过，不弹 UAC')
+            return
+        }
         Say '  audio     需要管理员权限，发起提权重入（会弹一次 UAC）'
         $r = Invoke-Elevated 'AudioSrv'
         if (-not $r) { Add-Note 'audio' ('提权未完成，跳过；audiodg 仍占 ' + $mb + ' MB（未改动）'); return }
@@ -236,7 +246,8 @@ function Step-Audio {
         if ($amb -lt ($mb * 0.9)) {
             Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），audiodg 重建后 ' + $amb + ' MB；注意这部分内存会随音频流重建慢慢回涨')
         } else {
-            Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），但 audiodg 重建后仍占 ' + $amb + ' MB —— 这部分是音频流的正常占用，重启不降低')
+            Set-State 'audio_futile' ([string]$amb)
+            Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），但 audiodg 重建后仍占 ' + $amb + ' MB —— 这部分是音频流的正常占用，重启不降低；已记档，以后不再对它动手')
         }
     }
 }
@@ -445,5 +456,7 @@ Say $msg
 LogLine ('===== 结束 reclaimed=' + [math]::Round($reclaimed,0) + 'MB free=' + $freeNow + 'GB =====')
 
 $wsh2 = New-Object -ComObject WScript.Shell
-[void]$wsh2.Popup($msg, 0, '一键优化汇总', 64)
+# 界面双击触发的（-NoElevate）让汇总框 15 秒自动消失，不用专门回来点确定；手动跑脚本时仍然等你点
+$popTimeout = $(if ($NoElevate) { 15 } else { 0 })
+[void]$wsh2.Popup($msg, $popTimeout, '一键优化汇总', 64)
 exit 0

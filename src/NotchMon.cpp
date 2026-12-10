@@ -144,6 +144,7 @@ static DWORD  g_btnLastDown = 0;            // 自己判定双击用（系统双
 
 // 优化任务的可见状态：跑的时候药丸里有一条周期扫过的高光 + 描边脉动；结束后亮一个对勾再淡出
 static int    g_runState = 0;               // 1 = 扫光在手（默认 2.4 秒自走，不跟脚本时长绑死）
+static DWORD  g_lastOpt = 0;                // 上次触发优化的时间，60 秒内重按只放动画
 static bool   g_forceHover = false;         // 调试口 NOTCHMON_FORCE_HOVER=1：假装鼠标停在药丸上
 static DWORD  g_runStart = 0;               // 扫光起点
 static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一轮
@@ -1029,8 +1030,45 @@ static void DoOptimize(void)
         return;
     }
 
-    wchar_t cmd[560];
-    wsprintfW(cmd, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe", kScript);
+    DWORD now2 = GetTickCount();
+    if (g_lastOpt && now2 - g_lastOpt < 60000)   // 一分钟内重复双击：只重放动画，不再跑脚本
+    {
+        UiLog("optimize cool 60s\n");
+        return;
+    }
+    g_lastOpt = now2 ? now2 : 1;
+
+    // 1) 优先走最高权限计划任务：任务以 Highest 运行，脚本里「重启 AudioSrv」直接生效，全程不弹 UAC。
+    //    任务没装时 schtasks 返回非 0，落到下面的直跑路径。
+    {
+        wchar_t tcmd[160];
+        wsprintfW(tcmd, L"schtasks.exe /run /tn NotchMonOptimize");
+        STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+        if (CreateProcessW(NULL, tcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                           NULL, L"D:\\Wu\\NotchMon", &si, &pi))
+        {
+            CloseHandle(pi.hThread);
+            WaitForSingleObject(pi.hProcess, 5000);
+            DWORD rc = 1;
+            GetExitCodeProcess(pi.hProcess, &rc);
+            CloseHandle(pi.hProcess);
+            if (rc == 0)
+            {
+                UiLog("optimize via task\n");
+                return;
+            }
+            UiLog("optimize task missing rc=%lu, fallback\n", (unsigned long)rc);
+        }
+        else UiLog("optimize schtasks spawn failed\n");
+    }
+
+    // 2) 没装任务：直跑脚本，但一定带 -NoElevate —— 需要管理员的那一步只记日志、不弹 UAC
+    wchar_t cmd[600];
+    wsprintfW(cmd, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe -NoElevate", kScript);
 
     STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);

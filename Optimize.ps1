@@ -455,9 +455,16 @@ foreach ($r in $script:rec) {
 }
 $freeNow = FreeGB
 
-$msg = '共回收 ' + [math]::Round($reclaimed, 0) + ' MB，当前可用 ' + $freeNow + ' GB'
-$msg += "`r`n"
-if ($script:rec.Count -eq 0) { $msg += "`r`n本次没有需要处理的项目（都未触发阈值或已处理过）。" }
+if ($idleRes) {
+    # 以“空闲扫描”这条主线开口径：可用内存从观察起点一路算到此刻，别再用“共回收 0 MB”误导
+    $msg = '可用内存 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB → ' + $freeNow + ' GB'
+    if ($reclaimed -gt 0) { $msg += '（常规步骤另回收 ' + [math]::Round($reclaimed, 0) + ' MB）' }
+    $msg += "`r`n"
+} else {
+    $msg = '共回收 ' + [math]::Round($reclaimed, 0) + ' MB，当前可用 ' + $freeNow + ' GB' + "`r`n"
+}
+if ($script:rec.Count -eq 0 -and -not $idleRes) { $msg += "`r`n本次没有需要处理的项目（都未触发阈值或已处理过）。" }
+elseif ($script:rec.Count -eq 0) { $msg += "`r`n常规步骤没有命中（都未触发阈值或已处理过），下面只有空闲扫描。`r`n" }
 else {
     foreach ($r in $script:rec) {
         $sv = $r.SettledMB

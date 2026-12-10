@@ -95,7 +95,12 @@ $IdleWhite = @(    'system','registry','memory compression','idle','smss','csrss
     'powershell','pwsh','conhost','windowsterminal',
     'doubao','workbuddy',
     'chrome','msedge','msedgewebview2','firefox','brave','opera','vivaldi','browser',
-    'chsime','ime','wechat','weixin'
+    'chsime','ime','wechat','weixin',
+    # 托盘常驻/同步/通讯/办公：杀掉会丢数据或丢同步状态，宁可少收几 MB
+    'onedrive','dropbox','googledrivefs','baidunetdisk','aliyundrive','quark',
+    'everything','snipaste','utools','powertoys','listary','nvcontainer',
+    'applicationframehost','winword','excel','powerpnt','onenote','outlook','wps','et','wpp',
+    'teams','ms-teams','slack','discord','telegram','qq','tim','dingtalk','feishu','lark'
 )
 
 # 连“收工作集”都不该碰的：收了立刻原样长回去，或者收了会卡
@@ -126,17 +131,19 @@ function Idle-Snapshot {
     try { $maps = [IdleWin]::MapWindows([ref]$fg) } catch {}
     $d = @{}
     foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
-        $st = $null
-        try { $st = $p.StartTime } catch {}
-        $wins = 0; $minim = 0
-        if ($maps -and $maps.ContainsKey([uint32]$p.Id)) { $wins = $maps[[uint32]$p.Id][0]; $minim = $maps[[uint32]$p.Id][1] }
-        $d[$p.Id] = [pscustomobject]@{
-            Pid = $p.Id; Name = $p.ProcessName
-            WS = [int64]$p.WorkingSet64; PM = [int64]$p.PrivateMemorySize64
-            CPU = $p.TotalProcessorTime.TotalSeconds
-            IO = [IdleWin]::Io($p.Id)
-            Start = $st; Wins = $wins; Minim = $minim
-        }
+        try {                                  # 采样的一瞬间进程可能已经退出，单条失败不能拖垮整张表
+            $st = $null
+            try { $st = $p.StartTime } catch {}
+            $wins = 0; $minim = 0
+            if ($maps -and $maps.ContainsKey([uint32]$p.Id)) { $wins = $maps[[uint32]$p.Id][0]; $minim = $maps[[uint32]$p.Id][1] }
+            $d[$p.Id] = [pscustomobject]@{
+                Pid = $p.Id; Name = $p.ProcessName
+                WS = [int64]$p.WorkingSet64; PM = [int64]$p.PrivateMemorySize64
+                CPU = $p.TotalProcessorTime.TotalSeconds
+                IO = [IdleWin]::Io($p.Id)
+                Start = $st; Wins = $wins; Minim = $minim
+            }
+        } catch { }
     }
     return @{ Procs = $d; FgPid = [int]$fg }
 }
@@ -152,10 +159,18 @@ function Invoke-IdleScan {
     if ($ObserveSec -lt 10)  { $ObserveSec = 10 }
     if ($ObserveSec -gt 180) { $ObserveSec = 180 }
 
+    $logFile = 'D:\Wu\NotchMon\idlescan.log'
     $logf = {
         param([string]$s)
         if ($Log) { & $Log $s }
-        else { Add-Content -LiteralPath 'D:\Wu\NotchMon\idlescan.log' -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $s) -Encoding UTF8 }
+        else {
+            try {
+                if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length -gt 512KB) {
+                    Move-Item -LiteralPath $logFile -Destination ($logFile + '.1') -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+            Add-Content -LiteralPath $logFile -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $s) -Encoding UTF8
+        }
     }
     $say = { param([string]$s) if (-not $Quiet) { Write-Host $s } }
 

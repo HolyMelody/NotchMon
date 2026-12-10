@@ -202,25 +202,25 @@ function Invoke-IdleScan {
 
     # 用最后一次快照的现状（内存/窗口/名字）来出清单
     $fgPid = $base.FgPid
-    $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0
+    $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0; $CAct = 0; $CSkip = 0
     foreach ($p in $base.Procs.Values) {
         if (-not $agg.ContainsKey($p.Pid)) { $C++; continue }
         $a = $agg[$p.Pid]
         $wsMB = [int]($p.WS / 1MB)
         $idle = ($a.n -gt 0 -and $a.zeros -eq $a.n -and $a.dC -lt 0.05 -and $a.dI -lt 200KB)
-        if (-not $idle) { $C++; continue }
-        if ($wsMB -lt 50) { $C++; continue }
-        if ($p.Pid -eq $fgPid) { $C++; continue }
+        if (-not $idle) { $CAct++; $C++; continue }
+        if ($wsMB -lt 50) { $CSkip++; $C++; continue }
+        if ($p.Pid -eq $fgPid) { $CSkip++; $C++; continue }
         $ageMin = 999
         if ($p.Start) { try { $ageMin = ((Get-Date) - $p.Start).TotalMinutes } catch {} }
-        if ($ageMin -lt $MinAgeMin) { $C++; continue }   # 刚起来的别碰
+        if ($ageMin -lt $MinAgeMin) { $CSkip++; $C++; continue }   # 刚起来的别碰
         $cmd = ''
         try { $cmd = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.Pid) -ErrorAction SilentlyContinue).CommandLine } catch {}
 
         # 连“收工作集”都不该碰的：收了立刻长回去，或收了会卡（WSL 换页/杀毒重扫/豆包正在说话）
         $trimBlock = $false
         foreach ($w in $IdleTrimBlock) { if ($p.Name.ToLower() -eq $w) { $trimBlock = $true; break } }
-        if ($trimBlock) { $C++; continue }
+        if ($trimBlock) { $CSkip++; $C++; continue }
 
         $rec = [pscustomobject]@{
             Pid = $p.Pid; Name = $p.Name; WS = $wsMB; PM = [int]($p.PM/1MB)
@@ -258,18 +258,21 @@ function Invoke-IdleScan {
 
     if (-not $Apply) {
         & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
-        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0 }
+        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip }
     }
 
     # 先收工作集（便宜、可逆、不丢状态）
+    $availAct = Idle-AvailMB          # 动手前这一刻的可用内存：卡片拿它当“起点”，不含前面 90 秒的自然波动
     $trimmed = 0
     $trimTry = 0
+    $trimMB = 0
     foreach ($x in @($A2) + @($A1)) {
         $trimTry++
-        if ([IdleWin]::Trim($x.Pid)) { $trimmed++ }
+        if ([IdleWin]::Trim($x.Pid)) { $trimmed++; $trimMB += [int]$x.WS }
     }
     # 1) 有窗口但真闲的：只发 WM_CLOSE 请它自己退，等 3 秒；弹了保存/确认框就不强来
     $closed = 0; $closeFail = 0
+    $closedList = @()
     foreach ($x in $A1g) {
         $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
         if (-not $p) { continue }
@@ -280,7 +283,11 @@ function Invoke-IdleScan {
                 Start-Sleep -Milliseconds 250
                 if (-not (Get-Process -Id $x.Pid -ErrorAction SilentlyContinue)) { $gone = $true; break }
             }
-            if ($gone) { $closed++; & $logf ('  已关（正常退出）：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）') }
+            if ($gone) {
+                $closed++
+                $closedList += [pscustomobject]@{ Name = $x.Name; WS = [int]$x.WS; How = '关闭窗口' }
+                & $logf ('  已关（正常退出）：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）')
+            }
             else { $closeFail++; & $logf ('  没关：' + $x.Name + ' pid=' + $x.Pid + '（弹了保存/确认框或在忙，已放弃，不强杀）') }
         } catch { $closeFail++ }
     }
@@ -294,6 +301,7 @@ function Invoke-IdleScan {
             Start-Sleep -Milliseconds 400
             if (-not (Get-Process -Id $x.Pid -ErrorAction SilentlyContinue)) {
                 $closed++
+                $closedList += [pscustomobject]@{ Name = $x.Name; WS = [int]$x.WS; How = '结束进程' }
                 & $logf ('  已关：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）')
             }
         } catch {}
@@ -310,6 +318,7 @@ function Invoke-IdleScan {
         A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C
         BeforeMB = $avail0; AfterMB = $avail2
         Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry; CloseFail = $closeFail
+        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip
         GainMB = [int]($avail2 - $avail0)
     }
 }

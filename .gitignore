@@ -10,3 +10,5 @@ diag/
 
 # 性能对比用的旧版可执行（体积小，留档便于复测）
 !src/backup/baseline/
+optimize_result.txt
+optimize_result.ack

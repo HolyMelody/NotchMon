@@ -12,6 +12,11 @@
 //   4) 前台全屏（游戏/全屏视频/演示）时自动隐藏，退出全屏自动回来
 //   5) TEMP 增加心跳判据：reader 超过 15 秒没写 stamp 才显示 off，能区分“还没采到”和“进程死了”
 //
+// v5.5.1：优化结果不再弹流水账文本框，改成自绘卡片（右下角，15 秒自收、鼠标压上去暂停）
+//   数据来自 Optimize.ps1 写的 optimize_result.txt（UTF-8、竖线分隔），由本进程自绘：
+//   结论行（起点 → 现值 + 差值胶囊）→ 收益（逐项真实回收）→ 名义收页（≈ 标上限）→ 回落 → 没碰 N 项。
+//   卡片画一次就缓存，平时零开销；没读到时脚本才退回原来的文本框，绝不吞掉汇总。
+//
 // 编译：g++ -O2 -s -mwindows -municode -o NotchMon.exe NotchMon.cpp -lgdi32 -luser32 -lshell32
 #include <windows.h>
 #include <shellapi.h>
@@ -1178,6 +1183,472 @@ static void ApplyDpi(int ndpi, const RECT* prc)
     UiLog("apply dpi: dpi=%d size=%dx%d posX=%d\n", g_dpi, g_w, g_h, g_posX);
 }
 
+// ================= 结果卡片（自绘，只画一次，不常驻动画） =================
+// 优化脚本把结论写成 optimize_result.txt（UTF-8，竖线分隔），这里读进来画一张卡片，
+// 版式是“结论先行”：大字给可用内存变化 → 收益按贡献排序 → 回落单独一段 → 没动只给计数。
+#define CLS_CARD  L"MiniMonCard"
+#define RESULT_TXT L"D:\\Wu\\NotchMon\\optimize_result.txt"
+#define RESULT_ACK L"D:\\Wu\\NotchMon\\optimize_result.ack"
+
+enum { CK_GAIN = 0, CK_NOM = 1, CK_DROP = 2 };
+struct CardRow { wchar_t label[160]; wchar_t val[28]; int kind; };
+#define CARD_ROWS 14
+
+static CardRow g_cRows[CARD_ROWS];
+static int     g_cRowsN = 0;
+static wchar_t g_cHead[80] = L"", g_cDelta[28] = L"", g_cSub[120] = L"";
+static wchar_t g_cMute[180] = L"", g_cTime[24] = L"";
+static int     g_cDeltaKind = 0;
+
+static HWND    g_card = NULL;
+static HDC     g_cdDc = NULL;
+static HBITMAP g_cdBm = NULL;
+static void*   g_cdBits = NULL;
+static int     g_cdW = 0, g_cdH = 0, g_cdDpi = 0;
+static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0};
+static int     g_cdLeft = 15;                 // 还剩几秒自动消失
+static bool    g_cdHover = false;
+static bool    g_cdWaitLeave = false;
+static FILETIME g_resSeen;
+
+static HFONT g_cfTitle = NULL, g_cfBig = NULL, g_cfRow = NULL, g_cfSmall = NULL, g_cfBtnC = NULL;
+static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l);
+
+// 卡片设计尺寸（144dpi 基线，实际走 PX()）
+static const int CD_W = 560, CD_PAD = 26, CD_TITLE_H = 30, CD_HEAD_H = 52;
+static const int CD_SUB_H = 24, CD_SEC_H = 32, CD_ROW_H = 33, CD_FOOT_H = 54, CD_SHADOW = 12;
+
+static COLORREF COL_GAIN = RGB(126, 226, 168);
+static COLORREF COL_DROP = RGB(244, 172, 112);
+
+static void CardFonts(void)
+{
+    if (g_cdDpi == g_dpi && g_cfBig) return;
+    g_cdDpi = g_dpi;
+    if (g_cfTitle) DeleteObject(g_cfTitle);
+    if (g_cfBig)   DeleteObject(g_cfBig);
+    if (g_cfRow)   DeleteObject(g_cfRow);
+    if (g_cfSmall) DeleteObject(g_cfSmall);
+    if (g_cfBtnC)  DeleteObject(g_cfBtnC);
+    g_cfTitle = CreateFontW(-MulDiv(135, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_cfBig   = CreateFontW(-MulDiv(185, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
+    g_cfRow   = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_cfSmall = CreateFontW(-MulDiv(100, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    g_cfBtnC  = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET,
+                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+}
+
+// 只取 UTF-8 文本里的一行行，按竖线切字段；失败返回 false（文件不在/空/老格式）
+static bool CardLoad(void)
+{
+    HANDLE h = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    char buf[8192]; DWORD n = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(h);
+    if (n == 0) return false;
+    buf[n] = 0;
+
+    wchar_t wbuf[8192];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)n, wbuf, 8180);
+    if (wn <= 0) return false;
+    wbuf[wn] = 0;
+
+    g_cRowsN = 0;
+    wcscpy_s(g_cHead, 80, L"");
+    wcscpy_s(g_cDelta, 28, L"");
+    wcscpy_s(g_cSub, 120, L"");
+    wcscpy_s(g_cMute, 180, L"");
+    swprintf_s(g_cTime, 24, L"%02d:%02d", 0, 0);
+    g_cDeltaKind = 0;
+
+    wchar_t* p = wbuf;
+    while (*p)
+    {
+        wchar_t* e = p;
+        while (*e && *e != L'\r' && *e != L'\n') e++;
+        wchar_t line[420];
+        int len = (int)(e - p);
+        if (len > 419) len = 419;
+        wcsncpy_s(line, 420, p, len);
+        line[len] = 0;
+
+        // 切三段
+        wchar_t* f[4] = { line, NULL, NULL, NULL };
+        int nf = 1;
+        for (wchar_t* q = line; *q && nf < 4; q++)
+            if (*q == L'|') { *q = 0; f[nf++] = q + 1; }
+
+        const wchar_t* tag = f[0];
+        if (!wcscmp(tag, L"time") && nf >= 2)       wcsncpy_s(g_cTime, 24, f[1], _TRUNCATE);
+        else if (!wcscmp(tag, L"head") && nf >= 2)  wcsncpy_s(g_cHead, 80, f[1], _TRUNCATE);
+        else if (!wcscmp(tag, L"delta") && nf >= 2)
+        {
+            wcsncpy_s(g_cDelta, 28, f[1], _TRUNCATE);
+            g_cDeltaKind = (nf >= 3 && f[2][0] == L'd') ? 2 : ((nf >= 3 && f[2][0] == L'n') ? 1 : 0);
+        }
+        else if (!wcscmp(tag, L"sub") && nf >= 2)   wcsncpy_s(g_cSub, 120, f[1], _TRUNCATE);
+        else if (!wcscmp(tag, L"mute") && nf >= 2)  wcsncpy_s(g_cMute, 180, f[1], _TRUNCATE);
+        else if ((!wcscmp(tag, L"gain") || !wcscmp(tag, L"nom") || !wcscmp(tag, L"drop")) && nf >= 3)
+        {
+            if (g_cRowsN < CARD_ROWS)
+            {
+                CardRow& r = g_cRows[g_cRowsN++];
+                r.kind = !wcscmp(tag, L"gain") ? CK_GAIN : (!wcscmp(tag, L"nom") ? CK_NOM : CK_DROP);
+                wcsncpy_s(r.label, 160, f[2], _TRUNCATE);
+                wcsncpy_s(r.val, 28, f[1], _TRUNCATE);
+            }
+        }
+
+        p = e;
+        while (*p == L'\r' || *p == L'\n') p++;
+    }
+    return (g_cHead[0] != 0);
+}
+
+static int CardGainRows(void) { int n = 0; for (int i = 0; i < g_cRowsN; i++) if (g_cRows[i].kind != CK_DROP) n++; return n; }
+static int CardDropRows(void) { int n = 0; for (int i = 0; i < g_cRowsN; i++) if (g_cRows[i].kind == CK_DROP) n++; return n; }
+
+static void CDText(HDC dc, HFONT f, const wchar_t* s, int x, int y, int w, int h, COLORREF c, UINT flags)
+{
+    if (f) SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    RECT r = { x, y, x + w, y + h };
+    DrawTextW(dc, s, -1, &r, flags | DT_NOPREFIX);
+}
+
+// 圆角矩形的有符号距离：<0 在内
+static double CardSdf(double px, double py, double l, double t, double r, double b, double rad)
+{
+    double cx = (px < l + rad) ? l + rad : ((px > r - rad) ? r - rad : px);
+    double cy = (py < t + rad) ? t + rad : ((py > b - rad) ? b - rad : py);
+    double dx = px - cx, dy = py - cy;
+    double inside = 0;
+    // 在“十字带”内：用边距判定；否则用角圆距离
+    if (px >= l + rad && px <= r - rad) return py - t < 0 ? py - t : (py - b > 0 ? py - b : -1.0);
+    if (py >= t + rad && py <= b - rad) return px - l < 0 ? px - l : (px - r > 0 ? px - r : -1.0);
+    inside = sqrt(dx * dx + dy * dy) - rad;
+    return inside;
+}
+
+static void CardPaint(void)
+{
+    CardFonts();
+
+    int M = PX(CD_SHADOW);
+    int W = PX(CD_W);
+    int gains = CardGainRows(), drops = CardDropRows();
+    int bodyH = PX(CD_PAD) + PX(CD_TITLE_H) + PX(CD_HEAD_H) + (g_cSub[0] ? PX(CD_SUB_H) : 0) + PX(6);
+    if (gains > 0) bodyH += PX(CD_SEC_H) + gains * PX(CD_ROW_H) + PX(6);
+    if (drops > 0) bodyH += PX(CD_SEC_H) + drops * PX(CD_ROW_H) + PX(6);
+    if (g_cMute[0]) bodyH += PX(26);
+    bodyH += PX(CD_FOOT_H) + PX(CD_PAD);
+    int H = bodyH;
+    int TW = W + 2 * M, TH = H + 2 * M;
+
+    if (!g_cdDc || g_cdW != TW || g_cdH != TH)
+    {
+        if (g_cdBm) { DeleteObject(g_cdBm); g_cdBm = NULL; }
+        if (g_cdDc) { DeleteDC(g_cdDc); g_cdDc = NULL; }
+        g_cdDc = CreateCompatibleDC(g_dcScreen);
+        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = TW;
+        bi.bmiHeader.biHeight = -TH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        g_cdBm = CreateDIBSection(g_cdDc, &bi, DIB_RGB_COLORS, &g_cdBits, NULL, 0);
+        if (g_cdBm) SelectObject(g_cdDc, g_cdBm);
+        g_cdW = TW; g_cdH = TH;
+    }
+    if (!g_cdDc || !g_cdBits) return;
+
+    // 底：竖向渐变（和条子同一个色系，看起来是一件东西）
+    unsigned char* bits = (unsigned char*)g_cdBits;
+    for (int y = 0; y < TH; y++)
+    {
+        double t = (double)(y - M) / (double)(H > 1 ? H - 1 : 1);
+        if (t < 0) t = 0; if (t > 1) t = 1;
+        int r = (int)(GetRValue(COL_BG_TOP) + (GetRValue(COL_BG_BOT) - GetRValue(COL_BG_TOP)) * t);
+        int g = (int)(GetGValue(COL_BG_TOP) + (GetGValue(COL_BG_BOT) - GetGValue(COL_BG_TOP)) * t);
+        int b = (int)(GetBValue(COL_BG_TOP) + (GetBValue(COL_BG_BOT) - GetBValue(COL_BG_TOP)) * t);
+        for (int x = 0; x < TW; x++)
+        {
+            unsigned char* p = bits + ((size_t)y * TW + x) * 4;
+            p[0] = (unsigned char)b; p[1] = (unsigned char)g; p[2] = (unsigned char)r; p[3] = 0;
+        }
+    }
+
+    int L = M, T = M, R = M + W, B = M + H;
+    int rad = PX(18);
+
+    // 内容坐标系（相对卡片左上）
+    int x0 = L + PX(CD_PAD);
+    int x1 = R - PX(CD_PAD);
+    int y = T + PX(CD_PAD);
+
+    // 标题行：左边“本次优化”，右边时间 + 关闭按钮
+    g_cdClose.left = R - PX(CD_PAD) - PX(20); g_cdClose.top = y - PX(4);
+    g_cdClose.right = g_cdClose.left + PX(20); g_cdClose.bottom = g_cdClose.top + PX(20);
+    CDText(g_cdDc, g_cfSmall, L"本次优化", x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
+           COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    {
+        wchar_t tbuf[40];
+        swprintf_s(tbuf, 40, L"%ls 优化完成", g_cTime);
+        CDText(g_cdDc, g_cfSmall, tbuf, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
+               RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+    // ✕
+    CDText(g_cdDc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
+           RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    y += PX(CD_TITLE_H);
+
+    // 大字结论 + 右侧差值胶囊
+    {
+        // 差值画成一颗有色胶囊，一眼能看出涨还是跌
+        COLORREF tc = (g_cDeltaKind == 2) ? COL_DROP : ((g_cDeltaKind == 1) ? COL_MUTED : COL_GAIN);
+        COLORREF bgc = (g_cDeltaKind == 2) ? RGB(46, 34, 26) : ((g_cDeltaKind == 1) ? RGB(36, 40, 46) : RGB(26, 44, 34));
+        SelectObject(g_cdDc, g_cfTitle);
+        int tw = TextW(g_cdDc, g_cDelta) + PX(20);
+        int th = PX(30);
+        int ty = y + (PX(CD_HEAD_H) - th) / 2 - PX(2);
+        HBRUSH br = CreateSolidBrush(bgc);
+        HGDIOBJ ob = SelectObject(g_cdDc, br);
+        HPEN pen = CreatePen(PS_SOLID, 1, MixCol(bgc, tc, 0.45f));
+        HGDIOBJ op = SelectObject(g_cdDc, pen);
+        RoundRect(g_cdDc, x1 - tw, ty, x1, ty + th, th, th);
+        SelectObject(g_cdDc, op); SelectObject(g_cdDc, ob);
+        DeleteObject(pen); DeleteObject(br);
+        CDText(g_cdDc, g_cfTitle, g_cDelta, x1 - tw, ty, tw, th, tc,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        CDText(g_cdDc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD) - tw - PX(14), PX(CD_HEAD_H),
+               COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += PX(CD_HEAD_H);
+
+    if (g_cSub[0])
+    {
+        CDText(g_cdDc, g_cfSmall, g_cSub, x0, y, W - 2 * PX(CD_PAD), PX(CD_SUB_H),
+               RGB(132, 142, 158), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += PX(CD_SUB_H);
+    }
+
+    // 分隔线
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(46, 52, 64));
+        HGDIOBJ op = SelectObject(g_cdDc, pen);
+        MoveToEx(g_cdDc, x0, y + PX(4), NULL);
+        LineTo(g_cdDc, x1, y + PX(4));
+        SelectObject(g_cdDc, op);
+        DeleteObject(pen);
+    }
+    y += PX(10);
+
+    // 收益段
+    if (gains > 0)
+    {
+        y += PX(2);
+        CDText(g_cdDc, g_cfSmall, L"收益", x0, y, PX(120), PX(CD_SEC_H), COL_GAIN,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        CDText(g_cdDc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        y += PX(CD_SEC_H);
+        for (int i = 0; i < g_cRowsN; i++)
+        {
+            if (g_cRows[i].kind == CK_DROP) continue;
+            COLORREF vc = (g_cRows[i].kind == CK_GAIN) ? COL_GAIN : RGB(150, 160, 176);
+            CDText(g_cdDc, g_cfRow, g_cRows[i].label, x0, y, W - 2 * PX(CD_PAD) - PX(88) - PX(12), PX(CD_ROW_H),
+                   RGB(214, 222, 234), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            CDText(g_cdDc, g_cfRow, g_cRows[i].val, x1 - PX(88), y, PX(88), PX(CD_ROW_H),
+                   vc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            y += PX(CD_ROW_H);
+        }
+        y += PX(4);
+    }
+
+    // 回落段
+    if (drops > 0)
+    {
+        y += PX(2);
+        CDText(g_cdDc, g_cfSmall, L"回落", x0, y, PX(120), PX(CD_SEC_H), COL_DROP,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        CDText(g_cdDc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        y += PX(CD_SEC_H);
+        for (int i = 0; i < g_cRowsN; i++)
+        {
+            if (g_cRows[i].kind != CK_DROP) continue;
+            CDText(g_cdDc, g_cfRow, g_cRows[i].label, x0, y, W - 2 * PX(CD_PAD) - PX(88) - PX(12), PX(CD_ROW_H),
+                   RGB(206, 212, 224), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            CDText(g_cdDc, g_cfRow, g_cRows[i].val, x1 - PX(88), y, PX(88), PX(CD_ROW_H),
+                   COL_DROP, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            y += PX(CD_ROW_H);
+        }
+        y += PX(4);
+    }
+
+    if (g_cMute[0])
+    {
+        CDText(g_cdDc, g_cfSmall, g_cMute, x0, y, W - 2 * PX(CD_PAD), PX(26),
+               RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += PX(26);
+    }
+
+    // 底部两个按钮（右对齐）：看日志 / 知道了
+    int bw = PX(92), bh = PX(32), bgap = PX(10);
+    int by = B - PX(CD_PAD) - bh + PX(6);
+    g_cdOkBtn.right = x1; g_cdOkBtn.left = x1 - bw; g_cdOkBtn.top = by; g_cdOkBtn.bottom = by + bh;
+    g_cdLogBtn.right = g_cdOkBtn.left - bgap; g_cdLogBtn.left = g_cdLogBtn.right - bw;
+    g_cdLogBtn.top = by; g_cdLogBtn.bottom = by + bh;
+
+    struct { RECT* rc; const wchar_t* txt; bool primary; } btn[2] = {
+        { &g_cdLogBtn, L"看日志", false }, { &g_cdOkBtn, L"知道了", true }
+    };
+    for (int i = 0; i < 2; i++)
+    {
+        RECT* r = btn[i].rc;
+        HBRUSH br = CreateSolidBrush(btn[i].primary ? RGB(38, 44, 54) : RGB(28, 32, 39));
+        HGDIOBJ ob = SelectObject(g_cdDc, br);
+        HPEN pen = CreatePen(PS_SOLID, 1, btn[i].primary ? RGB(96, 108, 128) : RGB(58, 64, 78));
+        HGDIOBJ op = SelectObject(g_cdDc, pen);
+        RoundRect(g_cdDc, r->left, r->top, r->right, r->bottom, PX(10), PX(10));
+        SelectObject(g_cdDc, op); SelectObject(g_cdDc, ob);
+        DeleteObject(pen); DeleteObject(br);
+        CDText(g_cdDc, g_cfBtnC, btn[i].txt, r->left, r->top, r->right - r->left, r->bottom - r->top,
+               btn[i].primary ? COL_CPU : RGB(176, 186, 200), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    // 透明通道：圆角按距离做抗锯齿，外面一圈淡阴影；颜色按 alpha 预乘
+    for (int py = 0; py < TH; py++)
+    {
+        for (int px = 0; px < TW; px++)
+        {
+            double sd = CardSdf(px + 0.5, py + 0.5, L, T, R, B, rad);
+            unsigned char* p = bits + ((size_t)py * TW + px) * 4;
+            if (sd <= 0)
+            {
+                double cov = 0.5 - sd;
+                if (cov < 0) cov = 0; if (cov > 1) cov = 1;
+                int a = (int)(cov * 255.0 + 0.5);
+                p[0] = (unsigned char)((p[0] * a + 127) / 255);
+                p[1] = (unsigned char)((p[1] * a + 127) / 255);
+                p[2] = (unsigned char)((p[2] * a + 127) / 255);
+                p[3] = (unsigned char)a;
+            }
+            else
+            {
+                double k = 1.0 - sd / (double)M;
+                if (k < 0) k = 0;
+                double sa = 0.32 * pow(k, 1.8);
+                int a = (int)(sa * 255.0 + 0.5);
+                p[0] = p[1] = p[2] = 0;
+                p[3] = (unsigned char)a;
+            }
+        }
+    }
+
+    // 推到屏幕
+    POINT pt = { 0, 0 }, src = { 0, 0 };
+    SIZE sz = { TW, TH };
+    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    pt.x = wa.right - TW - PX(18);
+    pt.y = wa.bottom - TH - PX(18);
+    if (pt.x < wa.left) pt.x = wa.left;
+    BOOL ok = UpdateLayeredWindow(g_card, g_dcScreen, &pt, &sz, g_cdDc, &src, 0, &bf, ULW_ALPHA);
+    UiLog("card paint: %dx%d at %d,%d ok=%d err=%lu\n", TW, TH, pt.x, pt.y, (int)ok, (unsigned long)GetLastError());
+}
+
+static void CardShow(void)
+{
+    if (!g_card)
+    {
+        g_card = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                                 CLS_CARD, L"MiniMonResult", WS_POPUP,
+                                 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        if (!g_card) { UiLog("card create failed\n"); return; }
+    }
+    g_cdLeft = 15;
+    g_cdHover = false;
+    CardPaint();
+    ShowWindow(g_card, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(g_card, 9, 1000, NULL);
+    UiLog("card show: rows=%d head=%ls\n", g_cRowsN, g_cHead);
+
+    // 给脚本一个“卡片确实画出来了”的回执，脚本据此决定还要不要弹文本框
+    HANDLE h = CreateFileW(RESULT_ACK, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) { char t[32] = "ok"; DWORD w = 0; WriteFile(h, t, 2, &w, NULL); CloseHandle(h); }
+}
+
+// 每 1 秒看一次结果文件：时间戳变新就重新加载并弹卡
+static void CardPoll(void)
+{
+    static bool seeded = false;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(RESULT_TXT, GetFileExInfoStandard, &fa)) return;
+    if (!seeded) { g_resSeen = fa.ftLastWriteTime; seeded = true; return; }
+    if (CompareFileTime(&fa.ftLastWriteTime, &g_resSeen) <= 0) return;
+    g_resSeen = fa.ftLastWriteTime;
+    if (CardLoad()) CardShow();
+}
+
+static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m)
+    {
+    case WM_TIMER:
+        if (w == 9)
+        {
+            if (g_cdHover) return 0;                 // 鼠标压在上面就暂停倒计时
+            if (g_cdLeft > 0) g_cdLeft--;
+            if (g_cdLeft <= 0) { KillTimer(h, 9); ShowWindow(h, SW_HIDE); }
+        }
+        return 0;
+    case WM_MOUSEMOVE:
+        g_cdHover = true;
+        if (!g_cdWaitLeave)
+        {
+            TRACKMOUSEEVENT tme; ZeroMemory(&tme, sizeof(tme));
+            tme.cbSize = sizeof(tme); tme.dwFlags = TME_LEAVE; tme.hwndTrack = h;
+            TrackMouseEvent(&tme);
+            g_cdWaitLeave = true;
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        g_cdHover = false; g_cdWaitLeave = false;
+        return 0;
+    case WM_LBUTTONDOWN:
+        {
+            POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
+            if (PtInRect(&g_cdClose, pt))
+            {
+                KillTimer(h, 9); ShowWindow(h, SW_HIDE);
+            }
+            else if (PtInRect(&g_cdLogBtn, pt))
+            {
+                ShellExecuteW(NULL, L"open", L"notepad.exe", L"D:\\Wu\\NotchMon\\optimize.log", NULL, SW_SHOWNORMAL);
+                KillTimer(h, 9); ShowWindow(h, SW_HIDE);
+            }
+            else if (PtInRect(&g_cdOkBtn, pt))
+            {
+                KillTimer(h, 9); ShowWindow(h, SW_HIDE);
+            }
+        }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
 // ---------------- 窗口过程 ----------------
 static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -1244,6 +1715,9 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 1)
         {
+            // 优化结果落地就弹自绘卡片（脚本写文件 → 这里 1 秒内发现）
+            CardPoll();
+
             // 优化脚本进程收尾：只记退出码、放掉句柄，动画自己走完（2.4 秒固定）
             if (g_proc && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0)
             {
@@ -1392,6 +1866,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     wm.hInstance = inst;
     wm.lpszClassName = CLS_MSG;
     RegisterClassW(&wm);
+
+    WNDCLASSW wcard; ZeroMemory(&wcard, sizeof(wcard));
+    wcard.lpfnWndProc = CardProc;
+    wcard.hInstance = inst;
+    wcard.lpszClassName = CLS_CARD;
+    RegisterClassW(&wcard);
 
     g_msg = CreateWindowExW(0, CLS_MSG, L"MiniMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 

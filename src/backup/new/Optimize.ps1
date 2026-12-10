@@ -579,12 +579,101 @@ if ($idleRes) {
 }
 $msg += "`r`n日志：" + $LogPath
 
+# ---------------- 结果卡片（给 NotchMon 自绘用的结构化结论） ----------------
+# 一行一项，竖线分隔：结论在前，收益按真实回收大小排序，名义收页单独用 ≈ 标出来，
+# 回落不藏起来。界面进程 1 秒内发现文件变化就把卡片弹出来；界面没开才退回去用文本框。
+$card = New-Object System.Collections.Generic.List[string]
+$card.Add('time|' + (Get-Date).ToString('HH:mm'))
+
+if ($idleRes) { $fromMB = [double]($idleRes.ActMB) } else { $fromMB = [double]$freeNow * 1024 + [double]$reclaimed }
+$toMB = [double]$freeNow * 1024
+$deltaMB = [int]($toMB - $fromMB)
+$dstyle = if ($deltaMB -ge 60) { 'g' } elseif ($deltaMB -le -60) { 'd' } else { 'n' }
+$card.Add(('head|{0:0.00} → {1:0.00} GB' -f ($fromMB / 1024), ($toMB / 1024)))
+$card.Add(('delta|{0}{1} MB|{2}' -f $(if ($deltaMB -ge 0) { '+' } else { '-' }), [math]::Abs($deltaMB), $dstyle))
+$subParts = @()
+if ($purgeRes) { $subParts += ('清 standby ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB') }
+if ($idleRes) { $subParts += ('观察 ' + $ObserveSec + ' 秒后实测') }
+if ($subParts.Count -gt 0) { $card.Add('sub|' + ($subParts -join ' · ')) }
+
+# 真回收：常规步骤实测差 + 关掉的进程（驻留大小按关那一刻算，写明是驻留，不冒充“实测差”）
+$gainRows = @()
+foreach ($r in $script:rec) {
+    $sv = $r.SettledMB
+    if ($null -eq $sv) { $sv = $r.AfterMB }
+    $d = [int]($r.BeforeMB - $sv)
+    if ($d -gt 0) { $gainRows += [pscustomobject]@{ MB = $d; Text = ($r.Step + ' ' + [string](Split-Path -Leaf ([string]$r.Target))) } }
+}
+if ($idleRes -and $idleRes.ClosedList) {
+    foreach ($c in @($idleRes.ClosedList)) {
+        if ($c) { $gainRows += [pscustomobject]@{ MB = [int]$c.WS; Text = ($c.Name + ' · ' + $c.How + '（驻留）') } }
+    }
+}
+foreach ($g in ($gainRows | Sort-Object MB -Descending | Select-Object -First 5)) {
+    $card.Add('gain|' + $g.MB + '|' + $g.Text)
+}
+
+# 名义收页：EmptyWorkingSet 只是把页让出去，活进程过两三分钟就摸回来，所以标 ≈
+if ($idleRes -and [int]$idleRes.Trimmed -gt 0) {
+    $card.Add('nom|≈' + [int]$idleRes.TrimMB + '|' + [int]$idleRes.Trimmed + ' 个进程收页（名义上限）')
+}
+
+# 回落：收了又长回来的，单列一段，不光报好消息
+$dropRows = @()
+foreach ($r in $script:rec) {
+    $sv = $r.SettledMB
+    if ($null -eq $sv) { $sv = $r.AfterMB }
+    $d = [int]($sv - $r.BeforeMB)
+    if ($d -gt 0) { $dropRows += [pscustomobject]@{ MB = $d; Text = ($r.Step + ' ' + [string]$r.Target + ' 收了又长回') } }
+}
+if ($idleRes -and [int]$idleRes.GainMB -lt -40) {
+    $dropRows += [pscustomobject]@{ MB = [math]::Abs([int]$idleRes.GainMB); Text = '整体 · 收页后回落' }
+}
+foreach ($d in ($dropRows | Sort-Object MB -Descending | Select-Object -First 3)) {
+    $card.Add('drop|-' + $d.MB + '|' + $d.Text)
+}
+
+$muteParts = @()
+if ($idleRes) {
+    $muteParts += ('没碰 ' + [int]$idleRes.White + ' 个：在动 ' + [int]$idleRes.Active + ' · 太小或刚启动 ' + [int]$idleRes.Skip)
+    if ([int]$idleRes.CloseFail -gt 0) { $muteParts += ('请求了没退 ' + [int]$idleRes.CloseFail + ' 个') }
+}
+if ($script:notes.Count -gt 0) { $muteParts += ('提示 ' + $script:notes.Count + ' 条（见日志）') }
+if ($muteParts.Count -gt 0) { $card.Add('mute|' + ($muteParts -join ' · ')) }
+
+$resPath = Join-Path $Root 'optimize_result.txt'
+$ackPath = Join-Path $Root 'optimize_result.ack'
+$ackSeen = $null
+if (Test-Path -LiteralPath $ackPath) { $ackSeen = (Get-Item -LiteralPath $ackPath).LastWriteTime }
+$uiOn = @(Get-Process -Name NotchMon -ErrorAction SilentlyContinue).Count -gt 0
+
 Say ''
 Say $msg
-LogLine ('===== 结束 reclaimed=' + [math]::Round($reclaimed,0) + 'MB free=' + $freeNow + 'GB =====')
+LogLine ('===== 结束 reclaimed=' + [math]::Round($reclaimed, 0) + 'MB free=' + $freeNow + 'GB =====')
 
-$wsh2 = New-Object -ComObject WScript.Shell
-# 界面双击触发的（-NoElevate）让汇总框 15 秒自动消失，不用专门回来点确定；手动跑脚本时仍然等你点
-$popTimeout = $(if ($NoElevate) { 15 } else { 0 })
-[void]$wsh2.Popup($msg, $popTimeout, '一键优化汇总', 64)
+$cardShown = $false
+if ($uiOn) {
+    try {
+        [IO.File]::WriteAllText($resPath, ($card -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 100
+            if (Test-Path -LiteralPath $ackPath) {
+                $ai = (Get-Item -LiteralPath $ackPath).LastWriteTime
+                if ($null -eq $ackSeen -or $ai -gt $ackSeen) { $cardShown = $true; break }
+            }
+        }
+        LogLine ('card | 写入 ' + $resPath + '，界面回执=' + $cardShown)
+    } catch {
+        LogLine ('card | 写结果文件失败 ' + $_.Exception.Message + '，退回文本框')
+    }
+} else {
+    LogLine 'card | 界面没在跑，直接弹文本框'
+}
+
+if (-not $cardShown) {
+    $wsh2 = New-Object -ComObject WScript.Shell
+    # 界面双击触发的（-NoElevate）让汇总框 15 秒自动消失，不用专门回来点确定；手动跑脚本时仍然等你点
+    $popTimeout = $(if ($NoElevate) { 15 } else { 0 })
+    [void]$wsh2.Popup($msg, $popTimeout, '一键优化汇总', 64)
+}
 exit 0

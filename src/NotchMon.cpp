@@ -1586,7 +1586,13 @@ static void CardPaint(void)
             {
                 double k = 1.0 - sd / (double)M;
                 if (k < 0) k = 0;
-                double sa = 0.32 * pow(k, 1.8);
+                // 影子只在贴边 12 px 内轻轻压暗；贴近位图边缘时淡出，
+                // 否则 12 px 的余量会把影子的圆角裁成直角，看着像“第二张卡”叠在后头
+                double edge = px < py ? px : py;
+                double e2 = TW - 1 - px; if (e2 < edge) edge = e2;
+                e2 = TH - 1 - py;        if (e2 < edge) edge = e2;
+                double taper = edge / 4.0; if (taper > 1) taper = 1; if (taper < 0) taper = 0;
+                double sa = 0.14 * pow(k, 2.2) * taper;
                 int a = (int)(sa * 255.0 + 0.5);
                 p[0] = p[1] = p[2] = 0;
                 p[3] = (unsigned char)a;
@@ -2173,7 +2179,13 @@ static void PolPaint(void)
             {
                 double k = 1.0 - sd / (double)M;
                 if (k < 0) k = 0;
-                double sa = 0.32 * pow(k, 1.8);
+                // 影子只在贴边 12 px 内轻轻压暗；贴近位图边缘时淡出，
+                // 否则 12 px 的余量会把影子的圆角裁成直角，看着像“第二张卡”叠在后头
+                double edge = px < py ? px : py;
+                double e2 = TW - 1 - px; if (e2 < edge) edge = e2;
+                e2 = TH - 1 - py;        if (e2 < edge) edge = e2;
+                double taper = edge / 4.0; if (taper > 1) taper = 1; if (taper < 0) taper = 0;
+                double sa = 0.14 * pow(k, 2.2) * taper;
                 int a = (int)(sa * 255.0 + 0.5);
                 p[0] = p[1] = p[2] = 0;
                 p[3] = (unsigned char)a;

@@ -115,6 +115,7 @@ $IdleTrimBlock = @(
 $script:PolNames = @()    # 精确进程名（小写、不含 .exe）
 $script:PolPaths = @()    # 全路径（小写、反斜杠）
 $script:PolCount = 0
+$script:PolExpired = 0    # 过了有效期、这次不生效的条数（只在日志里报一句）
 $PolFile = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'policy.jsonl'
 if (-not (Test-Path -LiteralPath $PolFile)) { $PolFile = Join-Path (Split-Path -Parent $PSCommandPath) 'policy.jsonl' }
 if (Test-Path -LiteralPath $PolFile) {
@@ -124,6 +125,12 @@ if (Test-Path -LiteralPath $PolFile) {
         try { $o = $t | ConvertFrom-Json } catch { continue }
         if (-not $o) { continue }
         if ($null -ne $o.on -and -not [bool]$o.on) { continue }        # 停用的条目留着但不生效
+        # 有效期：exp 是“最后有效日”，过了这一天的条目不生效（界面上点「启用」就续 30 天）
+        if ($o.exp) {
+            $exp = $null
+            try { $exp = [datetime]::ParseExact(([string]$o.exp), 'yyyy-MM-dd', $null) } catch { $exp = $null }
+            if ($exp -and $exp.Date -lt (Get-Date).Date) { $script:PolExpired++; continue }
+        }
         if ($o.name) { $script:PolNames += ([string]$o.name).ToLower() }
         if ($o.exe)  { $script:PolPaths += ([string]$o.exe).ToLower().Replace('/', '\') }
     }
@@ -188,7 +195,7 @@ function Invoke-IdleScan {
         [scriptblock]$Log = $null,
         [switch]$Quiet
     )
-    if ($ObserveSec -lt 10)  { $ObserveSec = 10 }
+    if ($ObserveSec -lt 4)  { $ObserveSec = 4 }
     if ($ObserveSec -gt 180) { $ObserveSec = 180 }
 
     $logFile = 'D:\Wu\NotchMon\idlescan.log'
@@ -205,6 +212,42 @@ function Invoke-IdleScan {
         }
     }
     $say = { param([string]$s) if (-not $Quiet) { Write-Host $s } }
+
+    # ---------------- 常驻采样历史（NotchMon.exe 每 10 秒写一次 idle_hist.txt） ----------------
+    # 有 ≥6 档（≈60 秒）历史：观察窗口缩到 6 秒，只做“现在确实没动”的确认；
+    # 没有历史（刚开机 / 界面没起）：退回 90 秒现场观察，行为与以前一致。
+    $histPath = 'D:\Wu\NotchMon\idle_hist.txt'
+    $hist = @{}
+    $histTicks = 0
+    $histAge = 9999
+    if (Test-Path -LiteralPath $histPath) {
+        try {
+            $histAge = [int]((Get-Date) - (Get-Item -LiteralPath $histPath).LastWriteTime).TotalSeconds
+            if ($histAge -lt 30) {
+                foreach ($ln in [IO.File]::ReadAllLines($histPath, [Text.Encoding]::UTF8)) {
+                    if ($ln.StartsWith('#')) {
+                        if ($ln -match 'ticks=(\d+)') { $histTicks = [int]$matches[1] }
+                        continue
+                    }
+                    $f = $ln.Split('|')
+                    if ($f.Count -lt 10) { continue }
+                    $hist[[int]$f[0]] = [pscustomobject]@{
+                        Name = $f[1]; WS = [int]$f[2]; Age = [int]$f[3]; Cov = [int]$f[4]; Act = [int]$f[5]
+                        DCpu = [double]$f[6]; DIoKB = [int]$f[7]; Wins = [int]$f[8]; Minim = [int]$f[9]
+                    }
+                }
+            }
+        } catch { $hist = @{}; $histTicks = 0 }
+    }
+    $quick = ($histTicks -ge 6 -and $hist.Count -gt 0)
+    if ($ObserveSec -lt 4) { $ObserveSec = 4 }
+    if ($quick -and $ObserveSec -gt 6) { $ObserveSec = 6 }
+    if ($quick) {
+        & $logf ('证据：常驻采样 ' + $histTicks + ' 档（≈' + ($histTicks * 10) + ' 秒，' + $histAge + ' 秒前刚更新，' + $hist.Count + ' 个进程）→ 现场只补 ' + $ObserveSec + ' 秒确认')
+    }
+    else {
+        & $logf ('证据不足（历史 ' + $histTicks + ' 档、' + $histAge + ' 秒前）→ 退回 ' + $ObserveSec + ' 秒现场观察')
+    }
 
     $avail0 = Idle-AvailMB
     & $logf ('观察 ' + $ObserveSec + ' 秒…（起点可用 ' + [math]::Round($avail0/1024,2) + ' GB）')
@@ -242,6 +285,9 @@ function Invoke-IdleScan {
         try { $polPath = [string]$p.Path } catch {}
         if (Idle-PolicyHit $p.Name $polPath) { $CPol++; $C++; continue }
         $a = $agg[$p.Pid]
+        # 历史否决：过去两分钟里动过一次（哪怕这 6 秒刚好安静），也不当闲置 —— 主要是防周期醒来的进程被误杀
+        $h = if ($hist.Count -gt 0) { $hist[$p.Pid] } else { $null }
+        if ($h -and $h.Cov -ge 6 -and $h.Act -gt 0) { $CAct++; $C++; continue }
         $wsMB = [int]($p.WS / 1MB)
         $idle = ($a.n -gt 0 -and $a.zeros -eq $a.n -and $a.dC -lt 0.05 -and $a.dI -lt 200KB)
         if (-not $idle) { $CAct++; $C++; continue }
@@ -278,7 +324,9 @@ function Invoke-IdleScan {
 
     $sum1 = [int](($A1 | Measure-Object WS -Sum).Sum)
     $sum2 = [int](($A2 | Measure-Object WS -Sum).Sum)
-    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个 · 其余 ' + $C)
+    $expNote = ''
+    if ($script:PolExpired -gt 0) { $expNote = '（另有过期失效 ' + $script:PolExpired + ' 条）' }
+    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个' + $expNote + ' · 其余 ' + $C)
     foreach ($x in ($A1 | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A1] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB 跑了 ' + $x.AgeMin + ' 分')
     }
@@ -294,7 +342,7 @@ function Invoke-IdleScan {
 
     if (-not $Apply) {
         & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
-        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip; Policy = $CPol }
+        return [pscustomobject]@{ A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = 0; TrimMB = 0; ClosedList = @(); ActMB = $avail0; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks }
     }
 
     # 先收工作集（便宜、可逆、不丢状态）
@@ -356,7 +404,7 @@ function Invoke-IdleScan {
         A1 = $A1; A1g = $A1g; A2 = $A2; B = $B; White = $C
         BeforeMB = $avail0; AfterMB = $avail2
         Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry; CloseFail = $closeFail
-        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip; Policy = $CPol
+        TrimMB = $trimMB; ClosedList = $closedList; ActMB = $availAct; Active = $CAct; Skip = $CSkip; Policy = $CPol; HistTicks = $histTicks
         GainMB = [int]($avail2 - $avail0)
     }
 }

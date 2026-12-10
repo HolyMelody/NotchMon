@@ -16,3 +16,6 @@ optimize_result.ack
 # 放行名单是用户自己的偏好数据，不入库
 policy.jsonl
 
+# 常驻采样（NotchMon.exe 每 10 秒重写一次）是运行时产物，不入库
+idle_hist.txt
+

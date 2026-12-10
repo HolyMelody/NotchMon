@@ -4,13 +4,13 @@
 //   0x1B1  IA32_PACKAGE_THERM_STATUS  取温度（bits[22:16] = 距 Tjmax 的偏移，1°C 粒度）
 //   0x198  IA32_PERF_STATUS       取倍频比 bits[15:8]/[15:0]（只诊断，UI 已不显示 FREQ）
 //   0xCE   MSR_PLATFORM_INFO      取非睿频最大倍频（仅日志）
-// 写入共享内存 Local\MiniMonSens_v1，UI 进程只读。
+// 写入共享内存 Local\NotchMonSens_v1，UI 进程只读。
 // 编译：g++ -O2 -s -mwindows -municode -o NotchMonSens.exe NotchMonSens.cpp -ladvapi32
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
 
-#define SENS_MAP_NAME L"Local\\MiniMonSens_v1"
+#define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
 #define SENS_MAGIC    0x4D4D5331u    // 'MMS1'，两边校验用
 
 // 与界面进程 NotchMon.cpp 必须完全一致

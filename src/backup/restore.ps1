@@ -24,10 +24,10 @@ if ($To -eq 'old') {
     $files += @{ src = Join-Path $Bak 'NotchMon.exe.20261210.bak';     dst = Join-Path $Root 'NotchMon.exe';     size = 24064; sha = 'D25F337FA8D66AF7366BD42A1C0DBA1B27288896C7E02EF28A209F562ED601E4' }
     $files += @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 } else {
-    $files += @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 112128; sha = 'A6C519F14A36EFEA71E7A4D72CD913A64F577A98E081574A67379FE1BAFFFBC5' }
-    $files += @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = 'AE5FBBDAB9EE988822D0A48161B2036005B6F3708C664D06D112D7B84F2FAA91' }
+    $files += @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 118272; sha = 'C5916E767A6E7E34CC6FC01CB65E19DE20241483C439FE818790CEFE600C907E' }
+    $files += @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '435CC063F79713F152E0EE4F093F280FA1D70683024137CE0D46BF547A3D5A4D' }
     $files += @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 32875; sha = '749EE93BE24106174D40248D4EFA64974D67313B26C8D9447ACDB15255C0F4D7' }
-    $files += @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 19536; sha = '3A4DB209290B0DAAF849D587BB7EE48DD65F0C4C4E29E6B939272E826E0A6FC4' }
+    $files += @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 22462; sha = '81F0CDB995B2640EE1952A4AEF91CEE5DED1CBEB4E442AD50B789915BE7C2F49' }
 }
 
 Write-Host ("== NotchMon 回滚到 " + $To + " 版 ==")

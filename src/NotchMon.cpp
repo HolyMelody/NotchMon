@@ -27,7 +27,7 @@
 #include <math.h>
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
-#define SENS_MAP_NAME L"Local\\MiniMonSens_v1"
+#define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
 #define SENS_MAGIC    0x4D4D5331u   // 'MMS1'
 
 struct SensData
@@ -40,8 +40,8 @@ struct SensData
 };
 
 // ---------------- 常量（全部是 144dpi 下的物理像素，实际值走 PX() 缩放） ----------------
-#define CLS_NOTE L"MiniMonCpp"        // 不许改
-#define CLS_MSG  L"MiniMonCppMsg"     // 托盘/热键用的隐藏消息窗
+#define CLS_NOTE L"NotchMonBar"
+#define CLS_MSG  L"NotchMonMsg"     // 托盘/热键用的隐藏消息窗
 #define WM_TRAY  (WM_APP + 1)
 #define ID_TRAY  1
 #define ID_HOTKEY 1
@@ -978,8 +978,18 @@ static HICON MakeTrayIcon(void)
     return ic;
 }
 
+static UINT g_taskbarMsg = 0;   // RegisterWindowMessage("TaskbarCreated")：资源管理器重启后要重挂图标
+
 static void TrayAdd(void)
 {
+    // 先删掉“自己”的历史条目再注册。进程被强杀时来不及 NIM_DELETE，
+    // 系统里会留一堆无主的幽灵图标：点开托盘弹层能看到好几个同名图标，一秒后才被清掉。
+    if (g_nid.hWnd && g_nid.uID)
+    {
+        g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    }
+
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = g_msg;
@@ -987,7 +997,7 @@ static void TrayAdd(void)
     g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAY;
     g_nid.hIcon = g_icon;
-    wcscpy_s(g_nid.szTip, L"MiniMon 顶部监控条");
+    wcscpy_s(g_nid.szTip, L"NotchMon 顶部监控条");
     BOOL ok = Shell_NotifyIconW(NIM_ADD, &g_nid);
     UiLog("tray add=%d\n", (int)ok);
 }
@@ -1030,7 +1040,7 @@ static void DoOptimize(void)
     {
         UiLog("optimize missing script\n");
         MessageBoxW(g_msg, L"找不到 D:\\Wu\\NotchMon\\Optimize.ps1，\n优化脚本还没放到这个目录。",
-                    L"MiniMon", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+                    L"NotchMon", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         return;
     }
 
@@ -1103,7 +1113,7 @@ static void DoOptimize(void)
         DWORD err = GetLastError();
         wchar_t msg[220];
         wsprintfW(msg, L"启动优化脚本失败（CreateProcess 错误 %lu）。", err);
-        MessageBoxW(g_msg, msg, L"MiniMon", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        MessageBoxW(g_msg, msg, L"NotchMon", MB_OK | MB_ICONERROR | MB_TOPMOST);
         UiLog("optimize exec failed err=%lu\n", err);
         return;
     }
@@ -1193,11 +1203,193 @@ static void ApplyDpi(int ndpi, const RECT* prc)
     UiLog("apply dpi: dpi=%d size=%dx%d posX=%d\n", g_dpi, g_w, g_h, g_posX);
 }
 
+// ================= 常驻空闲采样（10 秒一档，最近 12 档 ≈ 2 分钟） =================
+// 有历史时，点「优化」不必再盲等 90 秒，只补几秒确认；没有历史（刚开机 / 采样没跑）
+// 就退回老路径 90 秒。采样只在这里做，PowerShell 侧只读结果，不再自己轮询。
+#define IDLE_HIST_TXT L"D:\\Wu\\NotchMon\\idle_hist.txt"
+#define IDLE_KEEP 12
+#define IDLE_MIN_WS_MB 12
+
+typedef BOOL (WINAPI* fnK32EnumP)(DWORD*, DWORD, DWORD*);
+typedef BOOL (WINAPI* fnK32MemI)(HANDLE, void*, DWORD);
+
+typedef struct
+{
+    DWORD cb; DWORD PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage, PeakPagefileUsage;
+} PMC_M;
+
+struct IdleEnt
+{
+    DWORD pid;
+    wchar_t name[64];
+    int wsMB, ageSec;
+    int ticksSeen;                 // 见过几档（封顶 12 → 覆盖 ≈ ticksSeen × 10 秒）
+    unsigned short actMask;        // 最近 12 档里哪几档动过
+    int wins, minim;
+    bool seen;
+    unsigned long long cpuPrev, ioPrev, cpuSum, ioSum;
+};
+
+static IdleEnt g_idle[600];
+static int g_idleN = 0, g_idleTicks = 0;
+
+static int IdleIdx(DWORD pid)
+{
+    for (int i = 0; i < g_idleN; i++) if (g_idle[i].pid == pid) return i;
+    return -1;
+}
+
+static BOOL CALLBACK IdleWinProc(HWND h, LPARAM)
+{
+    if (!IsWindowVisible(h)) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    int i = pid ? IdleIdx(pid) : -1;
+    if (i >= 0) { if (IsIconic(h)) g_idle[i].minim++; else g_idle[i].wins++; }
+    return TRUE;
+}
+
+static void IdleFeed(DWORD pid, const wchar_t* leaf, int wsMB,
+                     unsigned long long cpuNow, unsigned long long ioNow, int ageSec)
+{
+    int idx = IdleIdx(pid);
+    if (idx < 0)
+    {
+        if (g_idleN >= 600) return;
+        idx = g_idleN++;
+        ZeroMemory(&g_idle[idx], sizeof(g_idle[idx]));
+        g_idle[idx].pid = pid;
+        g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
+    }
+    else
+    {
+        unsigned long long dCpu = cpuNow > g_idle[idx].cpuPrev ? cpuNow - g_idle[idx].cpuPrev : 0;
+        unsigned long long dIo  = ioNow  > g_idle[idx].ioPrev  ? ioNow  - g_idle[idx].ioPrev  : 0;
+        int moved = (dCpu > 200000ULL || dIo > 204800ULL) ? 1 : 0;   // 0.02 秒 CPU 或 200 KB IO 算“动过”
+        g_idle[idx].actMask = (unsigned short)(((g_idle[idx].actMask << 1) | moved) & 0x0FFF);
+        g_idle[idx].cpuSum += dCpu; g_idle[idx].ioSum += dIo;
+        g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
+        if (g_idle[idx].ticksSeen < IDLE_KEEP) g_idle[idx].ticksSeen++;
+    }
+    wcsncpy_s(g_idle[idx].name, 64, leaf, 63);
+    g_idle[idx].wsMB = wsMB; g_idle[idx].ageSec = ageSec;
+    g_idle[idx].wins = 0; g_idle[idx].minim = 0;
+    g_idle[idx].seen = true;
+}
+
+// 一次 NtQuerySystemInformation 拿全表（1–3 ms），比 300 次 OpenProcess 便宜一个数量级。
+// 字段按 x64 的固定偏移读，不依赖结构体对齐。
+static unsigned long long Rd64(const unsigned char* b, int off) { unsigned long long v; memcpy(&v, b + off, 8); return v; }
+static unsigned Rd32(const unsigned char* b, int off) { unsigned v; memcpy(&v, b + off, 4); return v; }
+
+static void IdleSample(void)
+{
+    typedef LONG (NTAPI* fnNtQSI)(ULONG, PVOID, ULONG, PULONG);
+    static fnNtQSI pQ = NULL;
+    static unsigned char* sBuf = NULL;
+    static int sBufLen = 0;
+    if (!pQ) pQ = (fnNtQSI)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!pQ) return;
+    if (!sBuf) { sBufLen = 2 * 1024 * 1024; sBuf = (unsigned char*)malloc(sBufLen); if (!sBuf) return; }
+
+    ULONG need = 0;
+    LONG st = pQ(5, sBuf, (ULONG)sBufLen, &need);          // 5 = SystemProcessInformation
+    if (st != 0)
+    {
+        if (need > (ULONG)sBufLen && need < 64u * 1024 * 1024)
+        {
+            unsigned char* nb = (unsigned char*)realloc(sBuf, need);
+            if (!nb) return;
+            sBuf = nb; sBufLen = (int)need;
+            st = pQ(5, sBuf, (ULONG)sBufLen, &need);
+        }
+        if (st != 0) return;
+    }
+
+    FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+    unsigned long long nowT = ((unsigned long long)nowFt.dwHighDateTime << 32) | nowFt.dwLowDateTime;
+
+    for (int i = 0; i < g_idleN; i++) g_idle[i].seen = false;
+
+    const unsigned char* p = sBuf;
+    while (p)
+    {
+        DWORD pid = (DWORD)Rd64(p, 80);
+        int wsMB = (int)(Rd64(p, 144) / (1024 * 1024));
+        unsigned long long cpuNow = Rd64(p, 40) + Rd64(p, 48);          // user + kernel
+        unsigned long long ioNow = Rd64(p, 232) + Rd64(p, 240);         // read + write
+        unsigned long long ctT = Rd64(p, 32);
+        int ageSec = (int)((nowT - ctT) / 10000000ULL);
+
+        if (pid && wsMB >= IDLE_MIN_WS_MB)
+        {
+            // 名字：UNICODE_STRING（len 在 +56，Buffer 指针在 +64）
+            wchar_t leaf[64] = L"";
+            unsigned short nlen = (unsigned short)Rd32(p, 56);
+            unsigned long long nptr = Rd64(p, 64);
+            if (nptr && nlen)
+            {
+                const wchar_t* full = (const wchar_t*)(size_t)nptr;
+                int chars = (int)(nlen / 2); if (chars > 300) chars = 300;
+                int start = chars;
+                while (start > 0 && full[start - 1] != L'\\') start--;
+                int n = chars - start; if (n > 63) n = 63;
+                memcpy(leaf, full + start, (size_t)n * sizeof(wchar_t));
+                leaf[n] = 0;
+            }
+            if (!leaf[0]) wcsncpy_s(leaf, 64, L"?", _TRUNCATE);
+            IdleFeed(pid, leaf, wsMB, cpuNow, ioNow, ageSec);
+        }
+
+        ULONG next = Rd32(p, 0);
+        if (!next) break;
+        p += next;
+    }
+
+    EnumWindows(IdleWinProc, 0);
+
+    int w = 0;                                  // 这一轮没见到的直接丢掉
+    for (int i = 0; i < g_idleN; i++) if (g_idle[i].seen) g_idle[w++] = g_idle[i];
+    g_idleN = w;
+    if (g_idleTicks < IDLE_KEEP) g_idleTicks++;
+
+    // 整轮写一次文件（168 行逐行 WriteFile 要 20 ms，攒起来一次写只要 1 ms）
+    static char obuf[96 * 1024];
+    int o = 0;
+    o += snprintf(obuf + o, sizeof(obuf) - o, "# interval=10 ticks=%d keep=%d\r\n", g_idleTicks, IDLE_KEEP);
+    for (int i = 0; i < g_idleN && o < (int)sizeof(obuf) - 512; i++)
+    {
+        IdleEnt& e = g_idle[i];
+        unsigned short m = e.actMask; int act = 0;
+        while (m) { act += (m & 1); m >>= 1; }
+        char nm[96];
+        WideCharToMultiByte(CP_UTF8, 0, e.name, -1, nm, sizeof(nm), NULL, NULL);
+        int tk = e.ticksSeen > 0 ? e.ticksSeen : 1;
+        o += snprintf(obuf + o, sizeof(obuf) - o, "%lu|%s|%d|%d|%d|%d|%d|%d|%d|%d\r\n",
+                      (unsigned long)e.pid, nm, e.wsMB, e.ageSec, e.ticksSeen, act,
+                      (int)(e.cpuSum / (10000ULL * tk)), (int)(e.ioSum / (1024ULL * tk)), e.wins, e.minim);
+    }
+
+    HANDLE f = CreateFileW(IDLE_HIST_TXT, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD bw = 0;
+    WriteFile(f, obuf, (DWORD)o, &bw, NULL);
+    CloseHandle(f);
+
+    static int once = 0;
+    if (!once) { once = 1; UiLog("idle sample: %d pids written, tick=%d\n", g_idleN, g_idleTicks); }
+}
+
 // ================= 结果卡片（自绘，只画一次，不常驻动画） =================
 // 优化脚本把结论写成 optimize_result.txt（UTF-8，竖线分隔），这里读进来画一张卡片，
 // 版式是“结论先行”：大字给可用内存变化 → 收益按贡献排序 → 回落单独一段 → 没动只给计数。
-#define CLS_CARD  L"MiniMonCard"
-#define CLS_POL   L"MiniMonPolicy"
+#define CLS_CARD  L"NotchMonCard"
+#define CLS_POL   L"NotchMonPolicy"
 #define RESULT_TXT L"D:\\Wu\\NotchMon\\optimize_result.txt"
 #define RESULT_ACK L"D:\\Wu\\NotchMon\\optimize_result.ack"
 
@@ -1626,7 +1818,7 @@ static void CardEnsure(void)
 {
     if (g_card) return;
     g_card = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                             CLS_CARD, L"MiniMonResult", WS_POPUP,
+                             CLS_CARD, L"NotchMonCard", WS_POPUP,
                              0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!g_card) UiLog("card create failed\n");
 }
@@ -1757,7 +1949,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
 // 窗口只在点托盘「放行名单…」或卡片上那个按钮时才建；关掉时连 DIB 一起释放，基线内存不涨。
 #define POLICY_TXT L"D:\\Wu\\NotchMon\\policy.jsonl"
 
-struct PolRow { wchar_t name[64]; wchar_t exe[300]; wchar_t added[24]; int on; };
+struct PolRow { wchar_t name[64]; wchar_t exe[300]; wchar_t added[24]; wchar_t exp[12]; int on; };
 struct PolCand { wchar_t label[72]; wchar_t exe[300]; int mb; };
 
 #define POL_MAX      40
@@ -1778,6 +1970,8 @@ static int     g_polW = 0, g_polH = 0, g_polTW = 0, g_polTH = 0, g_polDpi = 0;
 static int     g_polDibW = 0, g_polDibH = 0;
 static HFONT   g_pfTitle = NULL, g_pfRow = NULL, g_pfSmall = NULL, g_pfBtn = NULL;
 static RECT    g_polCloseRc = {0,0,0,0};
+static int     g_polTop = 0;                 // 名单滚动起点（超过 10 条时用滚轮翻）
+static int     g_polListY = 0, g_polListH = 0;
 
 struct PolHit { RECT rc; int type; int idx; };
 static PolHit g_phits[64];
@@ -1791,6 +1985,42 @@ static int    g_phitN = 0;
 
 static void PolOpen(void);
 static void PolCloseWindow(const char* why);
+
+// 有效期：exp 存“最后有效日”（YYYY-MM-DD），空 = 永久。
+// 到期后条目不生效（脚本侧也会跳过），界面上那一行点「启用」即续 30 天。
+#define POL_KEEP_DAYS 30
+
+static void PolDateStr(int addDays, wchar_t* out, int cap)
+{
+    SYSTEMTIME st; GetLocalTime(&st);
+    FILETIME ft; if (!SystemTimeToFileTime(&st, &ft)) { out[0] = 0; return; }
+    ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+    u.QuadPart += (unsigned long long)addDays * 864000000000ULL;
+    FILETIME f2; f2.dwLowDateTime = u.LowPart; f2.dwHighDateTime = u.HighPart;
+    SYSTEMTIME s2; if (!FileTimeToSystemTime(&f2, &s2)) { out[0] = 0; return; }
+    swprintf_s(out, cap, L"%04d-%02d-%02d", s2.wYear, s2.wMonth, s2.wDay);
+}
+
+// 剩几天：0 = 今天最后一天，负 = 已过期，9999 = 永久 / 读不出来
+static int PolDaysLeft(const wchar_t* exp)
+{
+    if (!exp || !exp[0]) return 9999;
+    int y = 0, m = 0, d = 0;
+    if (swscanf_s(exp, L"%d-%d-%d", &y, &m, &d) != 3) return 9999;
+    SYSTEMTIME st; ZeroMemory(&st, sizeof(st));
+    st.wYear = (WORD)y; st.wMonth = (WORD)m; st.wDay = (WORD)d;
+    FILETIME fe; if (!SystemTimeToFileTime(&st, &fe)) return 9999;
+    SYSTEMTIME now; GetLocalTime(&now);
+    SYSTEMTIME t0; ZeroMemory(&t0, sizeof(t0));
+    t0.wYear = now.wYear; t0.wMonth = now.wMonth; t0.wDay = now.wDay;
+    FILETIME fn; if (!SystemTimeToFileTime(&t0, &fn)) return 9999;
+    unsigned long long a = ((unsigned long long)fe.dwHighDateTime << 32) | fe.dwLowDateTime;
+    unsigned long long b = ((unsigned long long)fn.dwHighDateTime << 32) | fn.dwLowDateTime;
+    long long diff = (long long)a - (long long)b;
+    return (int)(diff / 864000000000LL);
+}
+
+static bool PolExpired(const PolRow& r) { return PolDaysLeft(r.exp) < 0; }
 
 // 极简 JSON 读：只认 "key":"value" 与 "key":true/false，够用且不用引入解析器
 static bool PolKeyStr(const char* ln, const char* key, char* out, int cap)
@@ -1839,10 +2069,11 @@ static void PolLoad(void)
         char save = *e; *e = 0;
         if (*p == '{')
         {
-            char exe[320] = "", nm[72] = "", ad[28] = "";
+            char exe[320] = "", nm[72] = "", ad[28] = "", ex[24] = "";
             PolKeyStr(p, "exe", exe, 320);
             PolKeyStr(p, "name", nm, 72);
             PolKeyStr(p, "added", ad, 28);
+            PolKeyStr(p, "exp", ex, 24);
             if (exe[0] || nm[0])
             {
                 PolRow& r = g_pr[g_prN];
@@ -1850,6 +2081,8 @@ static void PolLoad(void)
                 MultiByteToWideChar(CP_UTF8, 0, nm, -1, r.name, 64);
                 MultiByteToWideChar(CP_UTF8, 0, exe, -1, r.exe, 300);
                 MultiByteToWideChar(CP_UTF8, 0, ad, -1, r.added, 24);
+                MultiByteToWideChar(CP_UTF8, 0, ex, -1, r.exp, 12);
+                if (!r.exp[0]) PolDateStr(POL_KEEP_DAYS, r.exp, 12);   // 老记录没写 exp：按“再放 30 天”算
                 r.on = PolKeyBool(p, "on", true) ? 1 : 0;
                 g_prN++;
             }
@@ -1865,12 +2098,13 @@ static void PolSave(void)
     int o = 0;
     for (int i = 0; i < g_prN && o < 64000; i++)
     {
-        char exe[900] = "", nm[220] = "", ad[120] = "";
+        char exe[900] = "", nm[220] = "", ad[120] = "", ex[40] = "";
         WideCharToMultiByte(CP_UTF8, 0, g_pr[i].exe, -1, exe, 900, NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, g_pr[i].name, -1, nm, 220, NULL, NULL);
         WideCharToMultiByte(CP_UTF8, 0, g_pr[i].added, -1, ad, 120, NULL, NULL);
-        o += _snprintf(out + o, 65536 - o, "{\"exe\":\"%s\",\"name\":\"%s\",\"on\":%s,\"added\":\"%s\"}\r\n",
-                       exe, nm, g_pr[i].on ? "true" : "false", ad);
+        WideCharToMultiByte(CP_UTF8, 0, g_pr[i].exp, -1, ex, 40, NULL, NULL);
+        o += _snprintf(out + o, 65536 - o, "{\"exe\":\"%s\",\"name\":\"%s\",\"on\":%s,\"added\":\"%s\",\"exp\":\"%s\"}\r\n",
+                       exe, nm, g_pr[i].on ? "true" : "false", ad, ex);
         if (o < 0 || o > 65000) break;
     }
     HANDLE h = CreateFileW(POLICY_TXT, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1887,7 +2121,7 @@ static void PolAdd(const wchar_t* name, const wchar_t* exe)
     for (int i = 0; i < g_prN; i++)
     {
         bool same = (exe && exe[0]) ? (_wcsicmp(g_pr[i].exe, exe) == 0) : (_wcsicmp(g_pr[i].name, name) == 0);
-        if (same) { g_pr[i].on = 1; PolSave(); return; }
+        if (same) { g_pr[i].on = 1; PolDateStr(POL_KEEP_DAYS, g_pr[i].exp, 12); PolSave(); return; }
     }
     if (g_prN >= POL_MAX) { wcsncpy_s(g_polNote, 200, L"名单已满（40 条），请先删掉不再需要的", _TRUNCATE); return; }
     PolRow& r = g_pr[g_prN++];
@@ -1896,6 +2130,7 @@ static void PolAdd(const wchar_t* name, const wchar_t* exe)
     wcsncpy_s(r.exe, 300, exe ? exe : L"", _TRUNCATE);
     SYSTEMTIME st; GetLocalTime(&st);
     swprintf_s(r.added, 24, L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    PolDateStr(POL_KEEP_DAYS, r.exp, 12);            // 放行默认给 30 天
     r.on = 1;
     PolSave();
 }
@@ -2049,7 +2284,7 @@ static void PolPaint(void)
     { PolHit& hh = g_phits[g_phitN++]; hh.rc = g_polCloseRc; hh.type = PH_CLOSE; hh.idx = 0; }
     y += PX(28);
 
-    CDText(g_polDc, g_pfSmall, L"名单里的进程不会被收页或关闭；停用只是暂时不生效",
+    CDText(g_polDc, g_pfSmall, L"放行 30 天到期；过期那行点「启用」就是再放 30 天",
            x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     y += PX(22);
 
@@ -2110,12 +2345,18 @@ static void PolPaint(void)
         y += PX(6);
     }
 
-    // 现有名单
+    // 现有名单（固定 10 行高；超过就滚轮翻，右侧一条细滚动条）
     {
         wchar_t hd[80];
-        swprintf_s(hd, 80, L"现有放行 %d 条", g_prN);
+        int maxTop = g_prN - POL_LIST_SHOW; if (maxTop < 0) maxTop = 0;
+        if (g_polTop > maxTop) g_polTop = maxTop;
+        if (g_polTop < 0) g_polTop = 0;
+        if (g_prN > POL_LIST_SHOW)
+            swprintf_s(hd, 80, L"现有放行 %d 条 · 看 %d–%d（滚轮翻）", g_prN, g_polTop + 1, g_polTop + listShown);
+        else
+            swprintf_s(hd, 80, L"现有放行 %d 条", g_prN);
         CDText(g_polDc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += PX(28);
         if (listShown == 0)
         {
@@ -2124,34 +2365,75 @@ static void PolPaint(void)
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += PX(28);
         }
-        for (int i = 0; i < listShown; i++)
+        g_polListY = y; g_polListH = listShown > 0 ? listShown * PX(44) : 0;
+        for (int k = 0; k < listShown; k++)
         {
+            int i = g_polTop + k;
+            if (i >= g_prN) break;
+            bool eff = (g_pr[i].on != 0) && !PolExpired(g_pr[i]);
+            int left = PolDaysLeft(g_pr[i].exp);
             int dy = y;
-            CDText(g_polDc, g_pfRow, g_pr[i].name, x0 + PX(2), dy + PX(2), W - 2 * PAD - PX(190), PX(20),
-                   g_pr[i].on ? RGB(206, 212, 224) : RGB(120, 128, 144),
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            CDText(g_polDc, g_pfSmall, g_pr[i].added, x0, dy + PX(2), W - 2 * PAD - PX(160), PX(20),
-                   RGB(104, 112, 126), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            wchar_t sub[400];
-            swprintf_s(sub, 400, L"%ls%ls", g_pr[i].exe[0] ? g_pr[i].exe : L"按进程名",
-                       g_pr[i].on ? L"" : L"  （已停用）");
-            CDText(g_polDc, g_pfSmall, sub, x0 + PX(2), dy + PX(20), W - 2 * PAD - PX(150), PX(18),
-                   RGB(104, 112, 126), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             RECT rbDel = { x1 - PX(52), dy + PX(9), x1, dy + PX(9) + PX(26) };
             RECT rbTog = { rbDel.left - PX(8) - PX(58), rbDel.top, rbDel.left - PX(8), rbDel.bottom };
-            PolBtn(g_polDc, &rbTog, g_pr[i].on ? L"停用" : L"启用", false, g_pfBtn);
+            int zr = rbTog.left - PX(10);              // 文字区右边界：别钻到按钮底下
+
+            // 上行：名称（左）+ 有效期（右）
+            CDText(g_polDc, g_pfRow, g_pr[i].name, x0 + PX(2), dy + PX(2), zr - PX(104) - (x0 + PX(2)), PX(20),
+                   eff ? RGB(206, 212, 224) : RGB(120, 128, 144),
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            wchar_t etxt[40];
+            if (left >= 9999) wcsncpy_s(etxt, 40, L"永久", _TRUNCATE);
+            else if (left < 0) swprintf_s(etxt, 40, L"已过期 %d 天", -left);
+            else if (left == 0) wcsncpy_s(etxt, 40, L"今天到期", _TRUNCATE);
+            else swprintf_s(etxt, 40, L"剩 %d 天", left);
+            CDText(g_polDc, g_pfSmall, etxt, zr - PX(104), dy + PX(2), PX(104), PX(20),
+                   left < 0 ? RGB(200, 136, 110) : (left <= 3 ? RGB(206, 172, 110) : RGB(110, 158, 128)),
+                   DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            // 下行：路径（左）+ 加进名单的日期（右）
+            CDText(g_polDc, g_pfSmall, g_pr[i].exe[0] ? g_pr[i].exe : L"按进程名（不看路径）",
+                   x0 + PX(2), dy + PX(20), zr - PX(104) - (x0 + PX(2)), PX(18),
+                   RGB(104, 112, 126), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            wchar_t adline[40] = L"";
+            if (g_pr[i].added[0])
+            {
+                wchar_t ad2[16] = L"";
+                const wchar_t* s = g_pr[i].added;
+                if (wcslen(s) >= 10) { wcsncpy_s(ad2, 16, s + 5, 5); }   // "2026-12-02 09:11" → "12-02"
+                swprintf_s(adline, 40, L"加入 %ls", ad2);
+            }
+            CDText(g_polDc, g_pfSmall, adline, zr - PX(104), dy + PX(20), PX(104), PX(18),
+                   RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            PolBtn(g_polDc, &rbTog, eff ? L"停用" : L"启用", false, g_pfBtn);
             PolBtn(g_polDc, &rbDel, L"删掉", false, g_pfBtn);
             { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbTog; hh.type = PH_TOGGLE; hh.idx = i; }
             { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbDel; hh.type = PH_DEL; hh.idx = i; }
             y += PX(44);
         }
+
+        // 细滚动条：轨道 + 滑块（只有超过 10 条才画）
+        if (listShown > 0 && g_prN > POL_LIST_SHOW)
+        {
+            int tx = x1 - PX(2);
+            RECT track = { tx, g_polListY, tx + PX(3), g_polListY + g_polListH };
+            HBRUSH tb = CreateSolidBrush(RGB(30, 34, 41));
+            FillRect(g_polDc, &track, tb);
+            DeleteObject(tb);
+            int th = (int)((double)g_polListH * listShown / g_prN);
+            int ty = g_polListY + (int)((double)(g_polListH - th) * g_polTop / (g_prN - listShown));
+            RECT thumb = { tx, ty, tx + PX(3), ty + (th < PX(16) ? PX(16) : th) };
+            HBRUSH bb = CreateSolidBrush(RGB(92, 102, 118));
+            FillRect(g_polDc, &thumb, bb);
+            DeleteObject(bb);
+        }
         if (g_prN > POL_LIST_SHOW)
         {
             wchar_t more[80];
-            swprintf_s(more, 80, L"还有 %d 条没显示，点「打开文件」看全文", g_prN - POL_LIST_SHOW);
+            swprintf_s(more, 80, L"共 %d 条，滚轮可翻；改完直接生效，不用重启", g_prN);
             CDText(g_polDc, g_pfSmall, more, x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144),
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += PX(22);
         }
     }
@@ -2249,6 +2531,14 @@ static LRESULT CALLBACK PolProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
+    case WM_MOUSEWHEEL:
+        if (g_prN > POL_LIST_SHOW)
+        {
+            int d = (int)(short)HIWORD(w);
+            g_polTop += (d > 0 ? -1 : 1);        // 一格一条，滚起来不至于跳过头
+            PolPaint();
+        }
+        return 0;
     case WM_LBUTTONDOWN:
         {
             POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
@@ -2256,6 +2546,7 @@ static LRESULT CALLBACK PolProc(HWND h, UINT m, WPARAM w, LPARAM l)
             {
                 if (!PtInRect(&g_phits[i].rc, pt)) continue;
                 int t = g_phits[i].type, idx = g_phits[i].idx;
+                UiLog("pol click: type=%d idx=%d at %d,%d\n", t, idx, pt.x, pt.y);
                 if (t == PH_CLOSE)   { PolCloseWindow("x");   return 0; }
                 if (t == PH_DISMISS) { PolCloseWindow("btn"); return 0; }
                 if (t == PH_OPENF)
@@ -2270,7 +2561,14 @@ static LRESULT CALLBACK PolProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     return 0;
                 }
                 if (t == PH_ALLOW && idx < g_pcN) { PolAdd(g_pc[idx].label, g_pc[idx].exe); PolPaint(); return 0; }
-                if (t == PH_TOGGLE && idx < g_prN) { g_pr[idx].on = g_pr[idx].on ? 0 : 1; PolSave(); PolPaint(); return 0; }
+                if (t == PH_TOGGLE && idx < g_prN)
+                {
+                    // 生效 = on 且没过期：点「停用」→ 关；点「启用」→ 打开并续 30 天
+                    bool eff = (g_pr[idx].on != 0) && !PolExpired(g_pr[idx]);
+                    if (eff) { g_pr[idx].on = 0; }
+                    else { g_pr[idx].on = 1; PolDateStr(POL_KEEP_DAYS, g_pr[idx].exp, 12); }
+                    PolSave(); PolPaint(); return 0;
+                }
                 if (t == PH_DEL && idx < g_prN)
                 {
                     for (int k = idx; k + 1 < g_prN; k++) g_pr[k] = g_pr[k + 1];
@@ -2287,13 +2585,14 @@ static LRESULT CALLBACK PolProc(HWND h, UINT m, WPARAM w, LPARAM l)
 static void PolOpen(void)
 {
     g_polNote[0] = 0;
+    g_polTop = 0;
     PolLoad();
     PolLoadCands();
 
     if (!g_pol)
     {
         g_pol = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                                CLS_POL, L"MiniMonPolicy", WS_POPUP,
+                                CLS_POL, L"NotchMonPolicy", WS_POPUP,
                                 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (!g_pol) { UiLog("policy window create failed\n"); return; }
     }
@@ -2441,6 +2740,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         else if (w == 2) AnimStep();
         else if (w == 3) AnimHover();
+        else if (w == 4) IdleSample();       // 每 10 秒采一档，供“优化”判闲用
         return 0;
     case WM_DISPLAYCHANGE:
         g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;
@@ -2461,6 +2761,12 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (g_taskbarMsg && m == g_taskbarMsg)   // 资源管理器重启：托盘图标全没了，重新挂一遍
+    {
+        UiLog("taskbar created: re-add tray\n");
+        TrayAdd();
+        return 0;
+    }
     switch (m)
     {
     case WM_TRAY:
@@ -2510,7 +2816,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     // 单实例：两个界面进程会各画一张卡片、各挂一个托盘图标，屏幕上看就是“几张卡叠在一起”
     {
         static HANDLE mtx = NULL;
-        mtx = CreateMutexW(NULL, TRUE, L"Local\\MiniMonUI_v1");
+        mtx = CreateMutexW(NULL, TRUE, L"Local\\NotchMonUI_v1");
         if (mtx && GetLastError() == ERROR_ALREADY_EXISTS)
         {
             FILE* f = _wfopen(L"D:\\Wu\\NotchMon\\diag\\ui.log", L"a, ccs=UTF-8");
@@ -2577,20 +2883,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     wpol.lpszClassName = CLS_POL;
     RegisterClassW(&wpol);
 
-    g_msg = CreateWindowExW(0, CLS_MSG, L"MiniMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
+    g_msg = CreateWindowExW(0, CLS_MSG, L"NotchMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 
     g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;
 
     g_note = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
                              WS_EX_NOACTIVATE,
-                             CLS_NOTE, L"MiniMon", WS_POPUP,
+                             CLS_NOTE, L"NotchMon", WS_POPUP,
                              g_posX, 0, g_w, g_h, NULL, NULL, inst, NULL);
 
     Refresh();
     ShowWindow(g_note, SW_SHOWNOACTIVATE);
     SetTimer(g_note, 1, 1000, NULL);
+    IdleSample();                                  // 先落一档，别让 idle_hist.txt 等到 10 秒后才出现
+    SetTimer(g_note, 4, 10000, NULL);              // 常驻空闲采样：10 秒一档
 
     g_icon = MakeTrayIcon();
+    g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     TrayAdd();
     TrayHintOnce();
 

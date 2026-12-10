@@ -249,12 +249,14 @@ function Invoke-IdleScan {
 
     if (-not $Apply) {
         & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
-        return [pscustomobject]@{ A1 = $A1; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; GainMB = 0 }
+        return [pscustomobject]@{ A1 = $A1; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; TrimTry = 0; GainMB = 0 }
     }
 
     # 先收工作集（便宜、可逆、不丢状态）
     $trimmed = 0
+    $trimTry = 0
     foreach ($x in @($A2) + @($A1)) {
+        $trimTry++
         if ([IdleWin]::Trim($x.Pid)) { $trimmed++ }
     }
     # 再关“完全没有窗口”的（有窗口的一律不碰，超时也不强杀）
@@ -276,14 +278,14 @@ function Invoke-IdleScan {
     $avail1 = Idle-AvailMB
     Start-Sleep -Seconds 15
     $avail2 = Idle-AvailMB
-    & $logf ('动手：收工作集 ' + $trimmed + ' 个 · 关进程 ' + $closed + ' 个')
+    & $logf ('动手：收工作集 ' + $trimmed + ' 个（尝试 ' + $trimTry + ' 个）· 关进程 ' + $closed + ' 个')
     & $logf ('可用：' + [math]::Round($avail0/1024,2) + ' GB → ' + [math]::Round($avail1/1024,2) + ' GB（+15 秒复核 ' + [math]::Round($avail2/1024,2) + ' GB）')
     & $say ('收工作集 ' + $trimmed + ' 个、关 ' + $closed + ' 个；可用 ' + [math]::Round($avail0/1024,2) + ' → ' + [math]::Round($avail2/1024,2) + ' GB')
 
     return [pscustomobject]@{
         A1 = $A1; A2 = $A2; B = $B; White = $C
         BeforeMB = $avail0; AfterMB = $avail2
-        Trimmed = $trimmed; Closed = $closed
+        Trimmed = $trimmed; Closed = $closed; TrimTry = $trimTry
         GainMB = [int]($avail2 - $avail0)
     }
 }

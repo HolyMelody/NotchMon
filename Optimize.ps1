@@ -457,7 +457,7 @@ $freeNow = FreeGB
 
 if ($idleRes) {
     # 以“空闲扫描”这条主线开口径：可用内存从观察起点一路算到此刻，别再用“共回收 0 MB”误导
-    $msg = '可用内存 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB → ' + $freeNow + ' GB'
+    $msg = '当前可用 ' + $freeNow + ' GB（空闲扫描起点 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB）'
     if ($reclaimed -gt 0) { $msg += '（常规步骤另回收 ' + [math]::Round($reclaimed, 0) + ' MB）' }
     $msg += "`r`n"
 } else {
@@ -480,7 +480,9 @@ if ($script:notes.Count -gt 0) {
     foreach ($n in $script:notes) { $msg += ('· ' + $n) + "`r`n" }
 }
 if ($idleRes) {
-    $msg += "`r`n空闲扫描（观察 $ObserveSec 秒）：收工作集 " + $idleRes.Trimmed + ' 个、关进程 ' + $idleRes.Closed + ' 个；'
+    $msg += "`r`n空闲扫描（观察 $ObserveSec 秒）：收工作集 " + $idleRes.Trimmed + ' 个'
+    if ($idleRes.TrimTry -gt $idleRes.Trimmed) { $msg += '（尝试 ' + $idleRes.TrimTry + ' 个，有 ' + ($idleRes.TrimTry - $idleRes.Trimmed) + ' 个被系统保护、没收动）' }
+    $msg += '、关进程 ' + $idleRes.Closed + ' 个；'
     $msg += '可用 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB → ' + [math]::Round($idleRes.AfterMB/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f $idleRes.GainMB) + ' MB）' + "`r`n"
     if ($idleRes.B.Count -gt 0) {
         $msg += '有窗口但闲着（只收了内存页，没关）：'

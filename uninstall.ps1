@@ -81,6 +81,7 @@ foreach ($n in 'NotchMon', 'NotchMonSens') {
 $targets = @(
     (Join-Path $Root 'optimize.log'),
     (Join-Path $Root 'optimize.log.1'),
+    (Join-Path $Root 'idlescan.log'),
     (Join-Path $Root '.optstate.json'),
     (Join-Path $Root 'diag')
 )

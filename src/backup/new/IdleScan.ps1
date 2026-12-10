@@ -1,0 +1,274 @@
+﻿#  IdleScan —— 点一次优化后先“静观”一段时间，再按实测增量决定收工作集还是关进程
+#
+#  由 Optimize.ps1 dot-source 调用：Invoke-IdleScan -ObserveSec 90 -Apply
+#  单独验收：idle-test.ps1（见同目录）
+#
+#  判据只有一条：这几十秒里它到底动没动。
+#    ΔCPU < 0.05 秒  且  ΔIO < 200 KB   → 闲
+#  终身均值（CPU累计/运行时长）判不了“此刻闲”，只当趋势看，不参与分级。
+#  回收口径一律按“可用物理内存”的实测差，不按进程自己报的内存。
+
+$IdleWinSrc = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class IdleWin {
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IoCounters {
+        public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+        public ulong ReadTransferCount;  public ulong WriteTransferCount;  public ulong OtherTransferCount;
+    }
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+    [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int val, int sz);
+    [DllImport("psapi.dll", SetLastError=true)] public static extern bool EmptyWorkingSet(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetProcessIoCounters(IntPtr h, out IoCounters c);
+
+    // 每个 PID：可见顶层窗口数、其中最小化的个数（clokaked 的 UWP 窗口不算）
+    public static Dictionary<uint, int[]> MapWindows(out uint fgPid) {
+        var map = new Dictionary<uint, int[]>();
+        IntPtr fg = GetForegroundWindow();
+        uint fpid = 0;
+        if (fg != IntPtr.Zero) GetWindowThreadProcessId(fg, out fpid);
+        fgPid = fpid;
+        IntPtr shell = GetShellWindow();
+        EnumWindows(delegate(IntPtr h, IntPtr l) {
+            if (h == shell) return true;
+            if (!IsWindowVisible(h)) return true;
+            if (GetWindowTextLength(h) == 0) return true;
+            int cloak = 0;
+            DwmGetWindowAttribute(h, 14, out cloak, 4);
+            if (cloak != 0) return true;
+            uint pid = 0;
+            GetWindowThreadProcessId(h, out pid);
+            if (pid == 0) return true;
+            int[] v = map.ContainsKey(pid) ? map[pid] : new int[] { 0, 0 };
+            v[0] += 1;
+            if (IsIconic(h)) v[1] += 1;
+            map[pid] = v;
+            return true;
+        }, IntPtr.Zero);
+        return map;
+    }
+
+    public static long Io(int pid) {
+        IntPtr h = OpenProcess(0x1000, false, pid);   // QUERY_LIMITED_INFORMATION
+        if (h == IntPtr.Zero) return -1;
+        IoCounters c;
+        bool ok = GetProcessIoCounters(h, out c);
+        CloseHandle(h);
+        if (!ok) return -1;
+        return (long)(c.ReadTransferCount + c.WriteTransferCount);
+    }
+
+    public static bool Trim(int pid) {
+        IntPtr h = OpenProcess(0x0100 | 0x0400 | 0x1000, false, pid);
+        if (h == IntPtr.Zero) return false;
+        bool ok = EmptyWorkingSet(h);
+        CloseHandle(h);
+        return ok;
+    }
+}
+'@
+
+if (-not ('IdleWin' -as [type])) { Add-Type -TypeDefinition $IdleWinSrc -ErrorAction Stop }
+
+# 白名单：名字命中就排除；系统/服务宿主/安全/代理/输入法/浏览器/工作软件一律不碰
+$IdleWhite = @(    'system','registry','memory compression','idle','smss','csrss','wininit','winlogon',
+    'services','lsass','svchost','fontdrvhost','dwm','sihost','ctfmon','textinputhost',
+    'explorer','searchhost','searchindexer','startmenuexperiencehost','shellexperiencehost',
+    'runtimebroker','msmpeng','nissrv','securityhealth','securityhealthsystray',
+    'vmmem','vmwp','wslservice','docker','vmmemwsl',
+    'audiodg','spoolsv','taskhostw','dllhost','wmiprvse','officeclicktorun','office',
+    'mihomo','clash','v2ray','sing-box','nekoray',
+    'notchmon','notchmonsens','winshun','winshunlite','devinservice',
+    'powershell','pwsh','conhost','windowsterminal',
+    'doubao','workbuddy',
+    'chrome','msedge','msedgewebview2','firefox','brave','opera','vivaldi','browser',
+    'chsime','ime','wechat','weixin'
+)
+
+# 连“收工作集”都不该碰的：收了立刻原样长回去，或者收了会卡
+$IdleTrimBlock = @(
+    'system','registry','memory compression','idle',
+    'vmmem','vmwp','wslservice','docker',
+    'msmpeng','nissrv','audiodg','dwm',
+    'doubao','notchmon','notchmonsens','powershell','pwsh','conhost'
+)
+
+function Idle-IsWhite([string]$name, [string]$cmd) {    if (-not $name) { return $true }
+    $n = $name.ToLower()
+    foreach ($w in $IdleWhite) { if ($n -eq $w) { return $true } }   # 只认全名，别用子串：'idle' 会误伤 idleblob 这类
+    if ($cmd -and $cmd -match '(?i)(\bsetup\b|install|msiexec|uninstall|update|/patch)') { return $true }
+    return $false
+}
+
+function Idle-AvailMB {
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    if (-not $os) { return 0 }
+    return [int]($os.FreePhysicalMemory / 1024)
+}
+
+# 一次快照：只要 Get-Process + 窗口图 + IO 计数（没有 WMI，快）
+function Idle-Snapshot {
+    $fg = [uint32]0
+    $maps = $null
+    try { $maps = [IdleWin]::MapWindows([ref]$fg) } catch {}
+    $d = @{}
+    foreach ($p in (Get-Process -ErrorAction SilentlyContinue)) {
+        $st = $null
+        try { $st = $p.StartTime } catch {}
+        $wins = 0; $minim = 0
+        if ($maps -and $maps.ContainsKey([uint32]$p.Id)) { $wins = $maps[[uint32]$p.Id][0]; $minim = $maps[[uint32]$p.Id][1] }
+        $d[$p.Id] = [pscustomobject]@{
+            Pid = $p.Id; Name = $p.ProcessName
+            WS = [int64]$p.WorkingSet64; PM = [int64]$p.PrivateMemorySize64
+            CPU = $p.TotalProcessorTime.TotalSeconds
+            IO = [IdleWin]::Io($p.Id)
+            Start = $st; Wins = $wins; Minim = $minim
+        }
+    }
+    return @{ Procs = $d; FgPid = [int]$fg }
+}
+
+function Invoke-IdleScan {
+    param(
+        [int]$ObserveSec = 90,
+        [int]$MinAgeMin = 10,      # 只动“至少跑了这么多分钟”的进程，防止刚启动的还在初始化就被碰
+        [switch]$Apply,
+        [scriptblock]$Log = $null,
+        [switch]$Quiet
+    )
+    if ($ObserveSec -lt 10)  { $ObserveSec = 10 }
+    if ($ObserveSec -gt 180) { $ObserveSec = 180 }
+
+    $logf = {
+        param([string]$s)
+        if ($Log) { & $Log $s }
+        else { Add-Content -LiteralPath 'D:\Wu\NotchMon\idlescan.log' -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $s) -Encoding UTF8 }
+    }
+    $say = { param([string]$s) if (-not $Quiet) { Write-Host $s } }
+
+    $avail0 = Idle-AvailMB
+    & $logf ('观察 ' + $ObserveSec + ' 秒…（起点可用 ' + [math]::Round($avail0/1024,2) + ' GB）')
+
+    $base = Idle-Snapshot
+    $agg = @{}
+    $deadline = (Get-Date).AddSeconds($ObserveSec)   # 按墙钟算：说 90 秒就 90 秒，不被采样开销拖长
+    while ((Get-Date) -lt $deadline) {
+        $left = [math]::Min(5, [math]::Max(1, ($deadline - (Get-Date)).TotalSeconds))
+        Start-Sleep -Milliseconds ([int]([math]::Min(5, $left) * 1000))
+        $cur = Idle-Snapshot
+        foreach ($b in $base.Procs.Values) {
+            if (-not $cur.Procs.ContainsKey($b.Pid)) { continue }
+            $c = $cur.Procs[$b.Pid]
+            $dc = $c.CPU - $b.CPU
+            $di = 0
+            if ($b.IO -ge 0 -and $c.IO -ge 0) { $di = $c.IO - $b.IO }
+            if (-not $agg.ContainsKey($b.Pid)) { $agg[$b.Pid] = [pscustomobject]@{ n = 0; zeros = 0; dC = 0.0; dI = [int64]0 } }
+            $a = $agg[$b.Pid]
+            $a.n += 1
+            $a.dC += $dc
+            $a.dI += $di
+            if ($dc -lt 0.02 -and $di -lt 200KB) { $a.zeros += 1 }
+        }
+        $base = $cur
+    }
+
+    # 用最后一次快照的现状（内存/窗口/名字）来出清单
+    $fgPid = $base.FgPid
+    $A1 = @(); $A2 = @(); $B = @(); $C = 0
+    foreach ($p in $base.Procs.Values) {
+        if (-not $agg.ContainsKey($p.Pid)) { $C++; continue }
+        $a = $agg[$p.Pid]
+        $wsMB = [int]($p.WS / 1MB)
+        $idle = ($a.n -gt 0 -and $a.zeros -eq $a.n -and $a.dC -lt 0.05 -and $a.dI -lt 200KB)
+        if (-not $idle) { $C++; continue }
+        if ($wsMB -lt 50) { $C++; continue }
+        if ($p.Pid -eq $fgPid) { $C++; continue }
+        $ageMin = 999
+        if ($p.Start) { try { $ageMin = ((Get-Date) - $p.Start).TotalMinutes } catch {} }
+        if ($ageMin -lt $MinAgeMin) { $C++; continue }   # 刚起来的别碰
+        $cmd = ''
+        try { $cmd = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $p.Pid) -ErrorAction SilentlyContinue).CommandLine } catch {}
+
+        # 连“收工作集”都不该碰的：收了立刻长回去，或收了会卡（WSL 换页/杀毒重扫/豆包正在说话）
+        $trimBlock = $false
+        foreach ($w in $IdleTrimBlock) { if ($p.Name.ToLower() -eq $w) { $trimBlock = $true; break } }
+        if ($trimBlock) { $C++; continue }
+
+        $rec = [pscustomobject]@{
+            Pid = $p.Pid; Name = $p.Name; WS = $wsMB; PM = [int]($p.PM/1MB)
+            DCpu = [math]::Round($a.dC,3); DIoKB = [int]($a.dI/1KB)
+            Wins = $p.Wins; Minim = $p.Minim; AgeMin = [int]$ageMin
+        }
+        if ($p.Minim -gt 0) { $rec | Add-Member Why '最小化挂着（只收页，不关）'; $A2 += $rec; $B += $rec }
+        elseif ($p.Wins -gt 0) { $rec | Add-Member Why '有窗口但没在动（只收页，不关）'; $A2 += $rec; $B += $rec }
+        elseif ((Idle-IsWhite $p.Name $cmd) -and $wsMB -ge 50) { $rec | Add-Member Why '白名单但无窗口（只收页，不关）'; $A2 += $rec }
+        elseif ($wsMB -ge 100) { $rec | Add-Member Why '无窗口、真闲、够大（收页 + 关掉）'; $A1 += $rec }
+        else { $rec | Add-Member Why '无窗口、小（只收页）'; $A2 += $rec }
+    }
+
+    $sum1 = [int](($A1 | Measure-Object WS -Sum).Sum)
+    $sum2 = [int](($A2 | Measure-Object WS -Sum).Sum)
+    & $logf ('评估完成：A1 可关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A2 可收 ' + $A2.Count + ' 个（驻留 ' + $sum2 + ' MB）· B 有窗口待定 ' + $B.Count + ' 个 · 其余 ' + $C)
+    foreach ($x in ($A1 | Sort-Object WS -Descending | Select-Object -First 8)) {
+        & $logf ('  [A1] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB 跑了 ' + $x.AgeMin + ' 分')
+    }
+    foreach ($x in ($A2 | Sort-Object WS -Descending | Select-Object -First 8)) {
+        & $logf ('  [A2] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB')
+    }
+    foreach ($x in ($B | Sort-Object WS -Descending | Select-Object -First 8)) {
+        & $logf ('  [B ] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB（' + $x.Why + '）')
+    }
+
+    if (-not $Apply) {
+        & $say ('只报告：A1 ' + $A1.Count + ' · A2 ' + $A2.Count + ' · B ' + $B.Count + '，名义上限 ' + ($sum1 + $sum2) + ' MB')
+        return [pscustomobject]@{ A1 = $A1; A2 = $A2; B = $B; White = $C; BeforeMB = $avail0; AfterMB = $avail0; Trimmed = 0; Closed = 0; GainMB = 0 }
+    }
+
+    # 先收工作集（便宜、可逆、不丢状态）
+    $trimmed = 0
+    foreach ($x in @($A2) + @($A1)) {
+        if ([IdleWin]::Trim($x.Pid)) { $trimmed++ }
+    }
+    # 再关“完全没有窗口”的（有窗口的一律不碰，超时也不强杀）
+    $closed = 0
+    foreach ($x in $A1) {
+        $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
+        if (-not $p) { continue }
+        try {
+            if ($p.MainWindowHandle -ne 0) { $p.CloseMainWindow() | Out-Null }
+            else { Stop-Process -Id $x.Pid -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 400
+            if (-not (Get-Process -Id $x.Pid -ErrorAction SilentlyContinue)) {
+                $closed++
+                & $logf ('  已关：' + $x.Name + ' pid=' + $x.Pid + '（驻留 ' + $x.WS + ' MB）')
+            }
+        } catch {}
+    }
+
+    $avail1 = Idle-AvailMB
+    Start-Sleep -Seconds 15
+    $avail2 = Idle-AvailMB
+    & $logf ('动手：收工作集 ' + $trimmed + ' 个 · 关进程 ' + $closed + ' 个')
+    & $logf ('可用：' + [math]::Round($avail0/1024,2) + ' GB → ' + [math]::Round($avail1/1024,2) + ' GB（+15 秒复核 ' + [math]::Round($avail2/1024,2) + ' GB）')
+    & $say ('收工作集 ' + $trimmed + ' 个、关 ' + $closed + ' 个；可用 ' + [math]::Round($avail0/1024,2) + ' → ' + [math]::Round($avail2/1024,2) + ' GB')
+
+    return [pscustomobject]@{
+        A1 = $A1; A2 = $A2; B = $B; White = $C
+        BeforeMB = $avail0; AfterMB = $avail2
+        Trimmed = $trimmed; Closed = $closed
+        GainMB = [int]($avail2 - $avail0)
+    }
+}

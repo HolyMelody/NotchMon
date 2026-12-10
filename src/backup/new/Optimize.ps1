@@ -15,6 +15,8 @@ param(
     [switch]$Aggressive,
     [switch]$Full,
     [switch]$NoElevate,          # 由界面双击调用时加：需要管理员的步骤只记一笔跳过，绝不弹 UAC
+    [switch]$Idle,               # 追加一轮空闲扫描（观察→收工作集→只关无窗口的真闲进程）
+    [int]$ObserveSec = 90,       # 空闲扫描的观察时长，10–180 秒
     [string]$ServiceStep = '',
     [string]$ResultFile  = ''
 )
@@ -423,6 +425,27 @@ if ($Mode -eq 'Full') { Step-ReportOnly }
 
 Step-Resettle
 
+# ---------------- 空闲扫描（只在 -Idle 时跑） ----------------
+# 逻辑：先静观 ObserveSec 秒（默认 90，可 10–180），按“这几十秒里动没动”分级，
+# 然后对真闲的收工作集（便宜、可逆），对“完全没有窗口”的真闲者才关进程。
+$idleRes = $null
+if ($Idle) {
+    $idleMod = Join-Path $Root 'IdleScan.ps1'
+    if (Test-Path -LiteralPath $idleMod) {
+        Say ''
+        Say ('== 空闲扫描：观察 ' + $ObserveSec + ' 秒 ==')
+        try {
+            . $idleMod
+            $idleRes = Invoke-IdleScan -ObserveSec $ObserveSec -Apply -Quiet -Log { param($s) LogLine ('idle | ' + $s) }
+        } catch {
+            Say ('   空闲扫描出错：' + $_.Exception.Message)
+            LogLine ('idle | 出错 ' + $_.Exception.Message)
+        }
+    } else {
+        Say '   找不到 IdleScan.ps1，跳过空闲扫描'
+    }
+}
+
 # ---------------- 汇总 ----------------
 $reclaimed = 0.0
 foreach ($r in $script:rec) {
@@ -448,6 +471,17 @@ else {
 if ($script:notes.Count -gt 0) {
     $msg += "`r`n提示：`r`n"
     foreach ($n in $script:notes) { $msg += ('· ' + $n) + "`r`n" }
+}
+if ($idleRes) {
+    $msg += "`r`n空闲扫描（观察 $ObserveSec 秒）：收工作集 " + $idleRes.Trimmed + ' 个、关进程 ' + $idleRes.Closed + ' 个；'
+    $msg += '可用 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB → ' + [math]::Round($idleRes.AfterMB/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f $idleRes.GainMB) + ' MB）' + "`r`n"
+    if ($idleRes.B.Count -gt 0) {
+        $msg += '有窗口但闲着（只收了内存页，没关）：'
+        foreach ($b in ($idleRes.B | Sort-Object WS -Descending | Select-Object -First 6)) {
+            $msg += $b.Name + '(' + $b.WS + 'MB, ' + $b.Why + ') '
+        }
+        $msg += "`r`n"
+    }
 }
 $msg += "`r`n日志：" + $LogPath
 

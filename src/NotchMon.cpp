@@ -808,17 +808,26 @@ static void AnimHover(void)
 
     if (g_flash && now - g_flashStart >= 700) { g_flash = false; dirty = true; }
 
-    if (g_runState)                       // 扫光两轮（2.4 秒），到点收成对勾；不等脚本
+    if (g_runState)                       // 扫光当进度条：脚本还在跑就一直扫，跑了才收对勾
     {
         DWORD el = now - g_runStart;
-        g_runPhase = (double)el / 1200.0;
-        if (g_runPhase >= 1.0) g_runPhase -= (double)((int)g_runPhase);
+        g_runPhase = (double)(el % 1200) / 1200.0;
         dirty = true;
         if (el >= 2400)
         {
-            g_runState = 0;
-            g_doneStart = now;
-            if (!g_doneStart) g_doneStart = 1;
+            // 优化现在会先观察 30–180 秒，2.4 秒的扫光早就扫完了：
+            // 只要脚本进程还活着就继续扫（上限 200 秒兜底，防止句柄异常时永远转）；
+            // 脚本一退出，下一帧就收成对勾。
+            if (g_proc && el < 200000)
+            {
+                // 继续扫，什么都不做
+            }
+            else
+            {
+                g_runState = 0;
+                g_doneStart = now;
+                if (!g_doneStart) g_doneStart = 1;
+            }
         }
     }
 
@@ -1068,7 +1077,7 @@ static void DoOptimize(void)
 
     // 2) 没装任务：直跑脚本，但一定带 -NoElevate —— 需要管理员的那一步只记日志、不弹 UAC
     wchar_t cmd[600];
-    wsprintfW(cmd, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe -NoElevate", kScript);
+    wsprintfW(cmd, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe -Idle -NoElevate", kScript);
 
     STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);

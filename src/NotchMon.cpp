@@ -1340,18 +1340,19 @@ static void CDText(HDC dc, HFONT f, const wchar_t* s, int x, int y, int w, int h
     DrawTextW(dc, s, -1, &r, flags | DT_NOPREFIX);
 }
 
-// 圆角矩形的有符号距离：<0 在内
+// 圆角矩形的有符号距离：<0 在内。标准 rounded-box SDF。
+// 旧实现在“十字带”里直接 return px - l，左边/上边当成负数（= 内部），
+// 结果左 12 px、上 12 px 被当成卡片本体涂成不透明 —— 看上去就是另一张卡垫在后面。
 static double CardSdf(double px, double py, double l, double t, double r, double b, double rad)
 {
-    double cx = (px < l + rad) ? l + rad : ((px > r - rad) ? r - rad : px);
-    double cy = (py < t + rad) ? t + rad : ((py > b - rad) ? b - rad : py);
-    double dx = px - cx, dy = py - cy;
-    double inside = 0;
-    // 在“十字带”内：用边距判定；否则用角圆距离
-    if (px >= l + rad && px <= r - rad) return py - t < 0 ? py - t : (py - b > 0 ? py - b : -1.0);
-    if (py >= t + rad && py <= b - rad) return px - l < 0 ? px - l : (px - r > 0 ? px - r : -1.0);
-    inside = sqrt(dx * dx + dy * dy) - rad;
-    return inside;
+    double cx = (l + r) * 0.5, cy = (t + b) * 0.5;
+    double qx = fabs(px - cx) - ((r - l) * 0.5 - rad);
+    double qy = fabs(py - cy) - ((b - t) * 0.5 - rad);
+    double ax = qx > 0 ? qx : 0;
+    double ay = qy > 0 ? qy : 0;
+    double m  = qx > qy ? qx : qy;
+    if (m > 0) m = 0;
+    return sqrt(ax * ax + ay * ay) + m - rad;
 }
 
 static void CardPaint(void)
@@ -1577,9 +1578,18 @@ static void CardPaint(void)
                 double cov = 0.5 - sd;
                 if (cov < 0) cov = 0; if (cov > 1) cov = 1;
                 int a = (int)(cov * 255.0 + 0.5);
-                p[0] = (unsigned char)((p[0] * a + 127) / 255);
-                p[1] = (unsigned char)((p[1] * a + 127) / 255);
-                p[2] = (unsigned char)((p[2] * a + 127) / 255);
+                int r0 = p[2], g0 = p[1], b0 = p[0];
+                if (sd > -1.3)                         // 内侧 1.3 px 一条细边：浅底上也有轮廓
+                {
+                    double w = (1.3 + sd) / 1.3;
+                    if (w > 1) w = 1;
+                    r0 = (int)(r0 * (1 - w) + 64 * w);
+                    g0 = (int)(g0 * (1 - w) + 70 * w);
+                    b0 = (int)(b0 * (1 - w) + 84 * w);
+                }
+                p[0] = (unsigned char)((b0 * a + 127) / 255);
+                p[1] = (unsigned char)((g0 * a + 127) / 255);
+                p[2] = (unsigned char)((r0 * a + 127) / 255);
                 p[3] = (unsigned char)a;
             }
             else
@@ -2170,9 +2180,18 @@ static void PolPaint(void)
                 double cov = 0.5 - sd;
                 if (cov < 0) cov = 0; if (cov > 1) cov = 1;
                 int a = (int)(cov * 255.0 + 0.5);
-                p[0] = (unsigned char)((p[0] * a + 127) / 255);
-                p[1] = (unsigned char)((p[1] * a + 127) / 255);
-                p[2] = (unsigned char)((p[2] * a + 127) / 255);
+                int r0 = p[2], g0 = p[1], b0 = p[0];
+                if (sd > -1.3)                         // 内侧 1.3 px 一条细边：浅底上也有轮廓
+                {
+                    double w = (1.3 + sd) / 1.3;
+                    if (w > 1) w = 1;
+                    r0 = (int)(r0 * (1 - w) + 64 * w);
+                    g0 = (int)(g0 * (1 - w) + 70 * w);
+                    b0 = (int)(b0 * (1 - w) + 84 * w);
+                }
+                p[0] = (unsigned char)((b0 * a + 127) / 255);
+                p[1] = (unsigned char)((g0 * a + 127) / 255);
+                p[2] = (unsigned char)((r0 * a + 127) / 255);
                 p[3] = (unsigned char)a;
             }
             else

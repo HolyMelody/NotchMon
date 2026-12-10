@@ -1206,9 +1206,10 @@ static HBITMAP g_cdBm = NULL;
 static void*   g_cdBits = NULL;
 static int     g_cdW = 0, g_cdH = 0, g_cdDpi = 0;
 static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0};
-static int     g_cdLeft = 15;                 // 还剩几秒自动消失
+static int     g_cdLeft = 20;                 // 还剩几秒自动消失
 static bool    g_cdHover = false;
 static bool    g_cdWaitLeave = false;
+static int     g_cdTicks = 0;                  // 硬上限：鼠标一直压着也不能赖着不走
 static FILETIME g_resSeen;
 
 static HFONT g_cfTitle = NULL, g_cfBig = NULL, g_cfRow = NULL, g_cfSmall = NULL, g_cfBtnC = NULL;
@@ -1576,7 +1577,8 @@ static void CardShow(void)
                                  0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (!g_card) { UiLog("card create failed\n"); return; }
     }
-    g_cdLeft = 15;
+    g_cdLeft = 20;
+    g_cdTicks = 0;
     g_cdHover = false;
     CardPaint();
     ShowWindow(g_card, SW_SHOWNOACTIVATE);
@@ -1609,6 +1611,8 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 9)
         {
+            g_cdTicks++;
+            if (g_cdTicks >= 45) { KillTimer(h, 9); ShowWindow(h, SW_HIDE); return 0; }   // 40 秒硬上限
             if (g_cdHover) return 0;                 // 鼠标压在上面就暂停倒计时
             if (g_cdLeft > 0) g_cdLeft--;
             if (g_cdLeft <= 0) { KillTimer(h, 9); ShowWindow(h, SW_HIDE); }

@@ -54,6 +54,19 @@ static bool EnablePriv(void)
 
 typedef long (WINAPI* PFN_NtSet)(int, void*, unsigned long);
 
+// 清理放到独立线程跑，主线程只管等：实测在磁盘被压满、待机列表上 G 的时候，
+// NtSetSystemInformation(80, 4) 会同步阻塞一分半（22:38:09 → 22:39:34 实测 85 秒）。
+// 计划任务里挂这么久，界面那边会以为失败反复催。所以超时就先放手、留一条 timeout 回执。
+static PFN_NtSet g_fn = NULL;
+static int g_cmd = 0;
+static long g_st = 0xFFFFFFFF;
+
+static DWORD WINAPI PurgeThread(LPVOID)
+{
+    g_st = g_fn(80, &g_cmd, sizeof(g_cmd));
+    return 0;
+}
+
 static void AppendAck(const wchar_t* fmt, ...)
 {
     wchar_t buf[512];
@@ -95,6 +108,24 @@ static bool IsElevated(void)
     return elev;
 }
 
+static int ReadRequestedCmd(void)
+{
+    // 界面在 guard_request.flag 里写一行 "cmd=5" 或 "cmd=4"：
+    // 5 = 只清低优先级待机（常态）；4 = 连正常优先级一起清（空闲页见底时的救急档）
+    wchar_t path[560];
+    swprintf_s(path, 560, L"%s\\diag\\guard_request.flag", g_dir);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 5;
+    char buf[256] = { 0 };
+    DWORD r = 0; ReadFile(f, buf, sizeof(buf) - 1, &r, NULL);
+    CloseHandle(f);
+    const char* p = strstr(buf, "cmd=");
+    if (!p) return 5;
+    int v = atoi(p + 4);
+    return (v == 4 || v == 5) ? v : 5;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     InitDir();
@@ -110,15 +141,31 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     PFN_NtSet fn = ntdll ? (PFN_NtSet)GetProcAddress(ntdll, "NtSetSystemInformation") : NULL;
 
     long st = 0xFFFFFFFF;
-    int cmd = 5;   // 5 = 只清低优先级待机，热缓存留着
-    if (priv && fn) st = fn(80, &cmd, sizeof(cmd));
+    int cmd = ReadRequestedCmd();   // 5 = 只清低优先级待机（热缓存留着）；4 = 全部待机（救急档）
+    if (priv && fn)
+    {
+        g_fn = fn; g_cmd = cmd;
+        HANDLE th = CreateThread(NULL, 0, PurgeThread, NULL, 0, NULL);
+        if (th)
+        {
+            DWORD w = WaitForSingleObject(th, 45000);
+            if (w == WAIT_TIMEOUT)
+            {
+                // 别杀线程、别等它：进程直接退出，内核那边的清理由系统自己收尾
+                AppendAck(L"cmd%d timeout (清了一分半还没完，先放手)", cmd);
+                return 0;
+            }
+            CloseHandle(th);
+            st = g_st;
+        }
+    }
 
     GlobalMemoryStatusEx(&ms);
     unsigned long long freeAfterMB = ms.ullAvailPhys / (1024ull * 1024);
 
-    if (!priv)      AppendAck(L"cmd5 skipped: %ls", g_privMsg);
-    else if (!fn)   AppendAck(L"cmd5 failed: 取不到 NtSetSystemInformation");
-    else            AppendAck(L"cmd5 status=0x%08X  free=%lluMB -> %lluMB", (unsigned)st, freeBeforeMB, freeAfterMB);
+    if (!priv)      AppendAck(L"cmd%d skipped: %ls", cmd, g_privMsg);
+    else if (!fn)   AppendAck(L"cmd%d failed: 取不到 NtSetSystemInformation", cmd);
+    else            AppendAck(L"cmd%d status=0x%08X  free=%lluMB -> %lluMB", cmd, (unsigned)st, freeBeforeMB, freeAfterMB);
 
     (void)FreeZeroMB;
     return 0;

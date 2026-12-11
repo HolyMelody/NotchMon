@@ -566,11 +566,17 @@ $guardReq = Join-Path $Root 'diag\guard_request.flag'
 if ((Test-Path -LiteralPath $guardReq) -and $ServiceStep -eq '') {
     $reqAge = ((Get-Date) - (Get-Item -LiteralPath $guardReq).LastWriteTime).TotalSeconds
     if ($reqAge -le 120) {
-        $st = Invoke-PurgeLow
+        # 请求文件第一行是 cmd=4 或 cmd=5：4 = 清全部待机（空闲页见底时的救急档），5 = 只清低优先级
+        $reqCmd = 4
+        try {
+            $head = (Get-Content -LiteralPath $guardReq -TotalCount 1 -ErrorAction Stop)
+            if ($head -match 'cmd=([45])') { $reqCmd = [int]$Matches[1] }
+        } catch { }
+        if ($reqCmd -eq 4) { $st = Invoke-PurgeStandby } else { $st = Invoke-PurgeLow }
         $ackPath = Join-Path $Root 'diag\guard_ack.log'
-        $line = ((Get-Date -Format 'HH:mm:ss') + '  cmd5 status=0x' + ('{0:X8}' -f [int]$st) + '  free=' + [math]::Round(([double](FreeMB)), 0) + 'MB  reqAge=' + [int]$reqAge + 's')
+        $line = ((Get-Date -Format 'HH:mm:ss') + '  cmd' + $reqCmd + ' status=0x' + ('{0:X8}' -f [int]$st) + '  free=' + [math]::Round(([double](FreeMB)), 0) + 'MB  reqAge=' + [int]$reqAge + 's')
         Add-Content -LiteralPath $ackPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
-        LogLine ('guard | 低优先级待机清理：' + $line)
+        LogLine ('guard | 待机清理：' + $line)
         Remove-Item -LiteralPath $guardReq -Force -ErrorAction SilentlyContinue
         exit 0
     }

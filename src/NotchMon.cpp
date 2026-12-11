@@ -3680,6 +3680,29 @@ static void GuardLog(const wchar_t* fmt, ...)
     CloseHandle(f);
 }
 
+// 读 guard_ack.log 的最后一行：只认它，别只看“文件被改过了”
+// —— 之前只看修改时间，守护其实是“skipped（没权限）”也会被当成清成功。
+static bool AckLastLine(char* out, int cap)
+{
+    wchar_t path[520];
+    swprintf_s(path, 520, L"%s\\diag\\guard_ack.log", g_root);
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz);
+    long long start = sz.QuadPart > 800 ? sz.QuadPart - 800 : 0;
+    LARGE_INTEGER li; li.QuadPart = start;
+    SetFilePointerEx(f, li, NULL, FILE_BEGIN);
+    char buf[900] = { 0 };
+    DWORD r = 0; ReadFile(f, buf, sizeof(buf) - 1, &r, NULL);
+    CloseHandle(f);
+    char* last = NULL;
+    for (char* p = buf; *p; ++p) if (*p == '\n' && *(p + 1)) last = p + 1;
+    if (!last) return false;
+    strncpy_s(out, cap, last, _TRUNCATE);
+    return true;
+}
+
 // 每 10 秒（与采样同一拍）评估一次；条件不成立就什么都不做
 static void GuardStep(void)
 {
@@ -3691,44 +3714,78 @@ static void GuardStep(void)
     }
     g_guardN++;
     if (!g_guardOn) return;
-    if (g_led.freeZeroMB > 300) return;                  // 空闲页还够，不折腾
-    if (g_led.standbyNormalMB < 400) return;             // 可清的待机太少，清了也不解渴
-    if (g_autoHidden) return;                            // 全屏（游戏/演示）时别动
     DWORD now = GetTickCount();
-    if (g_guardLast && now - g_guardLast < 300000) return;   // 5 分钟冷却，避免反复清
+
+    if (g_led.freeZeroMB > 300) return;                  // 空闲页还够，不折腾
+    // 门控看“待机总量”：实测空闲只剩 2 M 时，正常优先级待机可能只有 355 M，
+    // 用 400 M 单看 normal 会把最该救的时刻挡在门外。低优先级那批本来就不是病灶。
+    if (g_led.standbyNormalMB + g_led.standbyReserveMB < 250) return;
+    if (g_autoHidden) return;                            // 全屏（游戏/演示）时别动
+    if (g_guardLast && now - g_guardLast < 240000) return;   // 4 分钟冷却，避免反复清
+
+    // 空闲页只剩三位数低位（≤100 M）时已经在疯狂换页，没时间先试温和档；
+    // 100–300 M 之间仍先清低优先级，12 秒后还见底再升级。
+    // 命令 4：清全部待机。实测只有它能把空闲页从 2 M 真顶上去
+    //（命令 5 清完 1.5 G 正常优先级待机仍在、空闲页几乎不动）。
+    int cmd = 4;
+    const wchar_t* cmdName = L"全部待机";
 
     if (!EnablePurgePrivilege())
     {
         // 界面进程是普通令牌：自己清不了。写请求文件 + 触发已存在的提权计划任务，
-        // 由 Optimize.ps1 的“守护快速通道”只做一次命令 5，0.2 秒收工。
+        // 由 NotchMonGuard.exe（或 Optimize.ps1 的守护快速通道）只做一次清理，0.2 秒收工。
         // 任务正在跑别的（策略是 IgnoreNew）时会拒收 /run，所以不把“委派”当成功：
-        // 要等 ack 文件的修改时间晚于请求时间才算数，没等到就每 30 秒重试，最多 4 次。
+        // 要等 ack 的最后一行明确是 status=0x00000000 才算数，没等到就每 30 秒重试，最多 4 次。
         wchar_t ackPath[520];
         swprintf_s(ackPath, 520, L"%s\\diag\\guard_ack.log", g_root);
 
         if (g_guardReqAt)
         {
-            bool acked = false;
+            bool fresh = false;
             WIN32_FILE_ATTRIBUTE_DATA fad; ZeroMemory(&fad, sizeof(fad));
             if (GetFileAttributesExW(ackPath, GetFileExInfoStandard, &fad))
             {
                 ULARGE_INTEGER t; t.LowPart = fad.ftLastWriteTime.dwLowDateTime;
                 t.HighPart = fad.ftLastWriteTime.dwHighDateTime;
-                if (t.QuadPart >= g_guardReqTick.QuadPart * 1ULL) acked = true;
+                if (t.QuadPart >= g_guardReqTick.QuadPart * 1ULL) fresh = true;
             }
-            if (acked)
+            if (fresh)
             {
-                GuardLog(L"守护 | 提权任务已清低优先级待机（ack 已到，空闲现 %llu M）", g_led.freeZeroMB);
+                char line[400] = { 0 };
+                bool hasLine = AckLastLine(line, 400);
+                bool okLine = hasLine && strstr(line, "status=0x00000000") != NULL;
+                if (okLine)
+                {
+                    GuardLog(L"守护 | 提权任务已清%ls（%d 秒到位，空闲现 %llu M）",
+                             cmdName, (int)((now - g_guardReqAt) / 1000), g_led.freeZeroMB);
+                    g_guardLast = now;
+                    g_guardReqAt = 0;
+                    g_guardTries = 0;
+                    return;
+                }
+                // 回执是 skipped / failed / timeout：这次没真清成，别记成功
+                char shown[200] = { 0 };
+                if (hasLine) { strncpy_s(shown, 200, line, _TRUNCATE); }
+                if (hasLine && strstr(line, "timeout"))
+                {
+                    // 清理器自己放弃（磁盘被压满时清全部待机会阻塞一分多钟）：别立刻再催，
+                    // 否则会一轮接一轮堆任务，看起来就像“反复倒计时”。
+                    GuardLog(L"守护 | 清理超时，按失败处理并静默 10 分钟：%hs", shown);
+                    g_guardLast = now + 300000;           // 叠加 5 分钟常规冷却
+                    g_guardReqAt = 0;
+                    g_guardTries = 0;
+                    return;
+                }
+                GuardLog(L"守护 | 提权任务回报失败：%hs", hasLine ? shown : "(无回执行)");
+                g_guardReqAt = 0;
+            }
+            else if (now - g_guardReqAt < 30000) return;  // 刚请求过，再等等
+            else if (g_guardTries >= 4)
+            {
+                GuardLog(L"守护 | 委派 4 次都没等到成功回执，本轮放弃（空闲 %llu M）", g_led.freeZeroMB);
                 g_guardLast = now;
                 g_guardReqAt = 0;
-                return;
-            }
-            if (now - g_guardReqAt < 30000) return;       // 刚请求过，再等等
-            if (g_guardTries >= 4)
-            {
-                GuardLog(L"守护 | 委派 4 次都没等到 ack，本轮放弃（空闲 %llu M）", g_led.freeZeroMB);
-                g_guardLast = now;
-                g_guardReqAt = 0;
+                g_guardTries = 0;
                 return;
             }
         }
@@ -3742,8 +3799,9 @@ static void GuardStep(void)
         bool ok = false;
         if (f != INVALID_HANDLE_VALUE)
         {
-            char body[64];
-            int n = snprintf(body, sizeof(body), "free=%llu stb=%llu\n", g_led.freeZeroMB, g_led.standbyNormalMB);
+            char body[96];
+            int n = snprintf(body, sizeof(body), "cmd=%d\nfree=%llu stb=%llu\n",
+                             cmd, g_led.freeZeroMB, g_led.standbyNormalMB);
             DWORD w = 0; WriteFile(f, body, (DWORD)n, &w, NULL);
             CloseHandle(f);
             ok = true;
@@ -3753,17 +3811,17 @@ static void GuardStep(void)
             STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
             si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
             PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
-            wchar_t cmd[320];
+            wchar_t cmdline[320];
             // 首选原生清理器任务（NotchMonPurge，开机极快）；它没注册时退回完整优化任务。
-            // 两者交替：第一次试 Purge，等不到 ack 再试 Optimize，避免卡在没建的任务上。
+            // 两者交替：第一次试 Purge，等不到成功回执再试 Optimize。
             wchar_t guardExe[520];
             swprintf_s(guardExe, 520, L"%s\\NotchMonGuard.exe", g_root);
             if (GetFileAttributesW(guardExe) != INVALID_FILE_ATTRIBUTES && (g_guardTries % 2 == 0))
                 wcsncpy_s(taskName, 64, L"NotchMonPurge", _TRUNCATE);
             else
                 wcsncpy_s(taskName, 64, L"NotchMonOptimize", _TRUNCATE);
-            swprintf_s(cmd, 320, L"schtasks.exe /run /tn %s", taskName);
-            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+            swprintf_s(cmdline, 320, L"schtasks.exe /run /tn %s", taskName);
+            if (CreateProcessW(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
             {
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
@@ -3776,8 +3834,8 @@ static void GuardStep(void)
             g_guardReqTick.HighPart = ftNow.dwHighDateTime;
             g_guardReqAt = now ? now : 1;
             g_guardTries++;
-            GuardLog(L"守护 | 请求 %ls 清低优先级待机（第 %d 次，空闲 %llu M，待机 %llu M）",
-                     taskName, g_guardTries, g_led.freeZeroMB, g_led.standbyNormalMB);
+            GuardLog(L"守护 | 请求 %ls 清%ls（第 %d 次，空闲 %llu M，待机 %llu M）",
+                     taskName, cmdName, g_guardTries, g_led.freeZeroMB, g_led.standbyNormalMB);
         }
         else
         {
@@ -3787,14 +3845,14 @@ static void GuardStep(void)
         return;
     }
     unsigned long long beforeFree = g_led.freeZeroMB, beforeStb = g_led.standbyNormalMB;
-    bool ok = MemoryListCmd(5);                          // 5 = 清低优先级待机（保留热缓存）
+    bool ok = MemoryListCmd(cmd);
     LedgerRefresh();
     g_guardLast = now;
-    GuardLog(ok ? L"守护 | 清低优先级待机成功：空闲 %llu -> %llu M，待机 %llu -> %llu M"
-                : L"守护 | 清低优先级待机失败：空闲 %llu M，待机 %llu M",
-             beforeFree, g_led.freeZeroMB, beforeStb, g_led.standbyNormalMB);
-    UiLog("guard: purge low-priority standby %s free=%llu->%lluMB stb=%lluMB\n",
-          ok ? "ok" : "fail", beforeFree, g_led.freeZeroMB, g_led.standbyNormalMB);
+    GuardLog(ok ? L"守护 | 清%ls成功：空闲 %llu -> %llu M，待机 %llu -> %llu M"
+                : L"守护 | 清%ls失败：空闲 %llu M，待机 %llu M",
+             cmdName, beforeFree, g_led.freeZeroMB, beforeStb, g_led.standbyNormalMB);
+    UiLog("guard: purge cmd=%d %s free=%llu->%lluMB stb=%lluMB\n",
+          cmd, ok ? "ok" : "fail", beforeFree, g_led.freeZeroMB, g_led.standbyNormalMB);
 }
 
 // 账本/守护跑在独立线程：PDH 偶尔会在极端内存压力下卡住，绝不能让它拖住界面线程。

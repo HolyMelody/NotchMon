@@ -110,7 +110,7 @@ powershell -File src\backup\restore.ps1 -To new    # 回到 700×48 单行版
 **怎么做的**：`NotchMon.exe` 里开一个工作线程（256 KB 栈），直接做两件最见效、最便宜的事——
 
 1. `NtSetSystemInformation(SystemMemoryListInformation, MemoryPurgeStandbyList)` 清待机列表（要管理员，界面提权后就能用）。
-2. `K2EmptyWorkingSet` / `EmptyWorkingSet` 给采样本里“够大、最近 30–40 秒没动、不在前台、不在黑名单”的进程收工作集。按 256 MB / 96 MB / 32 MB 分三档挑，最多 12 个。
+2. `K32EmptyWorkingSet` / `EmptyWorkingSet` 给采样本里“够大、最近 30–40 秒没动、不在前台、不在黑名单”的进程收工作集。按 256 MB / 96 MB / 32 MB 分三档挑，最多 12 个。
 
 结果直接写成跟脚本同一格式的 `optimize_result.txt`，卡片照旧自动读出来。UI 进程本身 11 MB、常驻 CPU 0.06 秒。
 

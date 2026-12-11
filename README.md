@@ -148,3 +148,31 @@ powershell -File src\backup\restore.ps1 -To new    # 回到 700×48 单行版
 3. **点了之后没有任何回话**：`schtasks` 启停传感器要 1–2 秒才在状态行体现，深度扫描要几十秒才出卡，中间什么提示都没有。现在点下去立刻：按钮高亮 420 ms + 底部说明换成蓝色提示（4 秒），例如「已开始一键优化，几秒出结果」「深度扫描已启动（会关闲进程）」「已请求启动传感器…」「刚优化过，10 秒后再试」「上一轮还在跑，等它结束」。
 
 实测（真实鼠标点，日志为证）：`panel toast: 已开始一键优化，几秒出结果` → `fast lane: ... ms=15`；`panel toast: 深度扫描已启动（会关闲进程）` → `optimize via task`；启停传感器各留 `panel toast: 已请求启动/停止传感器…`。
+
+## v5.7.0 两种交付形态：绿色版 + 薄安装包
+
+到这一版之前，所有路径都写死 `D:\Wu\NotchMon`，程序换个目录就失效（脚本找不到、日志写不回、卡读不出）。现在路径全部运行时推导：界面用 `GetModuleFileNameW` 得根目录并自建 `diag`，脚本用 `Split-Path -Parent $PSCommandPath` 得 `$Root`，传感器按自己所在目录写 `diag\reader.log`。任意目录（含中文、含空格）都能跑通。
+
+一条命令出两个产物：
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-release.ps1
+```
+
+| 产物 | 体积 | 形态 | 安装方式 |
+|---|---|---|---|
+| `dist\NotchMon-5.7.0-portable.zip` | 134 KB | 绿色版 | 解压即用；双击 `setup-ui.bat` 装两个计划任务（弹一次 UAC） |
+| `dist\NotchMon-5.7.0-setup.exe` | 352 KB | 薄安装包 | 双击，弹一次 UAC，装到 `C:\Program Files\NotchMon` |
+
+薄安装包不是第三方壳，是本仓库自带的 9 KB 级 C++ 安装器，内嵌 7 个文件（两个 exe、两个脚本、README、两个 setup 脚本），只做四件事：
+
+1. 展开文件到目标目录（默认 `Program Files\NotchMon`，`/dir=` 可改）；
+2. 把两个 `setup-*.ps1` 跑一遍，注册 `NotchMonUI` / `NotchMonOptimize` 两个计划任务；
+3. 建桌面与开始菜单快捷方式，写 `HKLM\...\Uninstall\NotchMon`（控制面板能卸载）；
+4. 装完立即拉起界面。
+
+卸载就是同目录的 `Uninstall.exe`：删三个计划任务、结束两个进程、删快捷方式与注册表项，最后复制一份自身到 `%TEMP%`，由它等主进程退出后清目录并自删，不留残壳。
+
+四个开关：`/dir=<路径>` 指定目录、`/quiet` 静默（不弹确认与完成框、不出进度条）、`/extractonly <目录>` 只展开文件（验包用）、`/uninstall` 走卸载。
+
+**实测**：安装包内嵌 7 个文件与源目录逐字节一致；装到 `C:\Temp\nm_inst` 后 exe / 脚本 / `Uninstall.exe` / 两个快捷方式全部落地，快捷方式目标与工作目录指向该目录；卸载后目录清空消失、快捷方式删净、`%TEMP%` 无残留；解压绿色版到全新目录直接 `--panel` 能开，`diag\ui.log` 就地生成。安装包未签名，首次运行会出现「未知发布者」的 SmartScreen 提示，这是已知代价。

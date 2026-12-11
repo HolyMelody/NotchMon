@@ -1,4 +1,4 @@
-# 装一个「登录就起来、带管理员权限」的界面任务。
+﻿# 装一个「登录就起来、带管理员权限」的界面任务。
 #
 # 为什么界面要提权：一键优化里最见效的一步是「清待机列表」，那个系统调用要管理员权限。
 # 界面提权之后，点一下就是在它自己的进程里直接清，几百毫秒到两三秒出结果，
@@ -14,7 +14,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $taskName = 'NotchMonUI'
-$exe      = 'D:\Wu\NotchMon\NotchMon.exe'
+$exe      = Join-Path (Split-Path -Parent $PSScriptRoot) 'NotchMon.exe'
 
 # 不是管理员就自己提权重来一遍（双击 bat 也能装）
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(

@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $TaskName = 'NotchMonOptimize'
-$Root     = 'D:\Wu\NotchMon'
+$Root     = Split-Path -Parent $PSCommandPath
 $Script   = Join-Path $Root 'Optimize.ps1'
 
 function AmAdmin {

@@ -1,0 +1,8 @@
+1 24 "installer.manifest"
+101 RCDATA "..\\dist\\payload\\NotchMon.exe"
+102 RCDATA "..\\dist\\payload\\NotchMonSens.exe"
+103 RCDATA "..\\dist\\payload\\Optimize.ps1"
+104 RCDATA "..\\dist\\payload\\IdleScan.ps1"
+105 RCDATA "..\\dist\\payload\\README.md"
+106 RCDATA "..\\dist\\payload\\tools\\setup-ui-task.ps1"
+107 RCDATA "..\\dist\\payload\\setup-optimize-task.ps1"

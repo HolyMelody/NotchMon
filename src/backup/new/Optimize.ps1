@@ -8,7 +8,7 @@
 
   内部参数 -ServiceStep / -ResultFile 只给"提权重入"用，请不要手工传。
   幂等：重复执行不会重复动手（同一动作 10 分钟内不重做），单步失败不中断后续。
-  日志：D:\Wu\NotchMon\optimize.log
+  日志：<程序目录>\optimize.log
 #>
 param(
     [switch]$Safe,
@@ -24,7 +24,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 
-$Root      = 'D:\Wu\NotchMon'
+$Root      = Split-Path -Parent $PSCommandPath
 $LogPath   = Join-Path $Root 'optimize.log'
 $StatePath = Join-Path $Root '.optstate.json'
 $script:AvailExe = Join-Path $Root 'NotchMon.exe'   # --avail 原生取可用内存，见 FreeMB

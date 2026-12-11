@@ -44,9 +44,10 @@ static HANDLE g_log = INVALID_HANDLE_VALUE;
 
 static void LogOpen(void)
 {
-    wchar_t p[MAX_PATH];
+    wchar_t p[MAX_PATH], d[MAX_PATH];
     swprintf_s(p, MAX_PATH, L"%s\\diag\\reader.log", g_exeDir);
-    CreateDirectoryW(L"D:\\Wu\\NotchMon\\diag", NULL);
+    swprintf_s(d, MAX_PATH, L"%s\\diag", g_exeDir);
+    CreateDirectoryW(d, NULL);
     g_log = CreateFileW(p, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
 }
 

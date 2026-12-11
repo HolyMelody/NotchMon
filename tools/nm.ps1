@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Root   = 'D:\Wu\NotchMon'
+$Root   = Split-Path -Parent $PSScriptRoot
 $Exe    = Join-Path $Root 'NotchMon.exe'
 $SensExe= Join-Path $Root 'NotchMonSens.exe'
 $OptT   = 'NotchMonOptimize'

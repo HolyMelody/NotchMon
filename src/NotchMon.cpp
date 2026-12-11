@@ -171,17 +171,47 @@ static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 =
 // 按 DPI 缩放（基线 144）
 static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 
+// ---------------- 路径：一律按 exe 所在目录算 ----------------
+// 安装包会把程序放到 Program Files，绿色版可能被解压到任何盘，所以不能再写死 D:\Wu\NotchMon。
+static wchar_t g_root[260] = L"D:\\Wu\\NotchMon";
+static wchar_t P_UI_LOG[520], P_IDLE_HIST[520], P_RESULT[520], P_ACK[520];
+static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_DIAG[520];
+
+static void PathUnder(wchar_t* dst, size_t cap, const wchar_t* rel)
+{
+    swprintf_s(dst, cap, L"%s\\%s", g_root, rel);
+}
+
+static void InitPaths(void)
+{
+    wchar_t exe[260] = { 0 };
+    GetModuleFileNameW(NULL, exe, 260);
+    wchar_t* slash = wcsrchr(exe, L'\\');
+    if (slash) *slash = 0;
+    if (exe[0]) wcsncpy_s(g_root, 260, exe, _TRUNCATE);
+    PathUnder(P_DIAG,      520, L"diag");
+    PathUnder(P_UI_LOG,    520, L"diag\\ui.log");
+    PathUnder(P_IDLE_HIST, 520, L"idle_hist.txt");
+    PathUnder(P_RESULT,    520, L"optimize_result.txt");
+    PathUnder(P_ACK,       520, L"optimize_result.ack");
+    PathUnder(P_PROG,      520, L"optimize_progress.txt");
+    PathUnder(P_POLICY,    520, L"policy.jsonl");
+    PathUnder(P_OPT_LOG,   520, L"optimize.log");
+    PathUnder(P_OPT_PS1,   520, L"Optimize.ps1");
+    CreateDirectoryW(P_DIAG, NULL);       // 被拷到新目录时 diag 还不存在，先建出来
+}
+
 // ---------------- 诊断日志（追加写，启动时先清空） ----------------
 static void UiLogReset(void)
 {
-    HANDLE f = CreateFileW(L"D:\\Wu\\NotchMon\\diag\\ui.log", GENERIC_WRITE,
+    HANDLE f = CreateFileW(P_UI_LOG, GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
 }
 
 static void UiLog(const char* fmt, ...)
 {
-    HANDLE f = CreateFileW(L"D:\\Wu\\NotchMon\\diag\\ui.log", GENERIC_WRITE,
+    HANDLE f = CreateFileW(P_UI_LOG, GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
     SetFilePointer(f, 0, NULL, FILE_END);
@@ -1069,7 +1099,7 @@ static void KillTaskInstance(void)
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
     if (CreateProcessW(NULL, tcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                       NULL, L"D:\\Wu\\NotchMon", &si, &pi))
+                       NULL, g_root, &si, &pi))
     {
         CloseHandle(pi.hThread);
         WaitForSingleObject(pi.hProcess, 5000);
@@ -1122,13 +1152,14 @@ static void DoOptimize(void)
 // 深度扫描：真的拉起脚本去逐个审进程。慢，但会关掉闲进程。
 static void DoOptimizeDeep(void)
 {
-    static const wchar_t* kScript = L"D:\\Wu\\NotchMon\\Optimize.ps1";
+    const wchar_t* kScript = P_OPT_PS1;
 
     if (GetFileAttributesW(kScript) == INVALID_FILE_ATTRIBUTES)
     {
         UiLog("optimize missing script\n");
-        MessageBoxW(g_msg, L"找不到 D:\\Wu\\NotchMon\\Optimize.ps1，\n优化脚本还没放到这个目录。",
-                    L"NotchMon", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        wchar_t mb[600];
+        swprintf_s(mb, 600, L"找不到 %s，\n优化脚本还没放到这个目录。", kScript);
+        MessageBoxW(g_msg, mb, L"NotchMon", MB_OK | MB_ICONWARNING | MB_TOPMOST);
         return;
     }
 
@@ -1170,7 +1201,7 @@ static void DoOptimizeDeep(void)
         si.wShowWindow = SW_HIDE;
         PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
         if (CreateProcessW(NULL, tcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                           NULL, L"D:\\Wu\\NotchMon", &si, &pi))
+                           NULL, g_root, &si, &pi))
         {
             CloseHandle(pi.hThread);
             WaitForSingleObject(pi.hProcess, 5000);
@@ -1198,7 +1229,7 @@ static void DoOptimizeDeep(void)
     PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
 
     BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                             NULL, L"D:\\Wu\\NotchMon", &si, &pi);
+                             NULL, g_root, &si, &pi);
     if (!ok)
     {
         DWORD err = GetLastError();
@@ -1257,7 +1288,7 @@ static void ShowTrayMenu(void)
     case ID_M_STATUS: ShowStatusBox(); break;
     case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");   break;
     case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");   break;
-    case ID_M_LOG:     ShellExecuteW(NULL, L"open", L"D:\\Wu\\NotchMon\\optimize.log", NULL, L"D:\\Wu\\NotchMon", SW_SHOWNORMAL); break;
+    case ID_M_LOG:     ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL); break;
     case ID_M_QUIT:
         UiLog("quit by menu\n");
         UnregisterHotKey(g_msg, ID_HOTKEY);
@@ -1317,7 +1348,7 @@ static void ApplyDpi(int ndpi, const RECT* prc)
 // ================= 常驻空闲采样（10 秒一档，最近 12 档 ≈ 2 分钟） =================
 // 有历史时，点「优化」不必再盲等 90 秒，只补几秒确认；没有历史（刚开机 / 采样没跑）
 // 就退回老路径 90 秒。采样只在这里做，PowerShell 侧只读结果，不再自己轮询。
-#define IDLE_HIST_TXT L"D:\\Wu\\NotchMon\\idle_hist.txt"
+#define IDLE_HIST_TXT P_IDLE_HIST
 #define IDLE_KEEP 12
 #define IDLE_MIN_WS_MB 12
 
@@ -1723,9 +1754,9 @@ static void IdleSample(void)
 // 版式是“结论先行”：大字给可用内存变化 → 收益按贡献排序 → 回落单独一段 → 没动只给计数。
 #define CLS_CARD  L"NotchMonCard"
 #define CLS_POL   L"NotchMonPolicy"
-#define RESULT_TXT L"D:\\Wu\\NotchMon\\optimize_result.txt"
-#define RESULT_ACK L"D:\\Wu\\NotchMon\\optimize_result.ack"
-#define PROGRESS_TXT L"D:\\Wu\\NotchMon\\optimize_progress.txt"   // 进行中的阶段/总时长，给倒计时用
+#define RESULT_TXT P_RESULT
+#define RESULT_ACK P_ACK
+#define PROGRESS_TXT P_PROG   // 进行中的阶段/总时长，给倒计时用
 
 enum { CK_GAIN = 0, CK_NOM = 1, CK_DROP = 2 };
 struct CardRow { wchar_t label[160]; wchar_t val[28]; int kind; };
@@ -2606,7 +2637,7 @@ static void RunHidden(const wchar_t* cmd)
     wchar_t buf[600];
     wcsncpy_s(buf, 600, cmd, _TRUNCATE);
     if (CreateProcessW(NULL, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                       NULL, L"D:\\Wu\\NotchMon", &si, &pi))
+                       NULL, g_root, &si, &pi))
     {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
@@ -2717,7 +2748,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
             }
             else if (PtInRect(&g_cdLogBtn, pt))
             {
-                ShellExecuteW(NULL, L"open", L"notepad.exe", L"D:\\Wu\\NotchMon\\optimize.log", NULL, SW_SHOWNORMAL);
+                ShellExecuteW(NULL, L"open", L"notepad.exe", P_OPT_LOG, NULL, SW_SHOWNORMAL);
                 KillTimer(h, 9); ShowWindow(h, SW_HIDE);
             }
             else if (PtInRect(&g_cdPolBtn, pt))
@@ -2737,7 +2768,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
 // ---------------- 放行名单窗口（按需创建、关掉即毁，平时零 CPU 零内存） ----------------
 // 数据就一个文件：policy.jsonl（每行一个 JSON，exe 现名单、on 生效开关）。
 // 窗口只在点托盘「放行名单…」或卡片上那个按钮时才建；关掉时连 DIB 一起释放，基线内存不涨。
-#define POLICY_TXT L"D:\\Wu\\NotchMon\\policy.jsonl"
+#define POLICY_TXT P_POLICY
 
 struct PolRow { wchar_t name[64]; wchar_t exe[300]; wchar_t added[24]; wchar_t exp[12]; int on; };
 struct PolCand { wchar_t label[72]; wchar_t exe[300]; int mb; };
@@ -3727,7 +3758,7 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 break;
             case PN_LOG:
                 PanToast(L"打开日志…");
-                ShellExecuteW(NULL, L"open", L"D:\\Wu\\NotchMon\\optimize.log", NULL, L"D:\\Wu\\NotchMon", SW_SHOWNORMAL);
+                ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL);
                 break;
             }
             PanPaint();                      // 动作之后数字要立刻跟着变
@@ -3953,7 +3984,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_M_STATUS: ShowStatusBox(); return 0;
         case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");  return 0;
         case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");  return 0;
-        case ID_M_LOG:     ShellExecuteW(NULL, L"open", L"D:\\Wu\\NotchMon\\optimize.log", NULL, L"D:\\Wu\\NotchMon", SW_SHOWNORMAL); return 0;
+        case ID_M_LOG:     ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL); return 0;
         case ID_M_DEEP:
             g_runStart = GetTickCount(); if (!g_runStart) g_runStart = 1;
             g_runState = 1; g_runPhase = 0; g_doneStart = 0;
@@ -3981,6 +4012,8 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 // ---------------- 入口 ----------------
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 {
+    InitPaths();      // 先按 exe 位置把所有绝对路径算出来，后面一律不再写死
+
     // 命令行旁路：--snap <文件> 写全表快照（判闲用），--avail <文件> 只写可用内存；
     // 做完立刻退出，不建窗口、不装托盘，也不碰单实例互斥（本来就是一次性的）
     {
@@ -4032,7 +4065,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         mtx = CreateMutexW(NULL, TRUE, L"Local\\NotchMonUI_v1");
         if (mtx && GetLastError() == ERROR_ALREADY_EXISTS)
         {
-            FILE* f = _wfopen(L"D:\\Wu\\NotchMon\\diag\\ui.log", L"a, ccs=UTF-8");
+            FILE* f = _wfopen(P_UI_LOG, L"a, ccs=UTF-8");
             if (f) { fwprintf(f, L"second instance blocked, exiting\n"); fclose(f); }
             // 双击第二下不再是“毫无反应”：把已经在跑的那只条子提到最前并闪一下，
             // 让人一眼看出“它开着”，而不是以为程序坏了。

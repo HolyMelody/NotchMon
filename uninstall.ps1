@@ -19,7 +19,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$Root     = 'D:\Wu\NotchMon'
+$Root     = Split-Path -Parent $PSCommandPath
 $ExeUI    = Join-Path $Root 'NotchMon.exe'
 $ExeSens  = Join-Path $Root 'NotchMonSens.exe'
 $RunKey   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'

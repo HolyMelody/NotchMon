@@ -8,6 +8,10 @@
 #  终身均值（CPU累计/运行时长）判不了“此刻闲”，只当趋势看，不参与分级。
 #  回收口径一律按“可用物理内存”的实测差，不按进程自己报的内存。
 
+# 根目录按脚本自身位置算：装到 Program Files 或解压到别的盘都能跑。
+# （被 Optimize.ps1 dot-source 时 $Root 已经由调用方给好，直接用）
+if (-not $Root) { $Root = Split-Path -Parent $PSCommandPath }
+
 $IdleWinSrc = @'
 using System;
 using System.Collections.Generic;
@@ -99,7 +103,7 @@ public class IdleWin {
 
 # 编译好的程序集缓存成 dll：原来每次 dot-source 都要现编一遍 C#，实测量 11.1 秒，
 # 机器一忙（cargo/豆包）还能更久，卡片就一直停在“准备中”。缓存后加载只要几十毫秒。
-$IdleDllDir = 'D:\Wu\NotchMon\bin'
+$IdleDllDir = Join-Path $Root 'bin'
 $IdleDll    = Join-Path $IdleDllDir 'IdleWin.dll'
 if (-not ('IdleWin' -as [type])) {
     if (-not (Test-Path -LiteralPath $IdleDll)) {
@@ -200,8 +204,8 @@ function Idle-AvailMB {
     try { return [int][IdleWin]::AvailMBs() } catch { return 0 }
 }
 
-$SnapExe = 'D:\Wu\NotchMon\NotchMon.exe'
-$SnapOut = 'D:\Wu\NotchMon\diag\snap_run.txt'
+$SnapExe = Join-Path $Root 'NotchMon.exe'
+$SnapOut = Join-Path $Root 'diag\snap_run.txt'
 
 # 原生一次性快照：NotchMon.exe --snap <文件>。337 个进程 0.1 秒出全表（PowerShell 逐进程
 # 开句柄要 9 秒，机器一忙就是几十秒，这才是“说 6 秒实际 3 分钟”的主因）
@@ -285,7 +289,7 @@ function Invoke-IdleScan {
     if ($ObserveSec -lt 4)  { $ObserveSec = 4 }
     if ($ObserveSec -gt 180) { $ObserveSec = 180 }
 
-    $logFile = 'D:\Wu\NotchMon\idlescan.log'
+    $logFile = Join-Path $Root 'idlescan.log'
     $logf = {
         param([string]$s)
         if ($Log) { & $Log $s }
@@ -303,7 +307,7 @@ function Invoke-IdleScan {
     # 进度写盘：只换阶段名，起点/总时长沿用卡片已经报出去的那一份（不然倒计时会一次次重开、一次比一次长）
     function Idle-Prog([string]$label) {
         try {
-            $p = 'D:\Wu\NotchMon\optimize_progress.txt'
+            $p = Join-Path $Root 'optimize_progress.txt'
             $start = 0; $total = 0
             if (Test-Path -LiteralPath $p) {
                 $f = ([IO.File]::ReadAllText($p)) -split '\|'
@@ -319,7 +323,7 @@ function Invoke-IdleScan {
     # ---------------- 常驻采样历史（NotchMon.exe 每 10 秒写一次 idle_hist.txt） ----------------
     # 有 ≥6 档（≈60 秒）历史：观察窗口缩到 6 秒，只做“现在确实没动”的确认；
     # 没有历史（刚开机 / 界面没起）：退回 90 秒现场观察，行为与以前一致。
-    $histPath = 'D:\Wu\NotchMon\idle_hist.txt'
+    $histPath = Join-Path $Root 'idle_hist.txt'
     $hist = @{}
     $histTicks = 0
     $histAge = 9999

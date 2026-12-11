@@ -20,6 +20,7 @@
 // 编译：g++ -O2 -s -mwindows -municode -o NotchMon.exe NotchMon.cpp -lgdi32 -luser32 -lshell32
 #include <windows.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -52,6 +53,11 @@ struct SensData
 #define ID_M_OPT  1002
 #define ID_M_QUIT 1003
 #define ID_M_POL  1004         // 放行名单（白名单）管理窗
+#define ID_M_DEEP 1005         // 深度扫描（跑脚本，慢；会关闲进程）
+#define ID_M_STATUS 1006       // 状态一览（权限 / 内存 / 采样 / 最近一轮）
+#define ID_M_LOG  1007         // 打开日志目录
+#define ID_M_SENSON 1008       // 启动传感器
+#define ID_M_SENSOFF 1009      // 停止传感器
 
 #define BASE_DPI 144          // 设计基线：150% 缩放。所有 BASE_* 都是这个 DPI 下的像素
 #define MAX_W 1400            // 缓冲区上限（覆盖到 300% 缩放）
@@ -158,6 +164,7 @@ static DWORD  g_runStart = 0;               // 扫光起点
 static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一轮
 static DWORD  g_doneStart = 0;              // 结束对勾的起点（0 = 不显示）
 static HANDLE g_proc = NULL;                // 优化脚本进程句柄，只用来挡重复双击 + 记退出码
+static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 = 忙）
 
 // 按 DPI 缩放（基线 144）
 static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
@@ -1030,12 +1037,24 @@ static void TrayHintOnce(void)
 
 // 卡片模块在前面定义、这里先声明：点优化要立刻把“进行中”卡片亮出来
 static void CardShowRun(void);
+static void CardWriteProg(const wchar_t* label, int sec, long long startUnix);
+static void CardRunText(void);
+static void CardPaint(void);
+static void ShowStatusBox(void);
+static void RunHidden(const wchar_t* cmd);
 
 // 任务二接入：拉起 Optimize.ps1 -Safe
 // 改成 CreateProcess + 拿到进程句柄：药丸里的扫光以“脚本真的还在跑”为界，跑完立刻收束。
 // CREATE_NO_WINDOW：不弹黑框（否则黑框会盖在脚本最后弹出的汇总框上面）
 // 把卡住的计划任务实例收掉。任务实例要是死在半路，状态会一直是 Running，
 // 之后每次 /run 都被系统忽略 —— 表现就是“点了没反应”，所以看门狗超时后先 /end 复位。
+static void DoOptimizeFast(void);
+
+// 深度扫描（旧脚本那条路）：慢（可能几十秒到几分钟），但会真的评估、关闭闲进程。
+// 顶部气泡动画由调用方点灯，这里只管拉脚本。
+static void DoOptimizeDeep(void);
+
+// 看门狗用：把卡在 Running 的计划任务收拾掉，让下一次 /run 真的能启动
 static void KillTaskInstance(void)
 {
     wchar_t tcmd[160];
@@ -1058,6 +1077,43 @@ static void KillTaskInstance(void)
 }
 
 static void DoOptimize(void)
+{
+    // 反馈先于一切：先把动画与卡片点亮，再去动手
+    g_runStart = GetTickCount();
+    if (!g_runStart) g_runStart = 1;
+    g_runState = 1;
+    g_runPhase = 0;
+    g_doneStart = 0;
+    StartVisual();
+
+    if (InterlockedCompareExchange(&g_fastBusy, 1, 0) != 0)
+    {
+        UiLog("fast lane busy\n");
+        CardShowRun();
+        return;
+    }
+
+    DWORD now0 = GetTickCount();
+    if (g_lastOpt && now0 - g_lastOpt < 10000)   // 10 秒内重复双击：只放动画，不重复动手
+    {
+        InterlockedExchange(&g_fastBusy, 0);
+        UiLog("optimize cool 10s\n");
+        return;
+    }
+    g_lastOpt = now0 ? now0 : 1;
+
+    CardShowRun();                               // 卡片立刻亮，倒计时从这一刻算
+    // 立刻把“预计 80–170 秒”改成本轮真实的几秒：不然卡片会先报一个两分钟的假倒计时
+    long long t = (long long)time(NULL);
+    CardWriteProg(L"清待机", 5, t);
+    CardRunText();
+    CardPaint();
+
+    DoOptimizeFast();                            // 快车道：在这只进程里直接清，秒级出结果
+}
+
+// 深度扫描：真的拉起脚本去逐个审进程。慢，但会关掉闲进程。
+static void DoOptimizeDeep(void)
 {
     static const wchar_t* kScript = L"D:\\Wu\\NotchMon\\Optimize.ps1";
 
@@ -1155,7 +1211,13 @@ static void ShowTrayMenu(void)
     HMENU mu = CreatePopupMenu();
     AppendMenuW(mu, MF_STRING, ID_M_SHOW, (g_visible && !g_autoHidden) ? L"隐藏" : L"显示");
     AppendMenuW(mu, MF_STRING, ID_M_OPT,  L"优化");
+    AppendMenuW(mu, MF_STRING, ID_M_DEEP, L"深度扫描…（慢，会关闲进程）");
     AppendMenuW(mu, MF_STRING, ID_M_POL,  L"放行名单…");
+    AppendMenuW(mu, MF_STRING, ID_M_STATUS, L"状态一览…");
+    AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(mu, MF_STRING, ID_M_SENSON,  L"启动传感器");
+    AppendMenuW(mu, MF_STRING, ID_M_SENSOFF, L"停止传感器");
+    AppendMenuW(mu, MF_STRING, ID_M_LOG,  L"打开日志目录");
     AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mu, MF_STRING, ID_M_QUIT, L"退出");
     SetMenuDefaultItem(mu, ID_M_OPT, FALSE);
@@ -1171,7 +1233,19 @@ static void ShowTrayMenu(void)
     {
     case ID_M_SHOW: ToggleVisible(); break;
     case ID_M_OPT:  DoOptimize();    break;
+    case ID_M_DEEP:
+        // 深度扫描走旧脚本：先点亮动画，再拉计划任务/脚本
+        g_runStart = GetTickCount(); if (!g_runStart) g_runStart = 1;
+        g_runState = 1; g_runPhase = 0; g_doneStart = 0;
+        StartVisual();
+        CardShowRun();
+        DoOptimizeDeep();
+        break;
     case ID_M_POL:  PolOpen();       break;
+    case ID_M_STATUS: ShowStatusBox(); break;
+    case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");   break;
+    case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");   break;
+    case ID_M_LOG:     ShellExecuteW(NULL, L"open", L"D:\\Wu\\NotchMon\\optimize.log", NULL, L"D:\\Wu\\NotchMon", SW_SHOWNORMAL); break;
     case ID_M_QUIT:
         UiLog("quit by menu\n");
         UnregisterHotKey(g_msg, ID_HOTKEY);
@@ -2278,6 +2352,322 @@ static void CardPoll(void)
     if (CardLoad()) CardShow();
 }
 
+// ==================== 快车道：在这只常驻进程里直接清 ====================
+// 为什么不再新起 PowerShell：实测计划任务从点击到脚本写出第一行要 28–109 秒
+//（未签名脚本每次被扫 + 内存被打空时整机在换页），那段时间跟脚本写得快慢无关，
+// 所以再抠脚本也抠不出这几分钟。这只进程本来就在跑，清待机、收工作集都是几毫秒的
+// 系统调用，加起来几百毫秒就能出结果——这才是“点了立刻有东西”。
+#define NM_SYS_MEM_LIST   80
+#define NM_PURGE_STANDBY  4
+
+typedef long (WINAPI* PFN_NtSetSysInfo)(int, void*, unsigned long);
+typedef BOOL (WINAPI* PFN_EmptyWs)(HANDLE);
+
+static int OptFreeMB(void)
+{
+    MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return 0;
+    return (int)(ms.ullAvailPhys / (1024 * 1024));
+}
+
+static bool OptElevated(void)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION te; SecureZeroMemory(&te, sizeof(te));
+    DWORD got = 0;
+    bool r = false;
+    if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &got)) r = (te.TokenIsElevated != 0);
+    CloseHandle(tok);
+    return r;
+}
+
+static bool OptPriv(const wchar_t* nm)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    LUID luid;
+    bool ok = false;
+    if (LookupPrivilegeValueW(NULL, nm, &luid))
+    {
+        TOKEN_PRIVILEGES tp; SecureZeroMemory(&tp, sizeof(tp));
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        SetLastError(0);
+        if (AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL) &&
+            GetLastError() != ERROR_NOT_ALL_ASSIGNED) ok = true;
+    }
+    CloseHandle(tok);
+    return ok;
+}
+
+// 清待机列表：一个系统调用，放掉的是“压在内存里但没人要的页”，不关任何程序。
+// 要 SeProfileSingleProcessPrivilege（管理员），提权版本才有。返回清出来的 MB。
+static int OptPurgeStandby(int* denied)
+{
+    if (denied) *denied = 0;
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (!nt) nt = LoadLibraryW(L"ntdll.dll");
+    if (!nt) return 0;
+    PFN_NtSetSysInfo fn = (PFN_NtSetSysInfo)GetProcAddress(nt, "NtSetSystemInformation");
+    if (!fn) return 0;
+    if (!OptPriv(L"SeProfileSingleProcessPrivilege"))
+    {
+        if (denied) *denied = 1;
+        return 0;
+    }
+    int cmd = NM_PURGE_STANDBY;
+    int before = OptFreeMB();
+    long st = fn(NM_SYS_MEM_LIST, &cmd, (unsigned long)sizeof(cmd));
+    int after = OptFreeMB();
+    if (st != 0)
+    {
+        UiLog("purge ntstatus=0x%08lX\n", (unsigned long)st);
+        if (denied && (unsigned long)st == 0xC0000061UL) *denied = 1;
+        return 0;
+    }
+    int got = after - before;
+    return got > 0 ? got : 0;
+}
+
+// 这些碰不得：给它们收页会让系统自己换页，反而更卡
+static bool OptBlocked(const wchar_t* leaf)
+{
+    static const wchar_t* k[] = {
+        L"System", L"Registry", L"MemCompression", L"vmmem",
+        L"MsMpEng.exe", L"NisSrv.exe", L"NotchMon.exe", L"NotchMonSens.exe",
+        L"audiodg.exe", L"dwm.exe", L"csrss.exe", L"lsass.exe", L"services.exe",
+        L"smss.exe", L"wininit.exe", L"sihost.exe", L"fontdrvhost.exe",
+        L"WmiPrvSE.exe", L"SecurityHealthService.exe", L"SearchIndexer.exe", NULL
+    };
+    for (int i = 0; k[i]; i++) if (lstrcmpiW(leaf, k[i]) == 0) return true;
+    return false;
+}
+
+// 收工作集：让进程把“暂时用不到的页”交回系统。不杀进程、不丢数据，用到时再换回来。
+static bool OptTrim(DWORD pid)
+{
+    static PFN_EmptyWs fn = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        fn = (PFN_EmptyWs)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32EmptyWorkingSet");
+        if (!fn)
+        {
+            HMODULE ps = LoadLibraryW(L"psapi.dll");
+            if (ps) fn = (PFN_EmptyWs)GetProcAddress(ps, "EmptyWorkingSet");
+        }
+        if (!fn) UiLog("empty working set api missing\n");
+    }
+    if (!fn) return false;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+    if (!p) { UiLog("trim: openpid %lu failed %lu\n", (unsigned long)pid, GetLastError()); return false; }
+    BOOL ok = fn(p);
+    CloseHandle(p);
+    return ok != FALSE;
+}
+
+// 结果卡文件：格式跟脚本写的一模一样（time/head/delta/sub/gain/mute），界面直接照着画
+static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int denied, bool elevated, DWORD ms)
+{
+    char buf[1100];
+    int n = 0;
+#define APP(...) do { int _r = snprintf(buf + n, sizeof(buf) - (size_t)n, __VA_ARGS__); if (_r > 0) n += _r; if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2; } while (0)
+
+    SYSTEMTIME st; GetLocalTime(&st);
+    int end = f2 > 0 ? f2 : (f1 > 0 ? f1 : f0);
+    int gain = end - f0;
+
+    APP("time|%02d:%02d\r\n", st.wHour, st.wMinute);
+    if (!denied && purgeMB <= 0 && trims <= 0)
+    {
+        APP("head|可用 %.2f GB\r\n", end / 1024.0);
+        APP("delta|+0 MB|g\r\n");
+    }
+    else
+    {
+        APP("head|%.2f → %.2f GB\r\n", f0 / 1024.0, end / 1024.0);
+        if (gain >= 0) APP("delta|+%d MB|g\r\n", gain);
+        else           APP("delta|%d MB|d\r\n", gain);
+    }
+
+    if (denied)
+        APP("sub|在常驻进程里直接动手，没起 PowerShell：%lu 毫秒出结果；但这只进程没有管理员权限，待机列表清不了\r\n", (unsigned long)ms);
+    else if (purgeMB <= 0 && trims <= 0)
+        APP("sub|内存已经够用（可用 %d MB），这一轮什么都没动\r\n", f0);
+    else
+        APP("sub|在常驻进程里直接动手，全程没起 PowerShell：%lu 毫秒出结果\r\n", (unsigned long)ms);
+
+    if (purgeMB > 0) APP("gain|%d|清空待机列表（standby）\r\n", purgeMB);
+    if (trims > 0)
+    {
+        int t = gain - purgeMB;
+        if (t < 0) t = 0;
+        APP("gain|%d|收工作集 %d 个\r\n", t, trims);
+    }
+    APP("mute|只收页、不关进程；要关闲进程走「深度扫描」\r\n");
+#undef APP
+
+    FILE* f = _wfopen(RESULT_TXT, L"wb");
+    if (!f) { UiLog("fast lane: result write failed\n"); return; }
+    fwrite(buf, 1, (size_t)n, f);
+    fclose(f);
+}
+
+static DWORD WINAPI OptFastThread(LPVOID)
+{
+    DWORD t0 = GetTickCount();
+    long long now = (long long)time(NULL);
+    int f0 = OptFreeMB();
+
+    CardWriteProg(L"清待机", 5, now);
+    int denied = 0;
+    bool elevated = OptElevated();
+    int purgeMB = OptPurgeStandby(&denied);
+    int f1 = OptFreeMB();
+
+    int trims = 0, cand = 0;
+    if (OptFreeMB() < 2560)                      // 清完已经够用，就别再去动别人的页
+    {
+        CardWriteProg(L"收工作集", 8, now);
+        DWORD fgPid = 0;
+        HWND fg = GetForegroundWindow();
+        if (fg) GetWindowThreadProcessId(fg, &fgPid);
+
+        // 从大到小分三档挑：大的收页收益最大，先动它们；小的一次性最多 12 个，别把时间耗在碎块上
+        static const int kMinWs[3] = { 256, 96, 32 };
+        for (int pass = 0; pass < 3 && trims < 12; pass++)
+        {
+            for (int i = 0; i < g_idleN && trims < 12; i++)
+            {
+                IdleEnt& e = g_idle[i];
+                if (e.wsMB < kMinWs[pass]) continue;
+                if (pass > 0 && e.wsMB >= kMinWs[pass - 1]) continue;   // 上一档已经处理过的别再碰
+                if (!e.seen) continue;               // 最新一档里没有了：pid 可能已被回收，绝不能碰
+                if (e.ticksSeen < 2) continue;       // 刚冒出来的，还没观察够
+                if (e.pid == GetCurrentProcessId()) continue;
+                if (e.pid == fgPid) continue;        // 正在用的那个窗口的主人，不碰
+                if (OptBlocked(e.name)) continue;
+                // 有可见窗口的也可以收页，但要更久没动：40 秒（最后 4 档）没碰过才动
+                if (e.actMask & (e.wins > 0 ? 0xF : 0x7)) continue;
+                if (e.ageSec < (e.wins > 0 ? 120 : 30)) continue;
+                cand++;
+                if (OptTrim(e.pid)) trims++;
+            }
+        }
+        UiLog("fast lane: trim candidates=%d done=%d\n", cand, trims);
+    }
+
+    int f2 = OptFreeMB();
+    DWORD ms = GetTickCount() - t0;
+
+    OptWriteResult(f0, f1, f2, purgeMB, trims, denied, elevated, ms);
+    UiLog("fast lane: f0=%d f1=%d f2=%d purge=%d trims=%d ms=%lu elev=%d\n",
+          f0, f1, f2, purgeMB, trims, (unsigned long)ms, (int)elevated);
+
+    InterlockedExchange(&g_fastBusy, 0);
+    return 0;
+}
+
+static void DoOptimizeFast(void)
+{
+    HANDLE th = CreateThread(NULL, 256 * 1024, OptFastThread, NULL, 0, NULL);
+    if (!th)
+    {
+        UiLog("fast lane: thread failed %lu\n", GetLastError());
+        InterlockedExchange(&g_fastBusy, 0);
+    }
+    else CloseHandle(th);
+}
+
+// 静默跑一条命令（schtasks /run 之类），不弹黑框
+static void RunHidden(const wchar_t* cmd)
+{
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    wchar_t buf[600];
+    wcsncpy_s(buf, 600, cmd, _TRUNCATE);
+    if (CreateProcessW(NULL, buf, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                       NULL, L"D:\\Wu\\NotchMon", &si, &pi))
+    {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        UiLog("run: %ls\n", cmd);
+    }
+    else UiLog("run failed: %ls err=%lu\n", cmd, GetLastError());
+}
+
+// 状态一览：托盘菜单里点一下就看，不用去翻日志文件
+static void ShowStatusBox(void)
+{
+    wchar_t buf[1400]; int n = 0;
+    MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
+    GlobalMemoryStatusEx(&ms);
+
+    n += swprintf_s(buf + n, 1400 - n, L"NotchMon 状态一览\n\n");
+    n += swprintf_s(buf + n, 1400 - n, L"权限：%ls\n",
+                    OptElevated() ? L"管理员（待机列表能清）" : L"普通（待机列表清不了，装一次登录任务即可）");
+    n += swprintf_s(buf + n, 1400 - n, L"可用内存：%.2f GB / 总 %.2f GB\n",
+                    (double)ms.ullAvailPhys / (1024.0 * 1024 * 1024),
+                    (double)ms.ullTotalPhys / (1024.0 * 1024 * 1024));
+    n += swprintf_s(buf + n, 1400 - n, L"常驻采样：%d 档（约 %d 秒）· %d 个进程\n",
+                    g_idleTicks, g_idleTicks * 10, g_idleN);
+
+    unsigned long sensN = 0;
+    {
+        // 用名字数一遍，不依赖 psapi/工具
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE)
+        {
+            PROCESSENTRY32W pe; SecureZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe))
+                do { if (!lstrcmpiW(pe.szExeFile, L"NotchMonSens.exe")) sensN++; } while (Process32NextW(snap, &pe));
+            CloseHandle(snap);
+        }
+    }
+    n += swprintf_s(buf + n, 1400 - n, L"传感器：%ls（%lu 个进程）\n",
+                    sensN ? L"在跑" : L"没跑", sensN);
+
+    {
+        HANDLE f = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            char b[512]; DWORD rd = 0;
+            ReadFile(f, b, sizeof(b) - 1, &rd, NULL);
+            CloseHandle(f);
+            if (rd) b[rd] = 0;
+            wchar_t wb[512];
+            if (rd && MultiByteToWideChar(CP_UTF8, 0, b, (int)rd, wb, 500) > 0)
+            {
+                wb[500] = 0;
+                wchar_t t[20] = L"?", h[80] = L"?";
+                for (wchar_t* p = wb; *p;)
+                {
+                    wchar_t* e = p;
+                    while (*e && *e != L'\r' && *e != L'\n') e++;
+                    wchar_t ln[160]; int len = (int)(e - p); if (len > 150) len = 150;
+                    wcsncpy_s(ln, 160, p, len); ln[len] = 0;
+                    if (!wcsncmp(ln, L"time|", 5)) wcsncpy_s(t, 20, ln + 5, _TRUNCATE);
+                    if (!wcsncmp(ln, L"head|", 5)) wcsncpy_s(h, 80, ln + 5, _TRUNCATE);
+                    p = e; while (*p == L'\r' || *p == L'\n') p++;
+                }
+                n += swprintf_s(buf + n, 1400 - n, L"最近一轮：%ls  %ls\n", t, h);
+            }
+        }
+        else n += swprintf_s(buf + n, 1400 - n, L"最近一轮：还没有结果\n");
+    }
+
+    n += swprintf_s(buf + n, 1400 - n, L"\n注：点「优化」是快车道（秒级，只清待机+收页）；\n要关闲进程走「深度扫描」，那条路会慢几十秒到几分钟。");
+    MessageBoxW(g_msg, buf, L"NotchMon 状态", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+}
+
 static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
@@ -3180,6 +3570,17 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_M_SHOW: ToggleVisible(); return 0;
         case ID_M_OPT:  DoOptimize();    return 0;
         case ID_M_POL:  PolOpen();       return 0;
+        case ID_M_STATUS: ShowStatusBox(); return 0;
+        case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");  return 0;
+        case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");  return 0;
+        case ID_M_LOG:     ShellExecuteW(NULL, L"open", L"D:\\Wu\\NotchMon\\optimize.log", NULL, L"D:\\Wu\\NotchMon", SW_SHOWNORMAL); return 0;
+        case ID_M_DEEP:
+            g_runStart = GetTickCount(); if (!g_runStart) g_runStart = 1;
+            g_runState = 1; g_runPhase = 0; g_doneStart = 0;
+            StartVisual();
+            CardShowRun();
+            DoOptimizeDeep();
+            return 0;
         case ID_M_QUIT:
             UiLog("quit by tray\n");
             UnregisterHotKey(g_msg, ID_HOTKEY);

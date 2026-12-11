@@ -160,6 +160,7 @@ static DWORD  g_btnLastDown = 0;            // 自己判定双击用（系统双
 // 优化任务的可见状态：跑的时候药丸里有一条周期扫过的高光 + 描边脉动；结束后亮一个对勾再淡出
 static int    g_runState = 0;               // 1 = 扫光在手（默认 2.4 秒自走，不跟脚本时长绑死）
 static DWORD  g_lastOpt = 0;                // 上次触发优化的时间，60 秒内重按只放动画
+static DWORD  g_lastDeep = 0;               // 深度扫描自己一份冷却，别被秒级那轮顶掉
 static bool   g_forceHover = false;         // 调试口 NOTCHMON_FORCE_HOVER=1：假装鼠标停在药丸上
 static DWORD  g_runStart = 0;               // 扫光起点
 static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一轮
@@ -1055,6 +1056,7 @@ static void DoOptimizeFast(void);
 // 深度扫描（旧脚本那条路）：慢（可能几十秒到几分钟），但会真的评估、关闭闲进程。
 // 顶部气泡动画由调用方点灯，这里只管拉脚本。
 static void DoOptimizeDeep(void);
+static void PanToast(const wchar_t* s);
 
 // 看门狗用：把卡在 Running 的计划任务收拾掉，让下一次 /run 真的能启动
 static void KillTaskInstance(void)
@@ -1091,6 +1093,7 @@ static void DoOptimize(void)
     if (InterlockedCompareExchange(&g_fastBusy, 1, 0) != 0)
     {
         UiLog("fast lane busy\n");
+        PanToast(L"上一轮还在清，等它跑完");
         CardShowRun();
         return;
     }
@@ -1100,9 +1103,11 @@ static void DoOptimize(void)
     {
         InterlockedExchange(&g_fastBusy, 0);
         UiLog("optimize cool 10s\n");
+        PanToast(L"刚优化过，10 秒后再试");
         return;
     }
     g_lastOpt = now0 ? now0 : 1;
+    PanToast(L"已开始一键优化，几秒出结果");
 
     CardShowRun();                               // 卡片立刻亮，倒计时从这一刻算
     // 立刻把“预计 80–170 秒”改成本轮真实的几秒：不然卡片会先报一个两分钟的假倒计时
@@ -1138,17 +1143,20 @@ static void DoOptimizeDeep(void)
     if (g_proc)                                  // 上一轮还在跑：动画照给，脚本不叠第二次
     {
         UiLog("optimize already running\n");
+        PanToast(L"上一轮还在跑，等它结束");
         CardShowRun();                           // 上一轮还没收尾，把进度牌重新亮出来
         return;
     }
 
     DWORD now2 = GetTickCount();
-    if (g_lastOpt && now2 - g_lastOpt < 60000)   // 一分钟内重复双击：只重放动画，不再跑脚本
+    if (g_lastDeep && now2 - g_lastDeep < 60000)   // 一分钟内重复按：只重放动画，不再跑脚本
     {
-        UiLog("optimize cool 60s\n");
+        UiLog("deep cool 60s\n");
+        PanToast(L"刚跑过一轮，60 秒后再深度扫描");
         return;
     }
-    g_lastOpt = now2 ? now2 : 1;
+    g_lastDeep = now2 ? now2 : 1;
+    PanToast(L"深度扫描已启动（会关闲进程）");
     CardShowRun();                               // 立刻给反馈：卡片先当秒表，结果出来再换内容
 
     // 1) 优先走最高权限计划任务：任务以 Highest 运行，脚本里「重启 AudioSrv」直接生效，全程不弹 UAC。
@@ -3402,6 +3410,21 @@ struct PanHit { RECT rc; int type; };
 static PanHit g_ph[16];
 static int    g_phN = 0;
 
+// 面板上点一下要给回话：4 秒内把底部那行说明换成"刚做了什么"，不然点了没动静像是坏了
+static wchar_t g_panMsg[200] = { 0 };
+static DWORD   g_panMsgAt = 0;
+static int     g_panPress = 0;              // 刚按下的那个按钮，画 400 ms 高亮，点没点上一眼能看出来
+static DWORD   g_panPressAt = 0;
+static void PanToast(const wchar_t* s)
+{
+    wcsncpy_s(g_panMsg, 200, s, _TRUNCATE);
+    g_panMsgAt = GetTickCount();
+    if (!g_panMsgAt) g_panMsgAt = 1;
+    char nb[400];
+    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nb, (int)sizeof(nb), NULL, NULL);
+    if (n > 0) UiLog("panel toast: %s\n", nb);
+}
+
 #define PN_CLOSE 1
 #define PN_OPT   2
 #define PN_DEEP  3
@@ -3578,7 +3601,9 @@ static void PanPaint(void)
         for (int cI = 0; cI < 2; cI++)
         {
             RECT rb = { x0 + cI * (colW + PX(12)), y, x0 + cI * (colW + PX(12)) + colW, y + BW };
-            PolBtn(g_panDc, &rb, btns[rI][cI], (rI == 0 && cI == 0), g_qfBtn);
+            PolBtn(g_panDc, &rb, btns[rI][cI],
+                   (rI == 0 && cI == 0) || (g_panPress && types[rI][cI] == g_panPress &&
+                                            GetTickCount() - g_panPressAt < 400), g_qfBtn);
             { PanHit& hh = g_ph[g_phN++]; hh.rc = rb; hh.type = types[rI][cI]; }
         }
         y += BW + BGAP;
@@ -3586,9 +3611,13 @@ static void PanPaint(void)
 
     {
         wchar_t note[200];
-        swprintf_s(note, 200, L"不关进程；关进程走深度扫描");
+        DWORD now = GetTickCount();
+        bool fresh = (g_panMsgAt && now - g_panMsgAt < 4000);
+        if (fresh) wcsncpy_s(note, 200, g_panMsg, _TRUNCATE);
+        else       swprintf_s(note, 200, L"不关进程；关进程走深度扫描");
         CDText(g_panDc, g_qfSmall, note, x0, B - PAD - PX(20), W - 2 * PAD, PX(20),
-               RGB(104, 112, 126), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+               fresh ? RGB(150, 210, 255) : RGB(104, 112, 126),
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
     // 圆角 + 阴影（与卡片同一套）
@@ -3652,14 +3681,23 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
     {
     case WM_TIMER:
         if (w == 7) { PanPaint(); return 0; }
+        if (w == 9) { KillTimer(h, 9); g_panPress = 0; PanPaint(); return 0; }
         return 0;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;        // 不抢焦点：第一下点就得算数，不能被"激活"吃掉
     case WM_LBUTTONDOWN:
     {
         POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
+        int hit = 0;
         for (int i = 0; i < g_phN; i++)
         {
             if (!PtInRect(&g_ph[i].rc, pt)) continue;
-            switch (g_ph[i].type)
+            hit = g_ph[i].type;
+            g_panPress = hit;
+            g_panPressAt = GetTickCount();
+            if (!g_panPressAt) g_panPressAt = 1;
+            if (hit != PN_CLOSE) SetTimer(h, 9, 420, NULL);
+            switch (hit)
             {
             case PN_CLOSE:
                 KillTimer(h, 7);
@@ -3675,16 +3713,27 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 CardShowRun();
                 DoOptimizeDeep();
                 break;
-            case PN_SON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens"); break;
-            case PN_SOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens"); break;
-            case PN_POL:  PolOpen(); break;
+            case PN_SON:
+                RunHidden(L"schtasks.exe /run /tn NotchMonSens");
+                PanToast(L"已请求启动传感器…");
+                break;
+            case PN_SOFF:
+                RunHidden(L"schtasks.exe /end /tn NotchMonSens");
+                PanToast(L"已请求停止传感器…");
+                break;
+            case PN_POL:
+                PanToast(L"打开放行名单…");
+                PolOpen();
+                break;
             case PN_LOG:
+                PanToast(L"打开日志…");
                 ShellExecuteW(NULL, L"open", L"D:\\Wu\\NotchMon\\optimize.log", NULL, L"D:\\Wu\\NotchMon", SW_SHOWNORMAL);
                 break;
             }
             PanPaint();                      // 动作之后数字要立刻跟着变
             return 0;
         }
+        UiLog("panel click %d,%d -> no hit (rects=%d)\n", (int)pt.x, (int)pt.y, g_phN);
         return 0;
     }
     case WM_RBUTTONUP:
@@ -3699,7 +3748,7 @@ static void PanOpen(void)
 {
     if (!g_pan)
     {
-        g_pan = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        g_pan = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                                 PANEL_CLS, L"NotchMonPanel", WS_POPUP,
                                 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (!g_pan) { UiLog("panel create failed\n"); return; }

@@ -1,4 +1,4 @@
-<#
+﻿<#
   restore.ps1 —— NotchMon 版本回滚 / 重放
   用法：
     restore.ps1 -Check      只核对：两套备份是否齐全、哈希是否对得上、当前装的是哪一套（不改任何文件）
@@ -28,10 +28,10 @@ $oldFiles = @(
     @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 )
 $newFiles = @(
-    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 124928; sha = 'D9F653EC4C5AF7AB2F37798D6D714A038D6872D091BBBEA0D0FF008437846352' }
-    @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '435CC063F79713F152E0EE4F093F280FA1D70683024137CE0D46BF547A3D5A4D' }
-    @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 36170; sha = '371951191AAAAC8B372F90469302C51CCDDC0C4E317F0E27F29DD90077E19DD5' }
-    @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 29649; sha = 'FC0FF1B43FF159B6952DC59CC29D9FCC80261C537A9F435594F2E3C8C071B27D' }
+    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 141824; sha = '08851B769E3CC07D8A12584316AFC29CF8C6C09B331D9BBC52D91D6735B82432' }
+    @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = 'E1C1E2E3F2C92ECEA2997E5A282419C1D51742CD94974B1300E52C6A1E2ACB51' }
+    @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 42302; sha = 'E31BC78A77DA1BC8BBFFCF9A30B4268E8B7EB383448FCD610F29A3B3691A98A3' }
+    @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 33399; sha = '5A49E3CB543D585DFB8F2DE28739F90A0669FDD87796DC4B9B47535B6937F677' }
 )
 
 function Show-Set($title, $list) {

@@ -27,10 +27,12 @@ $ErrorActionPreference = 'Continue'
 $Root      = 'D:\Wu\NotchMon'
 $LogPath   = Join-Path $Root 'optimize.log'
 $StatePath = Join-Path $Root '.optstate.json'
+$script:AvailExe = Join-Path $Root 'NotchMon.exe'   # --avail 原生取可用内存，见 FreeMB
 $COOLDOWN  = 600          # 秒；同一动作 10 分钟内不重复，保证连点两次不折腾
 
 # 排查用：目录里放一个 diag\trace_on 文件，就会把每一步写进 diag\task_trace.txt（平时不写，零负担）
 $script:traceOn = (Test-Path -LiteralPath (Join-Path $Root 'diag\trace_on'))
+$script:SwAll   = [Diagnostics.Stopwatch]::StartNew()   # 计时器从脚本第一条语句就开始跑，能看清“进脚本之前”又花了多久
 function Trace([string]$m) {
     if ($script:traceOn) {
         Add-Content -LiteralPath (Join-Path $Root 'diag\task_trace.txt') -Value ((Get-Date -Format 'HH:mm:ss.fff') + '  ' + $m) -ErrorAction SilentlyContinue
@@ -47,8 +49,19 @@ $script:notes = @()
 
 # ---------------- 基础 ----------------
 function LogLine([string]$s) {
-    $line = ('{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $s)
+    # [+Ns] = 从脚本进入算起已经过了多少秒；以后看日志就知道慢在哪一段，不用靠猜
+    $el = [int]$script:SwAll.Elapsed.TotalSeconds
+    $line = ('{0}  [+{1,4}s] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $el, $s)
     Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+}
+
+# 某一步的耗时：只在 trace 打开时写文件（平时就是一次 Test-Path，忽略不计）
+function Trace-Span([string]$name, [scriptblock]$body) {
+    if (-not $script:traceOn) { return (& $body) }
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    Trace ('> ' + $name)
+    try { return (& $body) }
+    finally { Trace ('< ' + $name + '  ' + [int]$t.Elapsed.TotalMilliseconds + ' ms') }
 }
 
 function Say([string]$s) { Write-Host $s }
@@ -90,6 +103,7 @@ function Exit-Budget([string]$stage) {
         [IO.File]::WriteAllText($rp, ($card -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
     Remove-Item -LiteralPath (Join-Path $Root 'optimize_progress.txt') -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $Root 'diag\optimize.lock') -Force -ErrorAction SilentlyContinue
     LogLine ('===== 超时退出：停在「' + $stage + '」，已 ' + $el + ' 秒 =====')
     exit 0
 }
@@ -105,7 +119,9 @@ function Test-Admin {
 # 清 standby（待机）内存：Task Manager「清空 standby 列表」同一个系统调用，只能管理员做，一次能放出 GB
 function Invoke-PurgeStandby {
     if (-not ('MemPurge' -as [type])) {
-        Add-Type -TypeDefinition @'
+        # 这段 C# 以前是每次运行都现场编译（Add-Type -TypeDefinition），实测要十几到三十几秒。
+        # 现在编译一次落成 bin\OptWin.dll，之后 Add-Type -Path 只要 0.03 秒；源码变了（哈希对不上）才重编。
+        $src = @'
 using System;
 using System.Runtime.InteropServices;
 public class MemPurge {
@@ -131,6 +147,22 @@ public class MemPurge {
     public static int Purge() { int v = 4; return NtSetSystemInformation(80, ref v, 4); }  // 80=SystemMemoryListInformation, 4=PurgeStandbyList
 }
 '@
+        $dllDir = Join-Path $Root 'bin'
+        $dll    = Join-Path $dllDir 'OptWin.dll'
+        $stamp  = Join-Path $dllDir 'OptWin.hash'
+        if (-not (Test-Path -LiteralPath $dllDir)) { New-Item -ItemType Directory -Path $dllDir -Force | Out-Null }
+        $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash(
+                    [Text.Encoding]::UTF8.GetBytes($src))).Replace('-','')
+        $fresh = $false
+        if ((Test-Path -LiteralPath $dll) -and (Test-Path -LiteralPath $stamp)) {
+            try { $fresh = ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $hash) } catch { $fresh = $false }
+        }
+        if (-not $fresh) {
+            Remove-Item -LiteralPath $dll -Force -ErrorAction SilentlyContinue
+            Add-Type -TypeDefinition $src -OutputAssembly $dll -ErrorAction Stop
+            [IO.File]::WriteAllText($stamp, $hash)
+        }
+        Add-Type -Path $dll -ErrorAction Stop
     }
     [void][MemPurge]::EnablePrivilege('SeProfileSingleProcessPrivilege')
     return [MemPurge]::Purge()
@@ -159,8 +191,9 @@ function WSOf([string]$name) {      # 同名多进程工作集（真正占着的
 }
 
 function FreeMB {
-    # .NET 直读可用物理内存（0.03 秒）。原来 Get-CimInstance Win32_OperatingSystem 一次实测 3.6 秒，
-    # 一轮里要问五六次，机器一忙就是二十多秒白等
+    # 只用 .NET 直读（第一次加载程序集约 7 秒，之后 0.03 秒）。
+    # 试过 NotchMon.exe --avail：手工跑 1.5 秒，但在计划任务里冷启动那个 exe 实测 33 秒（Defender 每次扫一遍），
+    # 一次就把 33 秒搭进去了，比 7 秒还亏，所以这里不再 spawn。
     try {
         if (-not ('Microsoft.VisualBasic.Devices.ComputerInfo' -as [type])) {
             Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
@@ -168,8 +201,10 @@ function FreeMB {
         $ci = New-Object Microsoft.VisualBasic.Devices.ComputerInfo
         return [double]($ci.AvailablePhysicalMemory / 1MB)
     } catch {
-        $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
-        if ($os) { return [double]($os.FreePhysicalMemory / 1024) }
+        try {
+            $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+            if ($os) { return [double]($os.FreePhysicalMemory / 1024) }
+        } catch {}
         return 0
     }
 }
@@ -278,6 +313,9 @@ function Test-DoubaoBusy {
 
 # ---------------- 各档动作 ----------------
 function Step-IdleNode {
+    # 先把“有没有 node”用 Get-Process 问（0.5 秒内），没有就直接返回，不去碰那两秒起步的 CIM 查询
+    $node = @(Get-Process -Name node -ErrorAction SilentlyContinue)
+    if ($node.Count -eq 0) { Add-Note 'node' '当前没有 node 进程'; return }
     if (Test-DoubaoBusy) {
         Add-Note 'node' '豆包最近 5 秒 CPU 超过 5%，判为正在生成回复 —— 跳过所有 node 动作'
         return
@@ -315,11 +353,15 @@ function Wait-Audiodg {          # 等 audiodg 被音频流重建后再读数，
 }
 
 function Step-Audio {
+    Trace 'audio: 取 PM 开始'
     $pm = PMOf 'audiodg'
+    Trace ('audio: PM=' + $pm)
     if ($pm -le 0) { Add-Note 'audio' 'audiodg 未运行，跳过'; return }
     $mb = MBOf $pm
     if ($mb -le 150) { Add-Note 'audio' ('audiodg 私有内存 ' + $mb + ' MB，未超 150MB，跳过'); return }
+    Trace 'audio: 读状态'
     $st = Get-State
+    Trace 'audio: 状态读完'
     if ($st -and $st.audio_futile) {
         Add-Note 'audio' ('audiodg 占 ' + $mb + ' MB；上次重启 AudioSrv 后并没有下降（' + $st.audio_futile + ' MB），说明这是音频流的正常占用，不再尝试（想再试一次就删掉 .optstate.json 里的 audio_futile）')
         return
@@ -504,13 +546,36 @@ if ($ServiceStep -ne '') {
 $Mode = 'Safe'
 if ($Full) { $Mode = 'Full' } elseif ($Aggressive) { $Mode = 'Aggressive' }
 
+# ---------------- 单实例闸门 ----------------
+# 以前连点两次 / 前一轮还没退就再点，会叠出多个实例：卡片被几个倒计时抢着写，日志也互相穿插。
+# 这里在门口拦住：锁文件里记着 pid 和启动时间，那个 pid 还活着就直接退出，一次也不动手。
+$lockPath = Join-Path $Root 'diag\optimize.lock'
+$lockPid  = 0
+if (Test-Path -LiteralPath $lockPath) {
+    try {
+        $lk = (Get-Content -LiteralPath $lockPath -Raw).Trim() -split '\|'
+        if ($lk.Count -ge 1) { $lockPid = [int]$lk[0] }
+    } catch {}
+}
+if ($lockPid -gt 0 -and $lockPid -ne $PID) {
+    $alive = $null -ne (Get-Process -Id $lockPid -ErrorAction SilentlyContinue)
+    if ($alive) {
+        LogLine ('===== 跳过：上一轮还在跑（pid=' + $lockPid + '），本次不重复动手 =====')
+        exit 9
+    }
+}
+try {
+    if (-not (Test-Path -LiteralPath (Split-Path $lockPath))) { New-Item -ItemType Directory -Path (Split-Path $lockPath) -Force | Out-Null }
+    [IO.File]::WriteAllText($lockPath, ([string]$PID + '|' + (Get-Date).ToString('s')))
+} catch {}
+
 Say ''
 Say ('== NotchMon 一键优化 == 档位：' + $Mode + '   管理员：' + $isAdmin)
 Say ('   可用内存（前）：' + (FreeGB) + ' GB')
 LogLine ('===== 开始 mode=' + $Mode + ' admin=' + $isAdmin + ' =====')
 WriteProg '准备中'
 
-$freeBefore = FreeGB
+$freeBefore = Trace-Span 'avail-before' { FreeGB }
 
 if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
     $wsh = New-Object -ComObject WScript.Shell
@@ -518,30 +583,63 @@ if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
     if ($ask -ne 6) { Say '   已取消（未做任何改动）'; LogLine '用户取消于确认框'; exit 4 }
 }
 
-# 第一档
-Step-IdleNode
-Step-Audio
-Step-WinShun
-Step-Altair
-
-# 第二档
-if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
-    Step-Explorer
-    Step-Ime
+# ---------------- 先救急：内存一紧，第一件事就是清待机列表 ----------------
+# 原来这个动作排在“逐进程审计”后面：可用只剩 0.1 GB 时，光是审一遍进程就要一两分钟，
+# 机器在疯狂换页，人等到超时。现在把它提到最前面，并且清完只要够用就收工。
+$purgeRes = $null
+$skipAudit = $false
+$isAdmin = Test-Admin
+$free0MB = [double](FreeMB)
+if ($isAdmin -and -not $NoPurge -and $free0MB -lt 1536) {
+    try {
+        WriteProg '清待机'
+        $pb = [double](FreeMB)
+        Trace 'standby(救急): 开始调用'
+        $st = Invoke-PurgeStandby
+        Trace ('standby(救急): 返回 0x' + ('{0:X8}' -f $st))
+        Start-Sleep -Milliseconds 900
+        $pa = [double](FreeMB)
+        if ($st -eq 0) {
+            $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; GainMB = [int]($pa - $pb); Status = 0 }
+            LogLine ('standby | 救急清空待机列表：可用 ' + [math]::Round($pb/1024,2) + ' GB -> ' + [math]::Round($pa/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f [int]($pa - $pb)) + ' MB）')
+            if ($pa -ge 2560) {
+                $skipAudit = $true
+                LogLine ('===== 已经够用（可用 ' + [math]::Round($pa/1024,2) + ' GB），跳过逐进程审计，收工 =====')
+            }
+        } else {
+            LogLine ('standby | 调用失败 0x' + ('{0:X8}' -f $st) + '（令牌里没有 SeProfileSingleProcessPrivilege，或系统拒绝）')
+        }
+    } catch {
+        LogLine ('standby | 出错 ' + $_.Exception.Message + '（不影响后面的步骤）')
+    }
+} elseif (-not $isAdmin) {
+    LogLine 'standby | 当前不是管理员，跳过清待机列表（跑一次 setup-optimize-task.ps1 装任务后，每次点击都是最高权限）'
 }
 
-# 第三档：只统计
-if ($Mode -eq 'Full') { Step-ReportOnly }
+# 第一档（每一步都计时，日志里能直接看到哪一步在吃时间）
+if (-not $skipAudit) {
+    Trace-Span 'step-idle-node' { Step-IdleNode }
+    Trace-Span 'step-audio'     { Step-Audio }
+    Trace-Span 'step-winshun'   { Step-WinShun }
+    Trace-Span 'step-altair'    { Step-Altair }
 
-Step-Resettle
-Exit-Budget '常规步骤'
+    # 第二档
+    if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
+        Trace-Span 'step-explorer' { Step-Explorer }
+        Trace-Span 'step-ime'      { Step-Ime }
+    }
+
+    # 第三档：只统计
+    if ($Mode -eq 'Full') { Trace-Span 'step-report' { Step-ReportOnly } }
+
+    Trace-Span 'step-resettle' { Step-Resettle }
+    Exit-Budget '常规步骤'
+}
 
 # ---------------- 清 standby（待机列表） ----------------
-# 和任务管理器「清空 standby 列表」是同一个系统调用；差额通常是 GB 级，但必须管理员身份。
-# 界面双击 → schtasks 跑 NotchMonOptimize（Highest）时天然就是管理员，所以“点一次 UAC 装任务”之后每次点都能用上。
-$purgeRes = $null
+# 上面“先救急”那一段已经做过；这里是给“内存不紧、没走救急”的情况补一次（阈值不同：这里不带条件）。
 $isAdmin = Test-Admin
-if ($isAdmin -and -not $NoPurge) {
+if (-not $purgeRes -and $isAdmin -and -not $NoPurge -and -not $skipAudit) {
     try {
         $pb = [double](FreeMB)
         Trace 'standby: 开始调用'
@@ -558,8 +656,6 @@ if ($isAdmin -and -not $NoPurge) {
     } catch {
         LogLine ('standby | 出错 ' + $_.Exception.Message + '（不影响后面的空闲扫描）')
     }
-} elseif (-not $isAdmin) {
-    LogLine 'standby | 当前不是管理员，跳过清待机列表（跑一次 setup-optimize-task.ps1 装任务后，每次点击都是最高权限）'
 }
 
 Exit-Budget '清 standby'
@@ -568,7 +664,7 @@ Exit-Budget '清 standby'
 # 逻辑：先静观 ObserveSec 秒（默认 90，可 10–180），按“这几十秒里动没动”分级，
 # 然后对真闲的收工作集（便宜、可逆），对“完全没有窗口”的真闲者才关进程。
 $idleRes = $null
-if ($Idle) {
+if ($Idle -and -not $skipAudit) {
     WriteProg '加载模块'
     Exit-Budget '加载模块'
     $idleMod = Join-Path $Root 'IdleScan.ps1'
@@ -605,6 +701,10 @@ if ($idleRes) {
     $msg = '当前可用 ' + $freeNow + ' GB（空闲扫描起点 ' + [math]::Round($idleRes.BeforeMB/1024,2) + ' GB）'
     if ($reclaimed -gt 0) { $msg += '（常规步骤另回收 ' + [math]::Round($reclaimed, 0) + ' MB）' }
     $msg += "`r`n"
+} elseif ($skipAudit) {
+    $msg = '内存已经够用：当前可用 ' + $freeNow + ' GB'
+    if ($purgeRes) { $msg += '（清待机 ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB）' }
+    $msg += "`r`n这轮只做救急，没再去逐个审进程（省下那一两分钟）。`r`n"
 } else {
     $msg = '共回收 ' + [math]::Round($reclaimed, 0) + ' MB，当前可用 ' + $freeNow + ' GB' + "`r`n"
 }
@@ -753,6 +853,7 @@ if ($uiOn) {
 }
 
 Remove-Item -LiteralPath (Join-Path $Root 'optimize_progress.txt') -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $Root 'diag\optimize.lock') -Force -ErrorAction SilentlyContinue
 
 if (-not $cardShown) {
     $wsh2 = New-Object -ComObject WScript.Shell

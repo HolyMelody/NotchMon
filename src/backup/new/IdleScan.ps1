@@ -184,8 +184,12 @@ function Idle-PolicyHit([string]$name, [string]$path) {
     return $false
 }
 
-function Idle-IsWhite([string]$name, [string]$cmd) {    if (-not $name) { return $true }
+function Idle-IsWhite([string]$name, [string]$cmd) {
+    if (-not $name) { return $true }
+    # 原生快照给的名字带 .exe（Doubao.exe），这里必须剥掉再比对 ——
+    # 不然整张白名单形同虚设，上一轮就是这么把 Doubao 自己当成“无窗口真闲”给关掉的。
     $n = $name.ToLower()
+    if ($n.EndsWith('.exe')) { $n = $n.Substring(0, $n.Length - 4) }
     foreach ($w in $IdleWhite) { if ($n -eq $w) { return $true } }   # 只认全名，别用子串：'idle' 会误伤 idleblob 这类
     if ($cmd -and $cmd -match '(?i)(\bsetup\b|install|msiexec|uninstall|update|/patch)') { return $true }
     return $false
@@ -339,10 +343,13 @@ function Invoke-IdleScan {
         } catch { $hist = @{}; $histTicks = 0 }
     }
     $quick = ($histTicks -ge 6 -and $hist.Count -gt 0)
-    $half = ($histTicks -ge 3 -and $hist.Count -gt 0)
+    # 只要有 1 档历史（≈10 秒前的现场），就值得用 20 秒补证；一档都没有才走现场观察，而且最多 30 秒。
+    # 以前这里会退回 90 秒甚至 180 秒，是“点一下要等三五分钟”的主要来源之一。
+    $half = ($histTicks -ge 1 -and $hist.Count -gt 0)
     if ($ObserveSec -lt 4) { $ObserveSec = 4 }
     if ($quick -and $ObserveSec -gt 6) { $ObserveSec = 6 }
     elseif ($half -and $ObserveSec -gt 20) { $ObserveSec = 20; $quick = $true }
+    elseif ($ObserveSec -gt 30) { $ObserveSec = 30 }
     if ($quick -and $histTicks -lt 6) {
         & $logf ('证据：常驻采样 ' + $histTicks + ' 档（≈' + ($histTicks * 10) + ' 秒，' + $histAge + ' 秒前刚更新，' + $hist.Count + ' 个进程）→ 现场补 ' + $ObserveSec + ' 秒确认')
     }
@@ -353,6 +360,40 @@ function Invoke-IdleScan {
         & $logf ('证据不足（历史 ' + $histTicks + ' 档、' + $histAge + ' 秒前）→ 退回 ' + $ObserveSec + ' 秒现场观察')
     }
 
+    # ---------------- 历史直判（首选路径） ----------------
+    # 界面每 10 秒已把 138 个进程的驻留/年龄/CPU/IO/窗口数写进 idle_hist.txt。
+    # 直接拿这 120 秒的实测当证据：不 spawn 快照、不查 CIM、不空等 —— 整段从几分钟压到 0.1 秒。
+    # 只有界面没跑 / 文件太旧（>30 秒）才退回下面的现场观察。
+    $histDirect = ($histTicks -ge 3 -and $hist.Count -gt 0)
+    $obsReal = 0
+    $swPhase = [Diagnostics.Stopwatch]::StartNew()
+    $cmdMap = @{}
+    if ($histDirect) {
+        & $logf ('证据：常驻采样 ' + $histTicks + ' 档（≈' + ($histTicks * 10) + ' 秒，' + $histAge + ' 秒前刚更新，' + $hist.Count + ' 个进程）→ 直接判定，不再现场观察')
+        $avail0 = Idle-AvailMB
+        Idle-Prog '判定中'
+        $base = @{ Procs = @{}; FgPid = 0 }
+        $agg = @{}
+        foreach ($k in @($hist.Keys)) {
+            $h = $hist[$k]
+            $tk = 1
+            if ($h.Cov -gt 0) { $tk = $h.Cov }
+            $base.Procs[[int]$k] = [pscustomobject]@{
+                Pid = [int]$k; Name = $h.Name
+                WS = [int64]($h.WS * 1MB); PM = [int64]($h.WS * 1MB); CPU = 0.0; IO = [int64](-1)
+                Start = (Get-Date).AddSeconds(-$h.Age); Wins = [int]$h.Wins; Minim = [int]$h.Minim
+            }
+            # 折算成和“现场观察”同口径的增量：zeros = 一个档都没动，dC/dI = 整段累计
+            $agg[[int]$k] = [pscustomobject]@{
+                n = $tk; zeros = ($tk - [int]$h.Act)
+                dC = ([double]$h.DCpu * $tk / 1000.0); dI = [int64]($h.DIoKB * $tk * 1024)
+            }
+        }
+        $hist = @{}          # 活动性已经折进 agg，别再拿旧表二次否决
+        $obsReal = $histTicks * 10
+    }
+
+    if (-not $histDirect) {
     $avail0 = Idle-AvailMB
     & $logf ('观察 ' + $ObserveSec + ' 秒…（起点可用 ' + [math]::Round($avail0/1024,2) + ' GB）')
     Idle-Prog '静观中'
@@ -367,8 +408,13 @@ function Invoke-IdleScan {
         }
     } catch {}
     $agg = @{}
+    $swPhase = [Diagnostics.Stopwatch]::StartNew()
     $deadline = (Get-Date).AddSeconds($ObserveSec)   # 按墙钟算：说 90 秒就 90 秒，不被采样开销拖长
-    while ((Get-Date) -lt $deadline) {
+    $iter = 0
+    $iterMax = [int]([math]::Max(1, [math]::Floor($ObserveSec / 5)))
+    if ($ObserveSec -le 10) { $iterMax = 1 }         # 短观察只要“前后两次快照”，多跑一轮就是白等一次快照的时间
+    while ((Get-Date) -lt $deadline -and $iter -lt $iterMax) {
+        $iter++
         Idle-Prog '静观中'          # 观察期间每轮摸一次进度文件：卡片就不会把“正在等”误判成“卡住了”
         $left = [math]::Min(5, [math]::Max(1, ($deadline - (Get-Date)).TotalSeconds))
         Start-Sleep -Milliseconds ([int]([math]::Min(5, $left) * 1000))
@@ -388,8 +434,11 @@ function Invoke-IdleScan {
         }
         $base = $cur
     }
+    }
 
     # 用最后一次快照的现状（内存/窗口/名字）来出清单
+    if (-not $histDirect) { $obsReal = [int]$swPhase.Elapsed.TotalSeconds }   # “说 6 秒、实际多久”直接写进日志，不用再猜
+    $swPhase.Restart()
     $fgPid = $base.FgPid
     $A1 = @(); $A1g = @(); $A2 = @(); $B = @(); $C = 0; $CAct = 0; $CSkip = 0; $CPol = 0
     foreach ($p in $base.Procs.Values) {
@@ -420,7 +469,9 @@ function Invoke-IdleScan {
 
         # 连“收工作集”都不该碰的：收了立刻长回去，或收了会卡（WSL 换页/杀毒重扫/豆包正在说话）
         $trimBlock = $false
-        foreach ($w in $IdleTrimBlock) { if ($p.Name.ToLower() -eq $w) { $trimBlock = $true; break } }
+        $nm = $p.Name.ToLower()
+        if ($nm.EndsWith('.exe')) { $nm = $nm.Substring(0, $nm.Length - 4) }
+        foreach ($w in $IdleTrimBlock) { if ($nm -eq $w) { $trimBlock = $true; break } }
         if ($trimBlock) { $CSkip++; $C++; continue }
 
         $rec = [pscustomobject]@{
@@ -448,7 +499,7 @@ function Invoke-IdleScan {
     $sum2r = [int](($A2rep | Measure-Object WS -Sum).Sum)
     $expNote = ''
     if ($script:PolExpired -gt 0) { $expNote = '（另有过期失效 ' + $script:PolExpired + ' 条）' }
-    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 收页 ' + $A2rep.Count + ' 个（驻留 ' + $sum2r + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个' + $expNote + ' · 其余 ' + $C)
+    & $logf ('评估完成：A1 强关 ' + $A1.Count + ' 个（驻留 ' + $sum1 + ' MB）· A1g 请求关闭 ' + $A1g.Count + ' 个（驻留 ' + [int](($A1g | Measure-Object WS -Sum).Sum) + ' MB）· A2 收页 ' + $A2rep.Count + ' 个（驻留 ' + $sum2r + ' MB）· B 待定 ' + $B.Count + ' 个 · 放行名单跳过 ' + $CPol + ' 个' + $expNote + ' · 其余 ' + $C + '（观察 ' + $obsReal + ' 秒 / 评估 ' + [int]$swPhase.Elapsed.TotalSeconds + ' 秒）')
     foreach ($x in ($A1 | Sort-Object WS -Descending | Select-Object -First 8)) {
         & $logf ('  [A1] ' + $x.Name + ' pid=' + $x.Pid + ' 驻留 ' + $x.WS + ' MB ΔCPU ' + $x.DCpu + 's ΔIO ' + $x.DIoKB + ' KB 跑了 ' + $x.AgeMin + ' 分')
     }
@@ -487,11 +538,23 @@ function Invoke-IdleScan {
             Start-Sleep -Milliseconds 300
         }
     }
+    # 历史直判时，pid 可能已经被系统复用给别的程序（10–70 秒的空档里不是没可能）。
+    # 动手前逐个核对“这个名字还在不在”，名字不对就整条丢掉，绝不错杀。
+    $guard = {
+        param($x)
+        $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
+        if (-not $p) { return $null }
+        $a = $p.ProcessName.ToLower(); $b = ([string]$x.Name).ToLower()
+        if ($b.EndsWith('.exe')) { $b = $b.Substring(0, $b.Length - 4) }
+        if ($a -ne $b) { return $null }
+        return $p
+    }
+
     # 1) 有窗口但真闲的：只发 WM_CLOSE 请它自己退，等 3 秒；弹了保存/确认框就不强来
     $closed = 0; $closeFail = 0
     $closedList = @()
     foreach ($x in $A1g) {
-        $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
+        $p = & $guard $x
         if (-not $p) { continue }
         $xp2 = ''; try { $xp2 = [string]$p.Path } catch {}      # 路径要在关之前记，关完对象就失效了
         try {
@@ -511,7 +574,7 @@ function Invoke-IdleScan {
     }
     # 2) 完全没有窗口的：直接关（没有未保存状态可丢）
     foreach ($x in $A1) {
-        $p = Get-Process -Id $x.Pid -ErrorAction SilentlyContinue
+        $p = & $guard $x
         if (-not $p) { continue }
         $xp2 = ''; try { $xp2 = [string]$p.Path } catch {}
         try {
@@ -528,10 +591,13 @@ function Invoke-IdleScan {
 
     $avail1 = Idle-AvailMB
     Idle-Prog '复核中'
-    Start-Sleep -Seconds 15
+    # 什么都没动的时候没必要再等 15 秒；动过才等它回稳
+    $recheck = 3
+    if (($trimmed + $closed) -gt 0) { $recheck = 15 }
+    Start-Sleep -Seconds $recheck
     $avail2 = Idle-AvailMB
     & $logf ('动手：收工作集 ' + $trimmed + ' 个（尝试 ' + $trimTry + ' 个）· 关进程 ' + $closed + ' 个 · 请求了没退 ' + $closeFail + ' 个')
-    & $logf ('可用：' + [math]::Round($avail0/1024,2) + ' GB → ' + [math]::Round($avail1/1024,2) + ' GB（+15 秒复核 ' + [math]::Round($avail2/1024,2) + ' GB）')
+    & $logf ('可用：' + [math]::Round($avail0/1024,2) + ' GB → ' + [math]::Round($avail1/1024,2) + ' GB（+' + $recheck + ' 秒复核 ' + [math]::Round($avail2/1024,2) + ' GB）')
     & $say ('收工作集 ' + $trimmed + ' 个、关 ' + $closed + ' 个（请求未退 ' + $closeFail + ' 个）；可用 ' + [math]::Round($avail0/1024,2) + ' → ' + [math]::Round($avail2/1024,2) + ' GB')
 
     return [pscustomobject]@{

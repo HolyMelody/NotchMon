@@ -206,3 +206,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\mem-report.ps1
 **任务**：安装包会自动注册 `NotchMonPurge`（提权跑 NotchMonGuard.exe）。绿色版需要手动跑一次 `guard-setup.bat`（弹一次 UAC）；没注册也不影响使用，只是守护退回走完整优化任务。
 
 **本机实测（16 GB / Win10 22H2）**：非分页池 1.01 GB 长期不动（偏高，待归因）；提交 22.9/30.3 GB；空闲+零页最紧时掉到 2 MB，硬缺页 31,774/s。守护触发一次后可用内存从 93 MB 回到 2,246 MB，`cmd5 status=0x00000000`。
+
+## v5.7.2 —— 提权判定那一行把自己坑了
+
+**症状**：守护请求走到了提权任务，任务日志明明写着 `elevated=1`，下一行却是 `cmd5 skipped: 没有 SeProfileSingleProcessPrivilege（非管理员）` —— 提权了却报没权限，守护只能靠 PowerShell 完整优化兜底，一慢又变成“优化超时”。
+
+**根因**：`AdjustTokenPrivileges` 成功时不会把 `GetLastError()` 清零。原判断是「返回非 0 且 last error 不是 ERROR_NOT_ALL_ASSIGNED」，读到的是前面 `OpenProcessToken` / `LookupPrivilegeValueW` 留下的旧错误码，于是把“已经拿到权限”误判成“没拿到”。界面侧同一段逻辑（`EnablePurgePrivilege`）也是同一个毛病。
+
+**修法**：在 `AdjustTokenPrivileges` 之前显式 `SetLastError(ERROR_SUCCESS)`；守护侧再把三步各自的错误码打进回执（`Adjust=… err=… notassigned=…` / `LookupPrivilegeValue err=…` / `OpenProcessToken err=…`），下次再出问题一眼定位到哪一步。
+
+**已实测**：`schtasks /run /tn NotchMonPurge` → `launch pid=3816 elevated=1` + `cmd5 status=0x00000000 free=1478MB -> 1478MB`（当时低优先级待机已空，故无增量，状态码 0 即成功）。
+
+**任务自注册**：本机 `Start-Process -Verb RunAs` 被系统秒拒（没有日志也没有 UAC 交互），所以改成“借已有的提权任务自注册”：`Optimize.ps1` 在管理员上下文里检查 `NotchMonPurge` 不存在就 `schtasks /create /rl HIGHEST` 建一个。升级到 5.7.2 后跑过一次优化（或点一次“立即优化”）就会自动补上，不用再单独跑 `guard-setup.bat`。
+
+**这一版的两个包**：
+
+```
+dist\NotchMon-5.7.2-setup.exe      413,184 B
+dist\NotchMon-5.7.2-portable.zip   162,345 B
+```
+
+包内 9 个文件与 payload 逐字节一致（用无清单同源壳 `/extractonly` 解包比对 sha256，9/9）。

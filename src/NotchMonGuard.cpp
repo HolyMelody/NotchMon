@@ -1,4 +1,4 @@
-// NotchMonGuard —— 极轻量的“提权清理器”，只做一件事：
+﻿// NotchMonGuard —— 极轻量的“提权清理器”，只做一件事：
 //   NtSetSystemInformation(SystemMemoryListInformation=80, cmd 5) 清“低优先级待机”
 // 为什么单独做一个 exe：内存只剩几 MB 时，PowerShell 已经起不来了（托管运行时加载要几十 MB），
 // 而它才是该来救场的东西。这个是原生程序，冷启动 30 ms、常驻 0（跑完就退）。
@@ -19,20 +19,34 @@ static void InitDir(void)
     wcsncpy_s(g_dir, 520, exe, _TRUNCATE);
 }
 
+static wchar_t g_privMsg[200] = L"";
+
 static bool EnablePriv(void)
 {
     HANDLE tok = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok))
+    {
+        swprintf_s(g_privMsg, 200, L"OpenProcessToken err=%lu", GetLastError());
+        return false;
+    }
     LUID luid; ZeroMemory(&luid, sizeof(luid));
     bool ok = false;
+    SetLastError(0);
     if (LookupPrivilegeValueW(NULL, L"SeProfileSingleProcessPrivilege", &luid))
     {
         TOKEN_PRIVILEGES tp; ZeroMemory(&tp, sizeof(tp));
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        ok = AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL) == ERROR_SUCCESS &&
-             GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+        SetLastError(ERROR_SUCCESS);
+        BOOL r = AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL);
+        DWORD e = GetLastError();
+        ok = (r != FALSE) && (e != ERROR_NOT_ALL_ASSIGNED);
+        swprintf_s(g_privMsg, 200, L"Adjust=%d err=%lu notassigned=%d", (int)r, e, e == ERROR_NOT_ALL_ASSIGNED ? 1 : 0);
+    }
+    else
+    {
+        swprintf_s(g_privMsg, 200, L"LookupPrivilegeValue err=%lu", GetLastError());
     }
     CloseHandle(tok);
     return ok;
@@ -70,9 +84,22 @@ static unsigned long long FreeZeroMB(void)
     return 0;
 }
 
+static bool IsElevated(void)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+    TOKEN_ELEVATION te; ZeroMemory(&te, sizeof(te));
+    DWORD sz = 0;
+    bool elev = GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &sz) && te.TokenIsElevated;
+    CloseHandle(tok);
+    return elev;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     InitDir();
+    // 第一行先落一个“我起来了”，任务到底有没有拉起本程序、是不是提权，一眼就能分辨
+    AppendAck(L"launch pid=%lu elevated=%d", GetCurrentProcessId(), (int)IsElevated());
     // 清理前先记一次“可用物理内存”，够判断救没救回来；PDH 在这种极端状态下可能起不来，故不用
     MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
@@ -89,7 +116,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
     GlobalMemoryStatusEx(&ms);
     unsigned long long freeAfterMB = ms.ullAvailPhys / (1024ull * 1024);
 
-    if (!priv)      AppendAck(L"cmd5 skipped: 没有 SeProfileSingleProcessPrivilege（非管理员）");
+    if (!priv)      AppendAck(L"cmd5 skipped: %ls", g_privMsg);
     else if (!fn)   AppendAck(L"cmd5 failed: 取不到 NtSetSystemInformation");
     else            AppendAck(L"cmd5 status=0x%08X  free=%lluMB -> %lluMB", (unsigned)st, freeBeforeMB, freeAfterMB);
 

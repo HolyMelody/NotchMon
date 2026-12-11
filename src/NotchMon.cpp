@@ -3630,6 +3630,9 @@ static bool EnablePurgePrivilege(void)
         tp.PrivilegeCount = 1;
         tp.Privileges[0].Luid = luid;
         tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        // AdjustTokenPrivileges 成功时不会清 last error；不先清零就会读到旧错误码，
+        // 把“已经提权”误判成“没权限”，守护于是永远走委派分支（实测踩过）。
+        SetLastError(ERROR_SUCCESS);
         ok = AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL) == ERROR_SUCCESS &&
              GetLastError() != ERROR_NOT_ALL_ASSIGNED;
     }

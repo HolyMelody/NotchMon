@@ -140,6 +140,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     LogOpen();
     Log("=== NotchMonSens start ===");
 
+    // 单实例闸门：以前在文件管理器里多点两下就多出两个常驻，共享内存互相覆盖、温度乱跳。
+    // 第二个实例发现自己不是第一个，就直接写一行日志退出（绝不碰共享内存）。
+    HANDLE once = CreateMutexW(NULL, FALSE, L"Local\\NotchMonSens_v1_once");
+    if (once && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        Log("another NotchMonSens is already running, this instance exits (pid=%lu)", GetCurrentProcessId());
+        CloseHandle(once);
+        return 0;
+    }
+
     // 共享内存先建，UI 立刻能看到“等待”状态
     HANDLE map = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(SensData), SENS_MAP_NAME);
     if (!map) { Log("CreateFileMapping failed %lu", GetLastError()); return 1; }

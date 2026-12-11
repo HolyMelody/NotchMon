@@ -23,3 +23,6 @@ idle_hist.txt
 # 空闲扫描的 C# 程序集缓存（首次用时自动重建，不入库）
 bin/
 optimize_progress.txt
+
+# 改前备份（本地留档，不进仓库）
+*.bak-v*

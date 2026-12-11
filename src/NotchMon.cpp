@@ -3234,6 +3234,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         {
             FILE* f = _wfopen(L"D:\\Wu\\NotchMon\\diag\\ui.log", L"a, ccs=UTF-8");
             if (f) { fwprintf(f, L"second instance blocked, exiting\n"); fclose(f); }
+            // 双击第二下不再是“毫无反应”：把已经在跑的那只条子提到最前并闪一下，
+            // 让人一眼看出“它开着”，而不是以为程序坏了。
+            HWND bar = FindWindowW(CLS_NOTE, NULL);
+            if (bar)
+            {
+                ShowWindow(bar, SW_SHOW);
+                SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+                SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                FLASHWINFO fi; ZeroMemory(&fi, sizeof(fi));
+                fi.cbSize = sizeof(fi); fi.hwnd = bar;
+                fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG; fi.uCount = 3;
+                FlashWindowEx(&fi);
+            }
             return 0;
         }
     }

@@ -1,4 +1,4 @@
-1 24 "installer.manifest"
+﻿1 24 "installer.manifest"
 101 RCDATA "..\\dist\\payload\\NotchMon.exe"
 102 RCDATA "..\\dist\\payload\\NotchMonSens.exe"
 103 RCDATA "..\\dist\\payload\\Optimize.ps1"
@@ -6,3 +6,5 @@
 105 RCDATA "..\\dist\\payload\\README.md"
 106 RCDATA "..\\dist\\payload\\tools\\setup-ui-task.ps1"
 107 RCDATA "..\\dist\\payload\\setup-optimize-task.ps1"
+108 RCDATA "..\\dist\\payload\\NotchMonGuard.exe"
+109 RCDATA "..\\dist\\payload\\tools\\setup-guard-task.ps1"

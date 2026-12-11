@@ -145,6 +145,8 @@ public class MemPurge {
         return Marshal.GetLastWin32Error() == 0;                        // 1223 = 没这个特权
     }
     public static int Purge() { int v = 4; return NtSetSystemInformation(80, ref v, 4); }  // 80=SystemMemoryListInformation, 4=PurgeStandbyList
+    // 5 = 只清“低优先级”待机：热缓存（高优先级，SysMain 预读的那批）留着，掉的只是迟早要丢的冷页
+    public static int PurgeLow() { int v = 5; return NtSetSystemInformation(80, ref v, 4); }
 }
 '@
         $dllDir = Join-Path $Root 'bin'
@@ -168,9 +170,19 @@ public class MemPurge {
     return [MemPurge]::Purge()
 }
 
+# 守护专用：只清低优先级待机（命令 5），不动热缓存，也不做任何进程动作 —— 全程 0.2 秒量级
+function Invoke-PurgeLow {
+    if (-not ('MemPurge' -as [type])) {
+        $dll = Join-Path $Root 'bin\OptWin.dll'
+        if (Test-Path -LiteralPath $dll) { Add-Type -Path $dll -ErrorAction Stop }
+        else { return -1 }
+    }
+    [void][MemPurge]::EnablePrivilege('SeProfileSingleProcessPrivilege')
+    return [MemPurge]::PurgeLow()
+}
 
-function MBOf($bytes) {
-    if (-not $bytes) { return 0.0 }
+
+function MBOf($bytes) {    if (-not $bytes) { return 0.0 }
     return [math]::Round(([double]$bytes / 1MB), 1)
 }
 
@@ -546,6 +558,26 @@ if ($ServiceStep -ne '') {
 $Mode = 'Safe'
 if ($Full) { $Mode = 'Full' } elseif ($Aggressive) { $Mode = 'Aggressive' }
 
+# ---------------- 守护快速通道（必须排在单实例闸门之前） ----------------
+# 界面进程没有管理员令牌，清不了待机；它只写一个请求文件再触发本任务。
+# 这里看到请求就只做“清低优先级待机”一件事，0.2 秒收工，绝不跑后面的审计/闲扫。
+# 也不受 optimize.lock 影响：上一轮优化还在跑时，守护照样能干活（两者动作不冲突）。
+$guardReq = Join-Path $Root 'diag\guard_request.flag'
+if ((Test-Path -LiteralPath $guardReq) -and $ServiceStep -eq '') {
+    $reqAge = ((Get-Date) - (Get-Item -LiteralPath $guardReq).LastWriteTime).TotalSeconds
+    if ($reqAge -le 120) {
+        $st = Invoke-PurgeLow
+        $ackPath = Join-Path $Root 'diag\guard_ack.log'
+        $line = ((Get-Date -Format 'HH:mm:ss') + '  cmd5 status=0x' + ('{0:X8}' -f [int]$st) + '  free=' + [math]::Round(([double](FreeMB)), 0) + 'MB  reqAge=' + [int]$reqAge + 's')
+        Add-Content -LiteralPath $ackPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+        LogLine ('guard | 低优先级待机清理：' + $line)
+        Remove-Item -LiteralPath $guardReq -Force -ErrorAction SilentlyContinue
+        exit 0
+    }
+    # 过期请求（比如当时正有一轮优化在跑没接上）：直接丢掉，别让下一次真实优化误走快速通道
+    Remove-Item -LiteralPath $guardReq -Force -ErrorAction SilentlyContinue
+}
+
 # ---------------- 单实例闸门 ----------------
 # 以前连点两次 / 前一轮还没退就再点，会叠出多个实例：卡片被几个倒计时抢着写，日志也互相穿插。
 # 这里在门口拦住：锁文件里记着 pid 和启动时间，那个 pid 还活着就直接退出，一次也不动手。
@@ -558,11 +590,16 @@ if (Test-Path -LiteralPath $lockPath) {
     } catch {}
 }
 if ($lockPid -gt 0 -and $lockPid -ne $PID) {
-    $alive = $null -ne (Get-Process -Id $lockPid -ErrorAction SilentlyContinue)
+    # 只有“锁里的 pid 是活着的 powershell”才算真的上一轮在跑；被杀掉的残留锁自动清掉，
+    # 否则一次强杀就会让后面每次都被“上一轮还在跑”挡住（实测踩过）。
+    $lp = Get-Process -Id $lockPid -ErrorAction SilentlyContinue
+    $alive = ($null -ne $lp) -and ($lp.ProcessName -match 'powershell|pwsh')
     if ($alive) {
         LogLine ('===== 跳过：上一轮还在跑（pid=' + $lockPid + '），本次不重复动手 =====')
         exit 9
     }
+    LogLine ('===== 清掉残留锁（pid=' + $lockPid + ' 已经不在了）=====')
+    Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
 }
 try {
     if (-not (Test-Path -LiteralPath (Split-Path $lockPath))) { New-Item -ItemType Directory -Path (Split-Path $lockPath) -Force | Out-Null }
@@ -575,8 +612,8 @@ Say ('   可用内存（前）：' + (FreeGB) + ' GB')
 LogLine ('===== 开始 mode=' + $Mode + ' admin=' + $isAdmin + ' =====')
 WriteProg '准备中'
 
-$freeBefore = Trace-Span 'avail-before' { FreeGB }
 
+$freeBefore = Trace-Span 'avail-before' { FreeGB }
 if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
     $wsh = New-Object -ComObject WScript.Shell
     $ask = $wsh.Popup("将执行会打断手头动作的步骤：`r`n`r`n1) 重启 explorer.exe —— 关闭所有资源管理器窗口，正在复制/移动的文件会中断`r`n2) 结束 ImeService —— 输入法闪一下，正在打但没上屏的字会丢`r`n`r`n继续吗？", 0, '确认（' + $Mode + '）', 4 + 48)
@@ -589,6 +626,19 @@ if ($Mode -eq 'Aggressive' -or $Mode -eq 'Full') {
 $purgeRes = $null
 $skipAudit = $false
 $isAdmin = Test-Admin
+
+# 顺手把“守护清理”任务建出来（本进程是提权跑的，不需要再弹 UAC）。
+# 它指向原生的 NotchMonGuard.exe：内存极紧时 PowerShell 自己都起不来，只有原生程序还能救场。
+function Ensure-GuardTask {
+    $g = Join-Path $Root 'NotchMonGuard.exe'
+    if (-not (Test-Path -LiteralPath $g)) { return }
+    $q = schtasks /query /tn NotchMonPurge 2>$null
+    if ($LASTEXITCODE -eq 0) { return }
+    $who = "$env:USERDOMAIN\$env:USERNAME"
+    schtasks /create /tn NotchMonPurge /tr ('"' + $g + '"') /sc ONCE /st 00:00 /ru $who /rl HIGHEST /f 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { LogLine 'guard | 已注册计划任务 NotchMonPurge（原生清理器）' }
+}
+if ($isAdmin) { try { Ensure-GuardTask } catch {} }
 $free0MB = [double](FreeMB)
 if ($isAdmin -and -not $NoPurge -and $free0MB -lt 1536) {
     try {

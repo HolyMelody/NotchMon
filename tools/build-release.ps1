@@ -1,4 +1,4 @@
-# 一条命令出两个产物：
+﻿# 一条命令出两个产物：
 #   dist\NotchMon-5.7.0-setup.exe        薄安装包（内嵌 exe+脚本，装任务/快捷方式/卸载项）
 #   dist\NotchMon-5.7.0-portable.zip     绿色版（解压即用，双击 setup-ui.bat 装任务）
 #
@@ -6,7 +6,7 @@
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Ver  = '5.7.0'
+$Ver  = '5.7.1'
 $Dist = Join-Path $Root 'dist'
 $Pl   = Join-Path $Dist 'payload'
 
@@ -17,6 +17,8 @@ New-Item -ItemType Directory -Path (Join-Path $Pl 'tools') -Force | Out-Null
 
 Copy-Item (Join-Path $Root 'NotchMon.exe')      (Join-Path $Pl 'NotchMon.exe')      -Force
 Copy-Item (Join-Path $Root 'NotchMonSens.exe')  (Join-Path $Pl 'NotchMonSens.exe')  -Force
+Copy-Item (Join-Path $Root 'NotchMonGuard.exe') (Join-Path $Pl 'NotchMonGuard.exe') -Force
+Copy-Item (Join-Path $Root 'tools\setup-guard-task.ps1') (Join-Path $Pl 'tools\setup-guard-task.ps1') -Force
 Copy-Item (Join-Path $Root 'Optimize.ps1')      (Join-Path $Pl 'Optimize.ps1')      -Force
 Copy-Item (Join-Path $Root 'IdleScan.ps1')      (Join-Path $Pl 'IdleScan.ps1')      -Force
 Copy-Item (Join-Path $Root 'README.md')         (Join-Path $Pl 'README.md')         -Force
@@ -45,13 +47,13 @@ New-Item -ItemType Directory -Path (Join-Path $st 'tools') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $st 'diag')  -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $st 'bin')   -Force | Out-Null
 
-foreach ($f in 'NotchMon.exe','NotchMonSens.exe','Optimize.ps1','IdleScan.ps1','README.md','setup-optimize-task.ps1','setup-ui.bat','uninstall.ps1','idle-test.ps1') {
+foreach ($f in 'NotchMon.exe','NotchMonSens.exe','NotchMonGuard.exe','Optimize.ps1','IdleScan.ps1','README.md','setup-optimize-task.ps1','setup-ui.bat','uninstall.ps1','idle-test.ps1') {
     $src = Join-Path $Root $f
     if (Test-Path -LiteralPath $src) { Copy-Item $src (Join-Path $st $f) -Force }
 }
 Copy-Item (Join-Path $Root 'tools\setup-ui-task.ps1') (Join-Path $st 'tools\setup-ui-task.ps1') -Force
 Copy-Item (Join-Path $Root 'tools\nm.ps1')           (Join-Path $st 'tools\nm.ps1')           -Force
-foreach ($b in 'status.bat','start.bat','stop.bat','restart.bat','setup-task.bat','tail-log.bat') {
+foreach ($b in 'status.bat','start.bat','stop.bat','restart.bat','setup-task.bat','guard-setup.bat','tail-log.bat') {
     $src = Join-Path $Root $b
     if (Test-Path -LiteralPath $src) { Copy-Item $src (Join-Path $st $b) -Force }
 }

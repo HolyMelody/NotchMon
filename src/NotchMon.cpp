@@ -21,6 +21,9 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <psapi.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -175,7 +178,7 @@ static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 // 安装包会把程序放到 Program Files，绿色版可能被解压到任何盘，所以不能再写死 D:\Wu\NotchMon。
 static wchar_t g_root[260] = L"D:\\Wu\\NotchMon";
 static wchar_t P_UI_LOG[520], P_IDLE_HIST[520], P_RESULT[520], P_ACK[520];
-static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_DIAG[520];
+static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_DIAG[520], P_GUARD[520];
 
 static void PathUnder(wchar_t* dst, size_t cap, const wchar_t* rel)
 {
@@ -198,6 +201,7 @@ static void InitPaths(void)
     PathUnder(P_POLICY,    520, L"policy.jsonl");
     PathUnder(P_OPT_LOG,   520, L"optimize.log");
     PathUnder(P_OPT_PS1,   520, L"Optimize.ps1");
+    PathUnder(P_GUARD,     520, L"diag\\guard.log");
     CreateDirectoryW(P_DIAG, NULL);       // 被拷到新目录时 diag 还不存在，先建出来
 }
 
@@ -3521,13 +3525,321 @@ static void PanLastRun(wchar_t* t, int tcap, wchar_t* h, int hcap)
     }
 }
 
+// ================= 内存账本（PDH 英文计数器，避开系统语言差异） =================
+// 为什么用 PdhAddEnglishCounterW：中文系统上 "\Memory\..." 的计数器名是本地化的，直接按英文名加会失败。
+struct MemLedger
+{
+    unsigned long long commitMB, commitLimitMB;   // 已提交 / 提交上限
+    unsigned long long pagefileUsedMB, pagefilePeakMB;
+    unsigned long long nonpagedMB, pagedMB;       // 内核池
+    unsigned long long standbyNormalMB, standbyReserveMB;
+    unsigned long long freeZeroMB;                // 空闲 + 零页：真正“立刻能给出去”的量
+    unsigned long long availMB, totalMB, cacheMB;
+    long long pagesInPerSec;                      // 硬缺页（从盘上读回来）
+    DWORD at;
+};
+static MemLedger g_led = { 0 };
+static PDH_HQUERY g_pdhQ = NULL;
+static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
+static bool g_pdhOk = false, g_pdhInited = false;
+static bool g_guardOn = true;
+static volatile LONG g_refStage = 0;      // 0=空闲 1=PDH 初始化 2=GlobalMemoryStatus 3=GetPerformanceInfo 4=PDH 取值
+static DWORD g_refStartAt = 0;
+static DWORD g_guardLast = 0;
+static DWORD g_guardReqAt = 0;          // 这一次委派请求的发出时刻（tick）
+static ULARGE_INTEGER g_guardReqTick;   // 同一时刻的 FILETIME，用来和 ack 文件的修改时间比先后
+static int g_guardTries = 0;
+static unsigned g_guardN = 0;
+
+static void PdhInit(void)
+{
+    if (g_pdhInited) return;
+    g_pdhInited = true;
+    if (PdhOpenQueryW(NULL, 0, &g_pdhQ) != ERROR_SUCCESS) { g_pdhQ = NULL; return; }
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Pool Nonpaged Bytes", 0, &g_hPoolNP);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Pool Paged Bytes", 0, &g_hPoolP);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Standby Cache Normal Priority Bytes", 0, &g_hStbN);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Standby Cache Reserve Bytes", 0, &g_hStbR);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Free & Zero Page List Bytes", 0, &g_hFreeZ);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Pages Input/sec", 0, &g_hPagesIn);
+    g_pdhOk = (PdhCollectQueryData(g_pdhQ) == ERROR_SUCCESS);
+}
+
+static unsigned long long PdhLL(PDH_HCOUNTER h)
+{
+    if (!h) return 0;
+    PDH_FMT_COUNTERVALUE v; ZeroMemory(&v, sizeof(v));
+    if (PdhGetFormattedCounterValue(h, PDH_FMT_LARGE, NULL, &v) != ERROR_SUCCESS) return 0;
+    return v.largeValue > 0 ? (unsigned long long)v.largeValue : 0;
+}
+
+static double PdhD(PDH_HCOUNTER h)
+{
+    if (!h) return 0;
+    PDH_FMT_COUNTERVALUE v; ZeroMemory(&v, sizeof(v));
+    if (PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, NULL, &v) != ERROR_SUCCESS) return 0;
+    return v.doubleValue;
+}
+
+static void LedgerRefresh(void)
+{
+    InterlockedExchange(&g_refStage, 1);
+    PdhInit();
+    InterlockedExchange(&g_refStage, 2);
+    MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms))
+    {
+        g_led.availMB = ms.ullAvailPhys / (1024ull * 1024);
+        g_led.totalMB = ms.ullTotalPhys / (1024ull * 1024);
+    }
+    InterlockedExchange(&g_refStage, 3);
+    PERFORMANCE_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    if (GetPerformanceInfo(&pi, sizeof(pi)))
+    {
+        unsigned long long page = pi.PageSize ? pi.PageSize : 4096;
+        g_led.commitMB      = (unsigned long long)pi.CommitTotal * page / (1024ull * 1024);
+        g_led.commitLimitMB = (unsigned long long)pi.CommitLimit * page / (1024ull * 1024);
+        g_led.cacheMB       = (unsigned long long)pi.SystemCache * page / (1024ull * 1024);
+    }
+    InterlockedExchange(&g_refStage, 4);
+    if (g_pdhQ && PdhCollectQueryData(g_pdhQ) == ERROR_SUCCESS)
+    {
+        g_led.nonpagedMB        = PdhLL(g_hPoolNP) / (1024ull * 1024);
+        g_led.pagedMB           = PdhLL(g_hPoolP)  / (1024ull * 1024);
+        g_led.standbyNormalMB   = PdhLL(g_hStbN)   / (1024ull * 1024);
+        g_led.standbyReserveMB  = PdhLL(g_hStbR)   / (1024ull * 1024);
+        g_led.freeZeroMB        = PdhLL(g_hFreeZ)  / (1024ull * 1024);
+        g_led.pagesInPerSec     = (long long)PdhD(g_hPagesIn);
+    }
+    g_led.at = GetTickCount();
+    InterlockedExchange(&g_refStage, 0);
+}
+
+// ================= 免费页守护 =================
+// 目标不是“清得多”，而是“空闲页永不枯竭”：free&zero 掉到 300 MB 以下，
+// 且待机里还有 ≥1 GB 低价值缓存时，清“低优先级待机”（命令 5），热缓存(高优先级)保留。
+static bool EnablePurgePrivilege(void)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    LUID luid; ZeroMemory(&luid, sizeof(luid));
+    bool ok = false;
+    if (LookupPrivilegeValueW(NULL, L"SeProfileSingleProcessPrivilege", &luid))
+    {
+        TOKEN_PRIVILEGES tp; ZeroMemory(&tp, sizeof(tp));
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        ok = AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL) == ERROR_SUCCESS &&
+             GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+    }
+    CloseHandle(tok);
+    return ok;
+}
+
+typedef long (WINAPI* PFN_NtSetSystemInformation)(int, void*, unsigned long);
+static bool MemoryListCmd(int cmd)
+{
+    static PFN_NtSetSystemInformation fn = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll) fn = (PFN_NtSetSystemInformation)GetProcAddress(ntdll, "NtSetSystemInformation");
+    }
+    if (!fn) return false;
+    int v = cmd;
+    return fn(80 /* SystemMemoryListInformation */, &v, sizeof(v)) == 0;   // 0 = STATUS_SUCCESS
+}
+
+// 中文日志：宽字符转 UTF-8 追加到 guard.log，带时间戳
+static void GuardLog(const wchar_t* fmt, ...)
+{
+    wchar_t buf[512];
+    va_list ap; va_start(ap, fmt);
+    _vsnwprintf_s(buf, 512, _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    char utf8[1024]; utf8[0] = 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, buf, -1, utf8, 1024, NULL, NULL);
+    if (n <= 0) return;
+
+    SYSTEMTIME st; GetLocalTime(&st);
+    char line[1200];
+    snprintf(line, sizeof(line), "%02d:%02d:%02d %s\n", st.wHour, st.wMinute, st.wSecond, utf8);
+
+    HANDLE f = CreateFileW(P_GUARD, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    SetFilePointer(f, 0, NULL, FILE_END);
+    DWORD w = 0; WriteFile(f, line, (DWORD)strlen(line), &w, NULL);
+    CloseHandle(f);
+}
+
+// 每 10 秒（与采样同一拍）评估一次；条件不成立就什么都不做
+static void GuardStep(void)
+{
+    if (g_guardN == 0)
+    {
+        GuardLog(L"账本 | 提交 %llu/%llu G · 非分页 %llu M · 分页池 %llu M · 待机 %llu+%llu M · 空闲 %llu M · 硬缺页 %lld/s",
+                 g_led.commitMB / 1024, g_led.commitLimitMB / 1024, g_led.nonpagedMB, g_led.pagedMB,
+                 g_led.standbyNormalMB, g_led.standbyReserveMB, g_led.freeZeroMB, g_led.pagesInPerSec);
+    }
+    g_guardN++;
+    if (!g_guardOn) return;
+    if (g_led.freeZeroMB > 300) return;                  // 空闲页还够，不折腾
+    if (g_led.standbyNormalMB < 400) return;             // 可清的待机太少，清了也不解渴
+    if (g_autoHidden) return;                            // 全屏（游戏/演示）时别动
+    DWORD now = GetTickCount();
+    if (g_guardLast && now - g_guardLast < 300000) return;   // 5 分钟冷却，避免反复清
+
+    if (!EnablePurgePrivilege())
+    {
+        // 界面进程是普通令牌：自己清不了。写请求文件 + 触发已存在的提权计划任务，
+        // 由 Optimize.ps1 的“守护快速通道”只做一次命令 5，0.2 秒收工。
+        // 任务正在跑别的（策略是 IgnoreNew）时会拒收 /run，所以不把“委派”当成功：
+        // 要等 ack 文件的修改时间晚于请求时间才算数，没等到就每 30 秒重试，最多 4 次。
+        wchar_t ackPath[520];
+        swprintf_s(ackPath, 520, L"%s\\diag\\guard_ack.log", g_root);
+
+        if (g_guardReqAt)
+        {
+            bool acked = false;
+            WIN32_FILE_ATTRIBUTE_DATA fad; ZeroMemory(&fad, sizeof(fad));
+            if (GetFileAttributesExW(ackPath, GetFileExInfoStandard, &fad))
+            {
+                ULARGE_INTEGER t; t.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+                t.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+                if (t.QuadPart >= g_guardReqTick.QuadPart * 1ULL) acked = true;
+            }
+            if (acked)
+            {
+                GuardLog(L"守护 | 提权任务已清低优先级待机（ack 已到，空闲现 %llu M）", g_led.freeZeroMB);
+                g_guardLast = now;
+                g_guardReqAt = 0;
+                return;
+            }
+            if (now - g_guardReqAt < 30000) return;       // 刚请求过，再等等
+            if (g_guardTries >= 4)
+            {
+                GuardLog(L"守护 | 委派 4 次都没等到 ack，本轮放弃（空闲 %llu M）", g_led.freeZeroMB);
+                g_guardLast = now;
+                g_guardReqAt = 0;
+                return;
+            }
+        }
+
+        wchar_t reqPath[520];
+        wchar_t taskName[64];
+        wcsncpy_s(taskName, 64, L"NotchMonOptimize", _TRUNCATE);
+        swprintf_s(reqPath, 520, L"%s\\diag\\guard_request.flag", g_root);
+        FILETIME ftNow; GetSystemTimeAsFileTime(&ftNow);
+        HANDLE f = CreateFileW(reqPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        bool ok = false;
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            char body[64];
+            int n = snprintf(body, sizeof(body), "free=%llu stb=%llu\n", g_led.freeZeroMB, g_led.standbyNormalMB);
+            DWORD w = 0; WriteFile(f, body, (DWORD)n, &w, NULL);
+            CloseHandle(f);
+            ok = true;
+        }
+        if (ok)
+        {
+            STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
+            si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+            wchar_t cmd[320];
+            // 首选原生清理器任务（NotchMonPurge，开机极快）；它没注册时退回完整优化任务。
+            // 两者交替：第一次试 Purge，等不到 ack 再试 Optimize，避免卡在没建的任务上。
+            wchar_t guardExe[520];
+            swprintf_s(guardExe, 520, L"%s\\NotchMonGuard.exe", g_root);
+            if (GetFileAttributesW(guardExe) != INVALID_FILE_ATTRIBUTES && (g_guardTries % 2 == 0))
+                wcsncpy_s(taskName, 64, L"NotchMonPurge", _TRUNCATE);
+            else
+                wcsncpy_s(taskName, 64, L"NotchMonOptimize", _TRUNCATE);
+            swprintf_s(cmd, 320, L"schtasks.exe /run /tn %s", taskName);
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            else ok = false;
+        }
+        if (ok)
+        {
+            g_guardReqTick.LowPart = ftNow.dwLowDateTime;
+            g_guardReqTick.HighPart = ftNow.dwHighDateTime;
+            g_guardReqAt = now ? now : 1;
+            g_guardTries++;
+            GuardLog(L"守护 | 请求 %ls 清低优先级待机（第 %d 次，空闲 %llu M，待机 %llu M）",
+                     taskName, g_guardTries, g_led.freeZeroMB, g_led.standbyNormalMB);
+        }
+        else
+        {
+            GuardLog(L"守护 | 委派失败：写不进请求文件或起不来计划任务（空闲 %llu M）", g_led.freeZeroMB);
+            g_guardLast = now;
+        }
+        return;
+    }
+    unsigned long long beforeFree = g_led.freeZeroMB, beforeStb = g_led.standbyNormalMB;
+    bool ok = MemoryListCmd(5);                          // 5 = 清低优先级待机（保留热缓存）
+    LedgerRefresh();
+    g_guardLast = now;
+    GuardLog(ok ? L"守护 | 清低优先级待机成功：空闲 %llu -> %llu M，待机 %llu -> %llu M"
+                : L"守护 | 清低优先级待机失败：空闲 %llu M，待机 %llu M",
+             beforeFree, g_led.freeZeroMB, beforeStb, g_led.standbyNormalMB);
+    UiLog("guard: purge low-priority standby %s free=%llu->%lluMB stb=%lluMB\n",
+          ok ? "ok" : "fail", beforeFree, g_led.freeZeroMB, g_led.standbyNormalMB);
+}
+
+// 账本/守护跑在独立线程：PDH 偶尔会在极端内存压力下卡住，绝不能让它拖住界面线程。
+// 实测：内存只剩 2 MB 时在启动路径里同步调 PDH，进程会卡死在建窗之前（条子起不来）。
+static DWORD WINAPI RefreshOnce(LPVOID)
+{
+    LedgerRefresh();
+    g_refStartAt = 0;
+    return 0;
+}
+
+static DWORD WINAPI LedgerThread(LPVOID)
+{
+    ULONGLONG lastWarn = 0;
+    while (true)
+    {
+        // 用“看门狗 + 一次性线程”的方式采账：PDH 在内存极度紧张时偶尔会长时间不返回，
+        // 卡住的是这个刷新线程，界面与守护逻辑都不受影响；卡超过 30 秒就在日志里点名阶段。
+        if (g_refStage == 0 && g_refStartAt == 0)
+        {
+            g_refStartAt = GetTickCount() ? GetTickCount() : 1;
+            HANDLE th = CreateThread(NULL, 0, RefreshOnce, NULL, 0, NULL);
+            if (th) CloseHandle(th);
+            else g_refStartAt = 0;
+        }
+        else if (g_refStartAt && GetTickCount() - g_refStartAt > 30000)
+        {
+            ULONGLONG nowMs = GetTickCount64();
+            if (nowMs - lastWarn > 30000)
+            {
+                lastWarn = nowMs;
+                GuardLog(L"账本线程卡在阶段 %d 已 %d 秒（界面不受影响，守护这轮跳过）",
+                         (int)g_refStage, (int)((GetTickCount() - g_refStartAt) / 1000));
+            }
+        }
+        if (g_led.at && GetTickCount() - g_led.at < 30000) GuardStep();   // 只在对账新鲜时判守护
+        Sleep(2000);
+    }
+    return 0;
+}
+
 static void PanPaint(void)
 {
     PanFonts();
 
     const int M = PX(12), W = PX(560), PAD = PX(24), ROW = PX(30);
     const int BW = PX(38), BGAP = PX(8);
-    int H = PAD + PX(30) + PX(6) + 5 * ROW + PX(10) + 3 * (BW + BGAP) + PX(22) + PAD;
+    int H = PAD + PX(30) + PX(6) + 6 * ROW + PX(10) + 3 * (BW + BGAP) + PX(22) + PAD;
     int TW = W + 2 * M, TH = H + 2 * M;
 
     if (!g_panDc || g_panDibW != TW || g_panDibH != TH)
@@ -3585,7 +3897,7 @@ static void PanPaint(void)
     PanLastRun(lt, 24, lh, 120);
 
     struct PanRow { wchar_t k[16]; wchar_t v[160]; COLORREF c; };
-    PanRow rows[5];
+    PanRow rows[6];
     wcsncpy_s(rows[0].k, 16, L"权限", _TRUNCATE);
     swprintf_s(rows[0].v, 160, elev ? L"管理员（待机列表能清）" : L"普通（待机列表清不了）");
     rows[0].c = elev ? RGB(126, 226, 168) : RGB(216, 176, 110);
@@ -3608,7 +3920,24 @@ static void PanPaint(void)
     swprintf_s(rows[4].v, 160, L"%ls  %ls", lt, lh);
     rows[4].c = RGB(196, 206, 222);
 
-    for (int i = 0; i < 5; i++)
+    // 第 6 行：内存账本（账本线程每 10 秒刷一拍，这里只读快照，绝不在界面线程上现采）
+    wcsncpy_s(rows[5].k, 16, L"账本", _TRUNCATE);
+    if (g_led.at == 0)
+    {
+        wcsncpy_s(rows[5].v, 160, L"采样中…", _TRUNCATE);
+    }
+    else
+    {
+        swprintf_s(rows[5].v, 160, L"%.1f/%.1fG · 池%.1fG · 待%.1fG · 闲%lluM",
+                   g_led.commitMB / 1024.0, g_led.commitLimitMB / 1024.0,
+                   (g_led.nonpagedMB + g_led.pagedMB) / 1024.0,
+                   (g_led.standbyNormalMB + g_led.standbyReserveMB) / 1024.0,
+                   g_led.freeZeroMB);
+    }
+    // 空闲页偏少就标黄，让人一眼看出“该清了”
+    rows[5].c = (g_led.freeZeroMB < 300) ? RGB(226, 168, 120) : RGB(150, 200, 226);
+
+    for (int i = 0; i < 6; i++)
     {
         CDText(g_panDc, g_qfSmall, rows[i].k, x0, y, PX(110), ROW,
                RGB(126, 134, 148), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -4107,6 +4436,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     UiLogReset();
 
+    // 守护默认开；设 NOTCHMON_GUARD=0 可关（临时排查用）
+    {
+        wchar_t gv[8] = { 0 };
+        if (GetEnvironmentVariableW(L"NOTCHMON_GUARD", gv, 8) == 1 && gv[0] == L'0') g_guardOn = false;
+        UiLog("guard: on=%d (ledger thread starts after window)\n", (int)g_guardOn);
+    }
+
     // 位图与 DC 全部预建
     g_dcScreen = GetDC(NULL);
     g_dcBg = CreateCompatibleDC(g_dcScreen);
@@ -4189,6 +4525,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     UiLog("start: v4 dpi=%d posX=%d size=%dx%d alpha=%d hotkey=%d(vk=%c) err=%d optkey=%c\n",
           g_dpi, g_posX, g_w, g_h, (int)LAYER_ALPHA, hkWhich, (char)hkVk, hkErr, (char)hkOptVk);
+
+    // 账本/守护线程：窗口已经建好再起，它卡住也不影响条子和托盘
+    {
+        HANDLE th = CreateThread(NULL, 0, LedgerThread, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+        else UiLog("ledger thread: create failed\n");
+    }
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }

@@ -1,4 +1,4 @@
-// NotchMon 安装/卸载器 —— 单文件、无第三方运行时。
+﻿// NotchMon 安装/卸载器 —— 单文件、无第三方运行时。
 //
 //   setup.exe                 安装到 C:\Program Files\NotchMon（弹一次 UAC）
 //   setup.exe /dir=D:\Apps\NM 换目录
@@ -20,7 +20,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define APPVERSION L"5.7.0"
+#define APPVERSION L"5.7.1"
 #define REGKEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotchMon"
 
 struct Entry { int id; const wchar_t* rel; };
@@ -32,6 +32,8 @@ static Entry g_files[] = {
     { 105, L"README.md" },
     { 106, L"tools\\setup-ui-task.ps1" },
     { 107, L"setup-optimize-task.ps1" },
+    { 108, L"NotchMonGuard.exe" },
+    { 109, L"tools\\setup-guard-task.ps1" },
 };
 
 static wchar_t g_dir[MAX_PATH] = { 0 };
@@ -205,6 +207,9 @@ static bool InstallTasks(void)
     swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\\setup-optimize-task.ps1\"", g_dir);
     DWORD rc = 1;
     RunHidden(cmd, &rc);
+    // 守护清理任务：安装器本身就是提权的，顺手把 NotchMonPurge 建出来（不需要用户再点 UAC）
+    swprintf_s(cmd, 1024, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\\tools\\setup-guard-task.ps1\"", g_dir);
+    RunHidden(cmd, NULL);
     return true;   // 任务装不上也不该把整台机的安装判失败：界面会退回 -NoElevate
 }
 

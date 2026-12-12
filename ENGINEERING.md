@@ -35,9 +35,14 @@ Windows 顶部刘海条 + 任务栏贴窗条的轻量监控，加一键内存优
 ## 3. 构建与部署（唯一入口，别自创）
 
 ```powershell
-# 界面（改动 src\NotchMon.cpp 后）
+# 界面（改动 src\NotchMon.cpp 或 src\nm_panel.cpp 后；ADR-7 起两者必须一起编）
 & "E:\app\MinGW\bin\g++.exe" -O2 -s -mwindows -municode -finput-charset=UTF-8 `
-  -o NotchMon.exe src\NotchMon.cpp -lgdi32 -luser32 -lshell32 -lpdh -lole32 -loleaut32 -lpsapi
+  -o NotchMon.exe src\NotchMon.cpp src\nm_panel.cpp `
+  -lgdi32 -luser32 -lshell32 -lpdh -lole32 -loleaut32 -lpsapi -lmsimg32
+
+# 面板单独出工具（截图 / --selftest 用；不加 -DNM_PANEL_TOOL 就没有 wWinMain）
+& "E:\app\MinGW\bin\g++.exe" -O2 -s -municode -finput-charset=UTF-8 -DNM_PANEL_TOOL `
+  -o ui\ui_proto.exe src\nm_panel.cpp -lgdi32 -luser32 -lmsimg32
 
 # 传感器
 & "E:\app\MinGW\bin\g++.exe" -O2 -s -mwindows -municode -finput-charset=UTF-8 `
@@ -331,6 +336,21 @@ schtasks /run /tn NotchMonUI
   4. 测试副本不要放 `diag\`：root 跟着 exe 路径走，日志与状态会写到 `diag\diag\`，而且单实例互斥会让第二份直接 `second instance blocked, exiting`。要测就用根目录的 `NotchMon.exe` 本身。
 - **验证**：`g++ -Wall` 编译 exit 0、新增区段零告警；`guard.log` 首拍 `agent | 首拍：队列=37 核=8 在算=15 → 并发（只提示，不加工）`；`idle_hist.txt` mtime 仍每 10 秒刷新（档位没被改动）；`tools\nm_exclude.ps1` 列出 7 条并打印现成 `Add-MpPreference` 命令；进程 `Responding=True`、WS ≈21 MB、`ui.log` 无 `CRASH`/`ui stall`。行数 5,500 → **5,589**；exe 175,616 → **177,152 B**。
 - **回滚**：`git revert` 本提交；`tools\nm_exclude.ps1` 是纯新增，删掉即可。
+
+### 2026-12-12 · v5.8.2-dev · 两态面板接入（ADR-7，P0 + P1a）
+
+- **目标**：把验收过的 UI 原型接进主程序，先保证"数字是真的、口径不撒谎"，动作与开关留给 P2；不替换根目录 `NotchMon.exe`，只在 `diag\` 里跑验证副本。
+- **文件**：`src\nm_panel.cpp`（新，由 `ui\ui_proto.cpp` 接入：`BuildLive()` 装真值、`BuildRules()` 取真阈值、末尾 `NmPanelOpen/Close/IsOpen/Refresh` 四个导出；`#ifdef NM_PANEL_TOOL` 才保留 `wWinMain`）、`src\nm_panel.h`（新，`NmPanelInput` + `NmPanelPullFn`）、`src\NotchMon.cpp`（`Panel2Pull()`、`PanOpen()` 改为转发、`PdhInit` 加 `\Processor(_Total)\% DPC Time`、`g_cfgFromParams`）、`ARCHITECTURE.md`（ADR-7 + 单列预算）、`ENGINEERING.md`（§3 构建命令）。
+- **接缝**：面板不认识任何业务全局，唯一入口是 `NmPanelOpen(pull)`；主 `.cpp` 只实现 `Panel2Pull()`（搬运 + 单位换算，判据仍在 `GuardStep`/`AgentQueue`）。旧 `PanPaintReal/PanPaint/PanProc` 暂留但已无调用点，P2 连同 `g_pan*` 一起删（约 300 行）。
+- **还没有的（不许假装有）**：7 个规则开关在 `switchesLive=0` 时写"未接线"、点击直接 return；"上次 / 结果"列写"— / 未记账"；"一键优化"只闪一下（真实入口 P2 接 `Optimize.ps1`）；简版页脚与"撤销可逆动作"同样标"台账未接"。
+- **新踩的坑**：
+  1. `--panel` 调试口不跑主初始化，第一拍 `PdhInit` 会把中文计数器枚举一遍，实测阻塞约 2.5 s（`ui.log` 里那串 `ui stall` 就是它）。面板因此自己有"账本超过 4 秒没更新就补一拍"，正常路径由主定时器供数，不会重复。
+  2. 跨进程截图的 PowerShell 默认 DPI 不感知，`GetWindowRect` 拿到的是 1.5 倍虚拟坐标（840×630 读成 560×420），`PrintWindow` 也会糊。截图脚本必须先 `SetProcessDpiAwarenessContext(-4)`。
+  3. 主进程已是 PerMonitorV2，桌面 `GetDeviceCaps` 仍可能报 96；窗口真实 DPI 只有 `GetDpiForWindow` 知道。缩放比与窗口尺寸必须同源，否则右侧裁字。
+  4. `swprintf` 在 MinGW 下把 `%s` 当窄串：宽字符一律用 `%ls`，否则版本串会印成"5"。
+  5. 验证副本仍别放 `diag\`：`PathUnder` 以 exe 所在目录为 root，会读不到 `data\params.json`、退回 `NotchMon.ini`（面板会如实显示"ini 回落"）。
+- **验证**：`g++` 联编 exit 0；`diag\NotchMon_p2.exe --panel2` 起窗 840×630 @144DPI，截图数字与 `nm status` 同源（可用 511 MB / 待机 431 MB / GDI 23），页脚写"未记账"；进程 `Responding=True`。行数：主 `.cpp` 5,589 → **5,701**（面板回调 + DPC 计数器，含旧面板残块），`nm_panel.cpp` 2,533 / `nm_panel.h` 71。**主 .cpp 暂超 5,550 预算 151 行**，P2 删掉旧 584×488 面板（约 300 行）后回落；`nm_panel.cpp` 单列上限从 2,400 调到 2,600（接入层 305 行）。
+- **回滚**：`git revert` 本提交（新增两个文件一并回退）；运行态无副作用（未改 `NotchMon.ini`、未写排除、未替换根目录 exe、旧管理页仍是默认入口，新版只在 `--panel2` 开）。
 
 ## 8. 下一个 AI 的开工顺序
 

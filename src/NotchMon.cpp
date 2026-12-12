@@ -32,6 +32,7 @@
 #include <time.h>
 #include <string.h>
 #include "nm_status.h"     // 状态快照的结构 + 格式化：nm.exe 与本进程共用，口径不许分家
+#include "nm_panel.h"      // 两态面板（ADR-7）：面板只管画，数据从 Panel2Pull 出
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
@@ -3606,6 +3607,7 @@ static MemLedger g_led = { 0 };
 static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
 static PDH_HCOUNTER g_hCpuQ = NULL;        // \System\Processor Queue Length：agent 模式判“机器在压着”用
+static PDH_HCOUNTER g_hDpc = NULL;         // \Processor(_Total)\% DPC Time：面板状态带第 7 格
 static bool g_pdhOk = false, g_pdhInited = false;
 static DWORD g_pdhPrevAt = 0;             // 上一次 PDH 采样的时刻，用来判断速率值是否可信
 static bool g_guardOn = true;
@@ -3623,6 +3625,7 @@ static unsigned long long g_cfgAvailMB   = 800;    // 可用物理内存低于�
 static long long          g_cfgPagesIn   = 2000;   // 硬缺页率高于这个值才算“真卡”
 static unsigned long long g_cfgStandbyMB = 250;    // 待机总量少于这个值，清了也不解渴
 static DWORD              g_cfgCooldown  = 240000; // 两轮清理之间的最短间隔
+static bool               g_cfgFromParams = false;  // 参数是否真的来自 params.json（面板要如实标注 ini 回落）
 static int g_thrashHits = 0;                       // 连续满足“紧 + 卡”的拍数
 
 static void GuardLog(const wchar_t* fmt, ...);   // 先声明：配置加载时就要写日志
@@ -3722,6 +3725,7 @@ static void LoadGuardCfg(void)
     g_cfgPagesIn   = (long long)pages;
     g_cfgStandbyMB = (unsigned long long)stdb;
     g_cfgCooldown  = (DWORD)cd * 1000;
+    g_cfgFromParams = fromP;
     GuardLog(L"配置 | %s | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
              fromP ? L"params.json" : L"ini", g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
 }
@@ -3738,6 +3742,7 @@ static void PdhInit(void)
     PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Free & Zero Page List Bytes", 0, &g_hFreeZ);
     PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Pages Input/sec", 0, &g_hPagesIn);
     PdhAddEnglishCounterW(g_pdhQ, L"\\System\\Processor Queue Length", 0, &g_hCpuQ);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\Processor(_Total)\\% DPC Time", 0, &g_hDpc);
     g_pdhOk = (PdhCollectQueryData(g_pdhQ) == ERROR_SUCCESS);
 }
 
@@ -4448,6 +4453,111 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
 static void HwEnsure(void);
 static void HwPoll(void);
+
+// ================= ADR-7：两态面板的取值回调（面板不采集，数据只从这里出） =================
+// 为什么值得单开一节：面板是另一个编译单元，拿不到本文件的 static；回调是唯一
+// 既不破坏封装、又不用把 12 个全局摊成 extern 的路子。这里只做"搬运 + 单位换算"，
+// 判据仍在各自原处（护栏在 GuardStep、队列在 AgentQueue），不许在面板里二次推导。
+
+static int PanelDpc10(void)
+{
+    PdhInit();
+    if (!g_pdhQ || !g_hDpc) return 0;
+    if (PdhCollectQueryData(g_pdhQ) != ERROR_SUCCESS) return 0;
+    double v = PdhD(g_hDpc);
+    if (v < 0.0) v = 0.0;
+    if (v > 100.0) v = 100.0;
+    return (int)(v * 10.0);
+}
+
+static void Panel2Pull(NmPanelInput* in)
+{
+    // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
+    // 超过 4 秒没有新账本就补一拍，保证"采样 N 秒前"不是一条假数字。
+    if (!g_led.at || (GetTickCount() - g_led.at) > 4000) { PdhInit(); LedgerRefresh(); }
+    SecureZeroMemory(in, sizeof(*in));
+    in->ver = NM_VER_STR;
+    in->admin = OptElevated() ? 1 : 0;
+    in->iniFallback = g_cfgFromParams ? 0 : 1;
+
+    // 状态带 12 格（全部取现成的口径，不新算一套）
+    in->cpuPct = (int)(g_cpuEma + 0.5);
+    in->memPct = (g_led.totalMB > 0) ? (int)((g_led.totalMB - g_led.availMB) * 100 / g_led.totalMB) : 0;
+    in->availMB = (int)g_led.availMB;
+    in->standbyMB = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
+    in->freeMB = (int)g_led.freeZeroMB;
+    in->hardFaultPerSec = (g_led.pagesInPerSec >= 0) ? (int)g_led.pagesInPerSec : -1;   // 首拍未知 → 面板写 —
+    in->dpc10 = PanelDpc10();
+    in->queue = AgentQueue();
+    in->freqMHz = g_fValid ? (int)(g_freq + 0.5) : 0;
+    {
+        int mx = 0;
+        ParamInt("max_mhz", &mx);
+        in->freqMaxMHz = mx;
+    }
+    in->tempC = g_tValid ? (int)(g_temp + 0.5) : -1;
+    in->gdiHandles = (int)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    in->userHandles = (int)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    in->sampleAgeSec = g_led.at ? (int)((GetTickCount() - g_led.at) / 1000) : -1;
+
+    // 台账：本轮回收量与救/回弹还没有落账的地方，宁可传 -1（面板显示"未记账"）
+    in->commitMB = (int)g_led.commitMB;
+    in->commitLimitMB = (int)g_led.commitLimitMB;
+    in->recycledMB = -1;
+    in->trueSave = -1;
+    in->rebound = -1;
+
+    // 阈值：params.json 优先，读不到才退回 g_cfg*（面板只展示，不改判据）
+    in->availLowMB = (int)g_cfgAvailMB;
+    in->pagesHighPerSec = (int)g_cfgPagesIn;
+    in->standbyPurgeMB = (int)g_cfgStandbyMB;
+    in->cooldownNormalSec = (int)(g_cfgCooldown / 1000);
+    in->cooldownDangerSec = 60;
+    in->queueFactor = 3;
+    in->logicalCores = 8;
+    in->freqFloorPct = 70;
+    in->dpcHighPct = 5;
+    in->trimIdleSec = 600;
+    in->trimWsMB = 200;
+    in->trimMaxPerRound = 5;
+    ParamInt("cooldown_danger_s", &in->cooldownDangerSec);
+    ParamInt("queue_factor", &in->queueFactor);
+    ParamInt("logical_cores", &in->logicalCores);
+    ParamInt("freq_floor_pct", &in->freqFloorPct);
+    ParamInt("dpc_high_pct", &in->dpcHighPct);
+    ParamInt("trim_idle_s", &in->trimIdleSec);
+    ParamInt("trim_ws_mb", &in->trimWsMB);
+    ParamInt("trim_max_per_round", &in->trimMaxPerRound);
+
+    // 动作态：冷却剩余按 g_guardLast 算（它可能被设成未来时刻，两种都覆盖）
+    DWORD now = GetTickCount();
+    int left = 0;
+    if (g_guardLast) {
+        if ((long)(g_guardLast - now) > 0) left = (int)((g_guardLast - now) / 1000);
+        else if (now - g_guardLast < g_cfgCooldown) left = (int)((g_cfgCooldown - (now - g_guardLast)) / 1000);
+    }
+    in->cooldownLeftSec = left;
+    in->optimizing = 0;                       // 真实优化进度未接（P2 接 Optimize.ps1 后才有）
+    in->progPct = 0;
+    in->progText = NULL;
+    in->guardOn = g_guardOn ? 1 : 0;
+    in->guardActive = (g_thrashHits > 0) ? 1 : 0;
+    in->zeroProc = 0;
+    in->failProc = 0;
+    in->streamsActive = g_agentStreams;
+    in->switchesLive = 0;                     // P2 才 gate 真实路径；没接就如实写"未接线"
+    in->stale = (in->sampleAgeSec > 10 || in->sampleAgeSec < 0) ? 1 : 0;
+    if (in->stale && in->sampleAgeSec < 0) in->sampleAgeSec = 0;
+}
+
+// 新版两态面板（ADR-7）：只在 --panel2 调试口与后续 P2 开门，旧管理页仍是默认入口，
+// 避免"开关还没接线"的版本顶掉用户天天用的动作页。
+static void Pan2Open(void)
+{
+    static bool cfgOnce = false;
+    if (!cfgOnce) { cfgOnce = true; LoadGuardCfg(); }   // 参数口径先到位，面板才敢标来源
+    NmPanelOpen(Panel2Pull);
+}
 
 static void PanOpen(void)
 {
@@ -5322,6 +5432,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     }
 
     // 调试口：NotchMon.exe --panel 单独开管理页（不挂托盘、不过单实例闸门，用来截图验版式）
+    // --panel2 是新版两态面板（ADR-7）：同一套初始化，只是换成 NmPanelOpen
+    bool bPan2 = (wcsstr(GetCommandLineW(), L"--panel2") != NULL);
     if (wcsstr(GetCommandLineW(), L"--panel"))
     {
         HDC dc0 = GetDC(NULL);
@@ -5334,7 +5446,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         wq.hInstance = inst;
         wq.lpszClassName = PANEL_CLS;
         RegisterClassW(&wq);
-        PanOpen();
+        if (bPan2) Pan2Open(); else PanOpen();
         MSG mq;
         while (GetMessageW(&mq, NULL, 0, 0))
         {

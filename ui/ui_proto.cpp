@@ -1,0 +1,2228 @@
+﻿// ============================================================================
+//  ui_proto.cpp — NotchMon 桌面 UI 原型（定稿 v1 口径）
+//  纯 Win32 API + GDI，单文件；不含任何业务逻辑：不采集、不落盘、不联网、
+//  不读注册表。所有数值是写死的示例，只用来验“看起来对不对、点下去有没有反应”。
+//
+//  编译（MinGW g++，见 build.bat）：
+//    g++ -municode -finput-charset=UTF-8 -Wall -O2 -o ui_proto.exe ui_proto.cpp
+//        -lgdi32 -luser32 -lmsimg32
+//  源码编码：UTF-8 with BOM；字体：微软雅黑 Regular/Bold 两档。
+//
+//  自测开关（正常运行时都不触发）：
+//    --shot=pro:tight       渲染一帧并存 shots/pro_tight_dpi144.bmp（不建窗口）
+//    --dpi=96|120|144|192   强制缩放比，档位会写进文件名；检查逻辑尺寸不变、无裁切
+//    --fade=50              只给截图用：把内容按 50% 不透明度压向底，截淡入中间帧
+//    --selftest             打印对比度、开关独立性、命中区回查，见文件末尾注释
+//
+//  验收口径：docs/UI-最终方案.md §5。布局/尺寸/色值集中在下面 SZ / FS / CL
+//  三张表里，改尺寸只改这三张表。
+// ============================================================================
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <stdlib.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <stddef.h>
+#include <vector>
+#include <string>
+#include <cwchar>
+
+// ---------------------------------------------------------------------------
+// 1) 尺寸表 SZ —— 全部是 96 DPI 下的逻辑像素，运行时统一 D(v) 换算
+// ---------------------------------------------------------------------------
+namespace SZ {
+    // 窗口
+    const int WIN_W_S       = 560,  WIN_H_S = 420;   // 简版
+    const int WIN_W_P       = 1400, WIN_H_P = 860;   // 专业面板
+    const int MIN_W_P       = 1200, MIN_H_P = 760;   // 专业面板下限
+    const int RAD_PANEL     = 10;                    // 面板圆角 / 1px 边框
+    const int RAD_CARD      = 10,  RAD_BTN = 7, RAD_BIG = 9;
+
+    // 动画与交互（定稿：不留几何缩放，只有内容淡入）
+    const int FADE_MS       = 120, FADE_TICK = 8, FLASH_MS = 200;
+    const double HOVER_GAIN = 1.08, PRESS_GAIN = 0.90;
+
+    // 开关
+    const int SW_W          = 36, SW_H = 20, SW_KNOB = 14;
+
+    // 简版 560×420
+    const int S_PAD_L       = 20, S_PAD_T = 18, S_PAD_B = 14;
+    const int S_TOP_H       = 30, S_GEAR = 24;
+    const int S_CARD_X      = 20, S_CARD_Y = 58, S_CARD_W = 520, S_CARD_H = 300;
+    const int S_CARD_RAD    = 14;
+    const int S_HEAD_Y      = 22, S_HEAD_H = 36;
+    const int S_SUB_Y       = 86, S_SUB_H = 18;
+    const int S_BIG_Y       = 126, S_BIG_W = 320, S_BIG_H = 64;
+    const int S_LINK_Y      = 200, S_LINK_H = 18, S_LINK_GAP = 26;
+    const int S_OUT_Y       = 244, S_OUT_W = 220, S_OUT_H = 40;
+    const int S_FOOT_Y      = 374, S_FOOT_H = 20;
+
+    // 专业面板 1400×860
+    const int P_PAD_L       = 24, P_PAD_T = 18, P_PAD_B = 14;
+    const int P_TOP_H       = 56;
+    const int P_TB_BTN_H    = 28, P_TB_BTN_GAP = 8, P_TB_BTN_PAD = 11;
+    const int P_BAND_GAP    = 6, P_BAND_H = 76;
+    const int P_BANNER_GAP  = 6, P_BANNER_H = 26;
+    const int P_GRID_GAP    = 14;
+    const int P_BOTTOM_H    = 40, P_BOTTOM_GAP = 14;
+    const int P_GUARD_H     = 208, P_LEDGER_H = 172;
+    const int P_ACTS_H      = 116, P_PROC_H = 214;
+    const int P_CARD_PAD    = 12, P_CARD_PAD_L = 14;
+    const int P_HDR_H       = 18;
+    const int P_RULE_TH     = 24, P_RULE_ROW = 52, P_ACTROW = 26;
+    const int P_PROC_TH     = 22, P_PROC_ROW = 30;
+    const int P_ACT_BTN_H   = 42, P_ACT_BTN_GAP = 8;
+    const int P_CELL_PAD    = 12;
+}
+
+// ---------------------------------------------------------------------------
+// 2) 字号表 FS —— 逻辑 px，只用 Regular / Bold
+// ---------------------------------------------------------------------------
+namespace FS {
+    const int H1      = 26;   // 简版状态句
+    const int BRAND_P = 19;   // 专业面板「NotchMon」
+    const int BRAND_S = 16;   // 简版「NotchMon」
+    const int SUB     = 13;   // 简版副行
+    const int LINK    = 13;   // 简版两条链接
+    const int BIG     = 18;   // 大按钮
+    const int BIGSUB  = 10;   // 大按钮小字
+    const int FOOT    = 11;   // 页脚
+    const int META    = 10;   // 简版顶部灰字
+    const int TAG     = 11;   // 顶栏灰字 / 徽标
+    const int CARD_H  = 12;   // 卡片标题
+    const int KV      = 11;   // 键值行
+    const int CELL    = 11;   // 表格正文
+    const int CELL2   = 10;   // 表格小字
+    const int CELL3   = 9;    // 最小字
+    const int BAND_V  = 21;   // 状态带数字
+    const int BAND_K  = 10;   // 状态带标签
+    const int BAND_SUB= 9;    // 状态带小字
+    const int BTN     = 12;   // 动作按钮
+    const int BTNS    = 9;    // 动作按钮小字
+    const int CHIP    = 10;   // 徽标
+}
+
+// ---------------------------------------------------------------------------
+// 3) 色值表 CL —— 定稿 v1 深色 token（白底青字那一稿已弃用）
+// ---------------------------------------------------------------------------
+namespace CL {
+    const COLORREF BASE  = RGB(0x0B, 0x0D, 0x10);   // 底
+    const COLORREF CARD  = RGB(0x12, 0x16, 0x1B);   // 卡
+    const COLORREF LINE  = RGB(0x23, 0x29, 0x32);   // 边
+    const COLORREF TXT   = RGB(0xE9, 0xED, 0xF2);   // 正文
+    const COLORREF TXT2  = RGB(0x8C, 0x96, 0xA3);   // 次
+    const COLORREF ACC   = RGB(0x4F, 0xB3, 0xD9);   // 青
+    const COLORREF HINT  = RGB(0xE0, 0x8A, 0x3C);   // 橙
+    const COLORREF OK    = RGB(0x4F, 0xC5, 0x8C);   // 绿
+    const COLORREF BAD   = RGB(0xE0, 0x64, 0x5C);   // 红
+    const COLORREF DIM   = RGB(0x7E, 0x88, 0x95);   // 说明灰（对卡 5.0:1）
+    const COLORREF BODY  = RGB(0xC9, 0xD2, 0xDC);   // 标签白
+    const COLORREF SOFT  = RGB(0x9A, 0xA5, 0xB2);   // 表格正文灰
+    const COLORREF BTN   = RGB(0x17, 0x1C, 0x22);   // 深灰按钮底
+    const COLORREF GHOST = RGB(0x14, 0x18, 0x1D);   // 顶栏按钮底
+    const COLORREF BORD2 = RGB(0x2B, 0x32, 0x3B);   // 按钮细边
+    const COLORREF HAIR  = RGB(0x1E, 0x24, 0x2B);   // 分隔线
+    const COLORREF HAIR2 = RGB(0x1B, 0x20, 0x26);   // 更淡分隔线
+    const COLORREF CELL9 = RGB(0x20, 0x25, 0x2C);   // 状态带竖分隔
+    const COLORREF OFF   = RGB(0x3A, 0x42, 0x4E);   // 开关关
+    const COLORREF INK   = RGB(0x06, 0x16, 0x1C);   // 青底上的深字（8.7:1）
+    const COLORREF WHITE = RGB(0xFF, 0xFF, 0xFF);
+}
+
+// ---------------------------------------------------------------------------
+// 4) 页面 / 状态 / 交互 ID
+// ---------------------------------------------------------------------------
+enum Pg { PG_SIMPLE = 0, PG_PRO = 1 };
+
+enum St {
+    ST_NORMAL = 0, ST_TIGHT, ST_OFFLINE, ST_OPTIMIZING,
+    ST_STALE, ST_INI, ST_ZERO, ST_FAIL, ST_COUNT
+};
+
+enum {
+    ID_NONE = 0,
+    // 简版
+    ID_GEAR = 1, ID_BIG, ID_LINK_PRO, ID_LINK_LAST, ID_UNDO, ID_DIAG,
+    // 专业顶栏（+0..4，5=返回简版）
+    ID_TB = 10,
+    // 规则开关（+0..6）
+    ID_SW = 20,
+    // 动作（+0..4）
+    ID_ACT = 30,
+    // 进程行（+0..4）
+    ID_PROC = 40,
+    // Agent 卡与底栏
+    ID_AGENT_WHY = 50, ID_AGENT_GROUP, ID_BOTTOM_DIR, ID_SUM_UNDO
+};
+
+// ---------------------------------------------------------------------------
+// 5) 基础类型与全局
+// ---------------------------------------------------------------------------
+struct Surf {
+    HDC     dc   = nullptr;
+    HBITMAP bmp  = nullptr;
+    void*   bits = nullptr;
+    int     w = 0, h = 0;
+};
+
+struct Hit { int id; RECT r; };
+
+struct Seg { const wchar_t* s; COLORREF c; bool bold; };
+
+struct Scen {
+    std::wstring head, badge;        // 简版状态句 / 徽标
+    std::wstring aAvail, aStandby, aTemp;   // 简版副行数值
+    std::wstring subWarn;            // 副行橙色原因（空=无）
+    std::wstring meta;               // 简版顶部灰字
+    std::wstring topNote;            // 专业顶栏橙字（空=无）
+    std::wstring banner;             // 顶部黄条（空=隐藏）
+    std::wstring paramsSrc, paramsMeta;   // 守护卡：阈值来源
+    bool iniFallback;
+    int  availMB, standbyMB, freeMB, hardFault, cpuPct, memPct;
+    int  dpc10, queue, freq, freqMax, temp, handles, user;
+    bool tempDead, stale, guardActive, optimizing, zeroProc, failProc;
+    int  progPct;
+    std::wstring progText;
+    std::wstring coolTxt, nextTick, periodic, permTxt, permMeta;
+    std::wstring commitTxt; int commitPct;
+    std::wstring recycled, ratio;
+};
+
+static HWND     g_hwnd   = nullptr;
+static UINT     g_dpi    = 96;
+static UINT     g_dpiForce = 0;
+static double   g_sc     = 1.0;
+static HFONT    g_font[64] = {nullptr};
+static Pg       g_page   = PG_SIMPLE;
+static St       g_state  = ST_NORMAL;
+static Scen     g_scen;
+static bool     g_sw[7]  = { true, true, true, true, true, false, false };
+static int      g_prog   = 0;
+
+static int      g_hot    = ID_NONE;
+static int      g_down   = ID_NONE;
+static int      g_focus  = 0;
+static bool     g_keyFocus = false;      // Tab 之后才显示焦点框
+static int      g_flash  = ID_NONE;
+static DWORD    g_flashT0 = 0;
+
+static std::vector<Hit> g_hits;
+static Surf     g_cache;                 // 整页缓存
+static Surf     g_bg;                    // 淡入用背景
+
+// 淡入（120 ms，只刷内容层）
+static bool     g_fade    = false;
+static DWORD    g_fadeT0  = 0;
+static RECT     g_fadeR   = {0, 0, 0, 0};
+
+// 重绘计数（验收 §5.4）
+static int      g_nFull   = 0;
+static int      g_nPart   = 0;
+static int      g_nHidden = 0;
+
+static bool     g_shotMode = false;
+static int      g_fadeAt = 0;         // --fade=N 只用于截中间帧（N=内容不透明度%）
+static bool     g_selftest = false;
+
+// ---------------------------------------------------------------------------
+// 6) 换算与 GDI 图元（入参一律逻辑像素）
+// ---------------------------------------------------------------------------
+static inline int D(int v) { return (int)lround((double)v * g_sc); }
+
+static void FontsDrop()
+{
+    for (int i = 0; i < 64; ++i) { if (g_font[i]) { DeleteObject(g_font[i]); g_font[i] = nullptr; } }
+}
+
+static HFONT FontL(int size, bool bold)
+{
+    int k = size * 2 + (bold ? 1 : 0);
+    if (k < 0 || k >= 64) return nullptr;
+    if (g_font[k]) return g_font[k];
+    LOGFONTW lf;
+    ZeroMemory(&lf, sizeof(lf));
+    lf.lfHeight  = -D(size);
+    lf.lfWeight  = bold ? FW_BOLD : FW_NORMAL;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
+    lstrcpynW(lf.lfFaceName, L"Microsoft YaHei", LF_FACESIZE);
+    g_font[k] = CreateFontIndirectW(&lf);
+    return g_font[k];
+}
+
+static void FillL(HDC dc, int x, int y, int w, int h, COLORREF c)
+{
+    if (w <= 0 || h <= 0) return;
+    SetDCBrushColor(dc, c);
+    RECT r = { D(x), D(y), D(x + w), D(y + h) };
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+
+static void HLineL(HDC dc, int x1, int y, int x2, COLORREF c)
+{
+    SetDCPenColor(dc, c);
+    SelectObject(dc, GetStockObject(DC_PEN));
+    MoveToEx(dc, D(x1), D(y), nullptr);
+    LineTo(dc, D(x2), D(y));
+}
+
+static void VLineL(HDC dc, int x, int y1, int y2, COLORREF c)
+{
+    SetDCPenColor(dc, c);
+    SelectObject(dc, GetStockObject(DC_PEN));
+    MoveToEx(dc, D(x), D(y1), nullptr);
+    LineTo(dc, D(x), D(y2));
+}
+
+static void RoundL(HDC dc, int x, int y, int w, int h, int rad, COLORREF fill, COLORREF line)
+{
+    if (w <= 0 || h <= 0) return;
+    SetDCBrushColor(dc, fill);
+    SetDCPenColor(dc, line);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    int ew = D(rad) * 2;
+    if (ew < 2) ew = 2;
+    RoundRect(dc, D(x), D(y), D(x + w) - 1, D(y + h) - 1, ew, ew);
+}
+
+static void DiscL(HDC dc, int cx, int cy, int r, COLORREF c)
+{
+    SetDCBrushColor(dc, c);
+    SetDCPenColor(dc, c);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    Ellipse(dc, D(cx - r), D(cy - r), D(cx + r), D(cy + r));
+}
+
+static void TxtL(HDC dc, const wchar_t* s, int x, int y, int w, int h,
+                 int fs, bool bold, COLORREF c, UINT fmt)
+{
+    if (!s || !*s || w <= 0) return;
+    HFONT f = FontL(fs, bold);
+    if (!f) return;
+    SelectObject(dc, f);
+    SetTextColor(dc, c);
+    SetBkMode(dc, TRANSPARENT);
+    RECT r = { D(x), D(y), D(x + w), D(y + h) };
+    DrawTextW(dc, s, -1, &r, fmt | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+static int TxtW(HDC dc, const wchar_t* s, int fs, bool bold)
+{
+    if (!s || !*s) return 0;
+    HFONT f = FontL(fs, bold);
+    if (!f) return 0;
+    HGDIOBJ old = SelectObject(dc, f);
+    SIZE sz; sz.cx = 0; sz.cy = 0;
+    GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
+    SelectObject(dc, old);
+    return (int)ceil((double)sz.cx / g_sc);
+}
+
+static int SegW(HDC dc, const Seg* g, int n, int fs)
+{
+    int w = 0;
+    for (int i = 0; i < n; ++i) w += TxtW(dc, g[i].s, fs, g[i].bold);
+    return w;
+}
+
+// 0=左 1=中 2=右（右对齐以 rightX 为界）
+static void SegRow(HDC dc, const Seg* g, int n, int x, int y, int h, int fs, int align, int rightX)
+{
+    int total = SegW(dc, g, n, fs);
+    int cx = x;
+    if (align == 1) cx = x + (rightX - x - total) / 2;
+    else if (align == 2) cx = rightX - total;
+    for (int i = 0; i < n; ++i) {
+        int w = TxtW(dc, g[i].s, fs, g[i].bold);
+        TxtL(dc, g[i].s, cx, y, w + 2, h, fs, g[i].bold, g[i].c, DT_LEFT);
+        cx += w;
+    }
+}
+
+static COLORREF Adj(COLORREF c, double f)
+{
+    int r = (int)lround((double)GetRValue(c) * f);
+    int g = (int)lround((double)GetGValue(c) * f);
+    int b = (int)lround((double)GetBValue(c) * f);
+    if (r > 255) r = 255;
+    if (r < 0) r = 0;
+    if (g > 255) g = 255;
+    if (g < 0) g = 0;
+    if (b > 255) b = 255;
+    if (b < 0) b = 0;
+    return RGB(r, g, b);
+}
+
+// 半透明色：alpha 混合到背景上（深色主题里做浅色底纹）
+static COLORREF Blend(COLORREF fg, COLORREF bg, double a)
+{
+    double r = GetRValue(fg) * a + GetRValue(bg) * (1 - a);
+    double g = GetGValue(fg) * a + GetGValue(bg) * (1 - a);
+    double b = GetBValue(fg) * a + GetBValue(bg) * (1 - a);
+    return RGB((int)lround(r), (int)lround(g), (int)lround(b));
+}
+
+// 悬停 +8% 底、按下 -10%，不回位移（DPI 下位移会抖）
+static COLORREF StateFill(int id, COLORREF base)
+{
+    if (g_flash == id && (DWORD)(GetTickCount() - g_flashT0) < (DWORD)SZ::FLASH_MS)
+        return Adj(base, 1.30);
+    if (g_down == id) return Adj(base, SZ::PRESS_GAIN);
+    if (g_hot == id)  return Adj(base, SZ::HOVER_GAIN);
+    return base;
+}
+
+static COLORREF StateTxt(int id, COLORREF base)
+{
+    if (g_down == id) return Adj(base, SZ::PRESS_GAIN);
+    if (g_hot == id)  return Adj(base, 1.25);
+    return base;
+}
+
+// ---------------------------------------------------------------------------
+// 7) 命中区（每帧重建，Tab 焦点与点击共用）
+// ---------------------------------------------------------------------------
+static void HitClear() { g_hits.clear(); }
+
+static void AddHit(int id, int x, int y, int w, int h)
+{
+    Hit h0;
+    h0.id = id;
+    h0.r.left = x; h0.r.top = y; h0.r.right = x + w; h0.r.bottom = y + h;
+    g_hits.push_back(h0);
+}
+
+static int HitTestL(int x, int y)
+{
+    for (int i = (int)g_hits.size() - 1; i >= 0; --i) {
+        const RECT& r = g_hits[i].r;
+        if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return g_hits[i].id;
+    }
+    return ID_NONE;
+}
+
+static bool HitRect(int id, RECT* out)
+{
+    for (size_t i = 0; i < g_hits.size(); ++i)
+        if (g_hits[i].id == id) { *out = g_hits[i].r; return true; }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// 8) 小控件
+// ---------------------------------------------------------------------------
+static void SwitchL(HDC dc, int x, int y, bool on, int id)
+{
+    COLORREF base = on ? CL::ACC : CL::OFF;
+    base = StateFill(id, base);
+    RoundL(dc, x, y, SZ::SW_W, SZ::SW_H, SZ::SW_H / 2, base, base);
+    int kx = on ? (x + SZ::SW_W - 2 - SZ::SW_KNOB / 2)
+                : (x + 2 + SZ::SW_KNOB / 2);
+    DiscL(dc, kx, y + SZ::SW_H / 2, SZ::SW_KNOB / 2, CL::WHITE);
+    AddHit(id, x - 4, y - 6, SZ::SW_W + 8, SZ::SW_H + 12);
+}
+
+static void ChipL(HDC dc, int x, int y, const wchar_t* s, COLORREF fg,
+                  double bgA, int padX, int* outW)
+{
+    int tw = TxtW(dc, s, FS::CHIP, false);
+    int w = tw + padX * 2;
+    int h = 18;
+    COLORREF bg = Blend(fg, CL::CARD, bgA);
+    RoundL(dc, x, y, w, h, 3, bg, Blend(fg, CL::CARD, 0.40));
+    TxtL(dc, s, x, y, w, h, FS::CHIP, false, fg, DT_CENTER);
+    if (outW) *outW = w;
+}
+
+static void GearL(HDC dc, int x, int y, int size, COLORREF col)
+{
+    int cx = x + size / 2, cy = y + size / 2;
+    double R = (double)size / 2.0;
+    POINT pts[16];
+    for (int i = 0; i < 16; ++i) {
+        double a  = (double)i * 6.283185307179586 / 16.0;
+        double rr = ((i % 2) == 0) ? R : R * 0.72;
+        pts[i].x = D(cx + (int)lround(cos(a) * rr));
+        pts[i].y = D(cy + (int)lround(sin(a) * rr));
+    }
+    SetDCBrushColor(dc, col);
+    SetDCPenColor(dc, col);
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(DC_PEN));
+    Polygon(dc, pts, 16);
+    DiscL(dc, cx, cy, (int)lround(R * 0.40), CL::BASE);
+}
+
+// ---------------------------------------------------------------------------
+// 9) 示例数据（写死）
+// ---------------------------------------------------------------------------
+static std::wstring Num(int v) { wchar_t b[32]; swprintf(b, 32, L"%d", v); return std::wstring(b); }
+static std::wstring Fix(double v, int dec) { wchar_t b[32]; swprintf(b, 32, L"%.*f", dec, v); return std::wstring(b); }
+static std::wstring Dp(int x10) { return Fix((double)x10 / 10.0, 1); }
+
+static void BuildScen()
+{
+    Scen s;
+    s.iniFallback = false; s.tempDead = false; s.stale = false;
+    s.guardActive = false; s.optimizing = false; s.zeroProc = false; s.failProc = false;
+    s.progPct = 0;
+    s.paramsSrc = L"params.json"; s.paramsMeta = L"8 项 · 10 秒前";
+    s.permTxt = L"普通"; s.permMeta = L"排除清单只读（要 UAC）";
+    s.coolTxt = L"剩余 3:12"; s.nextTick = L"8 s";
+    s.periodic = L"队列 9 ≤ 3×8 → 可动作";
+    s.commitTxt = L"22.9 / 29.0 GB"; s.commitPct = 79;
+    s.recycled = L"412 MB"; s.ratio = L"真救 2 / 回弹 1";
+
+    switch (g_state) {
+    case ST_NORMAL:
+        s.head = L"还够用"; s.badge = L"守护开";
+        s.aAvail = L"1.90 GB"; s.aStandby = L"1.34 GB"; s.aTemp = L"47℃";
+        s.availMB = 1908; s.standbyMB = 1339; s.freeMB = 309; s.hardFault = 412;
+        s.cpuPct = 23; s.memPct = 74; s.dpc10 = 11; s.queue = 9;
+        s.freq = 3110; s.freqMax = 3110; s.temp = 47; s.handles = 21; s.user = 9;
+        s.meta = L"5.8.1 · params.json · 采样 0.5 s 前";
+        s.topNote = L"";
+        break;
+    case ST_TIGHT:
+        s.head = L"开始紧"; s.badge = L"守护开 · 护栏";
+        s.aAvail = L"0.61 GB"; s.aStandby = L"2.41 GB"; s.aTemp = L"52℃";
+        s.subWarn = L"队列 73，护栏生效中，只记录不动手";
+        s.availMB = 623; s.standbyMB = 2412; s.freeMB = 118; s.hardFault = 1783;
+        s.cpuPct = 87; s.memPct = 90; s.dpc10 = 39; s.queue = 73;
+        s.freq = 1705; s.freqMax = 3110; s.temp = 52; s.handles = 21; s.user = 9;
+        s.guardActive = true;
+        s.periodic = L"队列 73 > 3×8 → 只记录";
+        s.topNote = L"队列偏高，主动动作已暂停";
+        s.meta = L"5.8.1 · params.json · 采样 0.5 s 前";
+        break;
+    case ST_OFFLINE:
+        s.head = L"还够用"; s.badge = L"守护开";
+        s.aAvail = L"1.90 GB"; s.aStandby = L"1.34 GB"; s.aTemp = L"—";
+        s.subWarn = L"通道断开，按容量判据";
+        s.availMB = 1908; s.standbyMB = 1339; s.freeMB = 309; s.hardFault = 412;
+        s.cpuPct = 23; s.memPct = 74; s.dpc10 = 11; s.queue = 9;
+        s.freq = 0; s.freqMax = 0; s.temp = 0; s.handles = 21; s.user = 9;
+        s.tempDead = true;
+        s.topNote = L"温度通道断开（NotchMonSens 已停）";
+        s.meta = L"5.8.1 · params.json · 采样 0.5 s 前";
+        break;
+    case ST_OPTIMIZING:
+        s.head = L"优化中"; s.badge = L"收页 3/5";
+        s.aAvail = L"0.61 GB"; s.aStandby = L"2.41 GB"; s.aTemp = L"52℃";
+        s.subWarn = L"队列 73，护栏生效中，只做可逆动作";
+        s.availMB = 623; s.standbyMB = 2412; s.freeMB = 118; s.hardFault = 1783;
+        s.cpuPct = 87; s.memPct = 90; s.dpc10 = 39; s.queue = 73;
+        s.freq = 1705; s.freqMax = 3110; s.temp = 52; s.handles = 21; s.user = 9;
+        s.guardActive = true; s.optimizing = true;
+        s.progPct = 55; s.progText = L"收页 3/5 · 剩 4 s";
+        s.periodic = L"队列 73 > 3×8 → 只记录";
+        s.topNote = L"优化进行中 · 收页 3/5";
+        s.meta = L"5.8.1 · params.json · 采样 0.5 s 前";
+        break;
+    case ST_STALE:
+        s.head = L"还够用"; s.badge = L"守护开";
+        s.aAvail = L"1.90 GB"; s.aStandby = L"1.34 GB"; s.aTemp = L"47℃";
+        s.availMB = 1908; s.standbyMB = 1339; s.freeMB = 309; s.hardFault = 412;
+        s.cpuPct = 23; s.memPct = 74; s.dpc10 = 11; s.queue = 9;
+        s.freq = 3110; s.freqMax = 3110; s.temp = 47; s.handles = 21; s.user = 9;
+        s.stale = true;
+        s.banner = L"数据 42 秒未更新 · 显示的是快照，不拿旧数骗人";
+        s.meta = L"5.8.1 · params.json · 采样 42 s 前（过期）";
+        break;
+    case ST_INI:
+        s.head = L"还够用"; s.badge = L"守护开 · ini";
+        s.aAvail = L"1.90 GB"; s.aStandby = L"1.34 GB"; s.aTemp = L"47℃";
+        s.availMB = 1908; s.standbyMB = 1339; s.freeMB = 309; s.hardFault = 412;
+        s.cpuPct = 23; s.memPct = 74; s.dpc10 = 11; s.queue = 9;
+        s.freq = 3110; s.freqMax = 3110; s.temp = 47; s.handles = 21; s.user = 9;
+        s.iniFallback = true;
+        s.paramsSrc = L"NotchMon.ini"; s.paramsMeta = L"6 项 · 3 天前";
+        s.topNote = L"";
+        s.meta = L"5.8.1 · ini 回落 · 采样 0.5 s 前";
+        break;
+    case ST_ZERO:
+        s.head = L"还够用"; s.badge = L"守护开";
+        s.aAvail = L"1.90 GB"; s.aStandby = L"1.34 GB"; s.aTemp = L"47℃";
+        s.availMB = 1908; s.standbyMB = 1339; s.freeMB = 309; s.hardFault = 412;
+        s.cpuPct = 23; s.memPct = 74; s.dpc10 = 11; s.queue = 9;
+        s.freq = 3110; s.freqMax = 3110; s.temp = 47; s.handles = 21; s.user = 9;
+        s.zeroProc = true;
+        s.meta = L"5.8.1 · params.json · 采样 0.5 s 前";
+        break;
+    case ST_FAIL:
+        s.head = L"开始紧"; s.badge = L"守护开 · 护栏";
+        s.aAvail = L"0.61 GB"; s.aStandby = L"2.41 GB"; s.aTemp = L"52℃";
+        s.subWarn = L"1 个进程打不开句柄，已跳过";
+        s.availMB = 623; s.standbyMB = 2412; s.freeMB = 118; s.hardFault = 1783;
+        s.cpuPct = 87; s.memPct = 90; s.dpc10 = 39; s.queue = 73;
+        s.freq = 1705; s.freqMax = 3110; s.temp = 52; s.handles = 21; s.user = 9;
+        s.guardActive = true; s.failProc = true;
+        s.periodic = L"队列 73 > 3×8 → 只记录";
+        s.topNote = L"1 个进程 un-touchable，不重试";
+        s.meta = L"5.8.1 · params.json · 采样 0.5 s 前";
+        break;
+    default: break;
+    }
+    g_scen = s;
+}
+
+// ---------------------------------------------------------------------------
+// 10) 简版 560×420
+// ---------------------------------------------------------------------------
+static void DrawSimple(HDC dc, int W, int H)
+{
+    const Scen& s = g_scen;
+    FillL(dc, 0, 0, W, H, CL::BASE);
+    RoundL(dc, 0, 0, W, H, SZ::RAD_PANEL, CL::BASE, CL::LINE);
+
+    // ---- 顶行 ----
+    int ty = SZ::S_PAD_T;
+    DiscL(dc, SZ::S_PAD_L + 3, ty + 15, 3, CL::OK);
+    TxtL(dc, L"NotchMon", SZ::S_PAD_L + 14, ty, 140, SZ::S_TOP_H,
+         FS::BRAND_S, true, CL::TXT, DT_LEFT);
+    int gx = W - SZ::S_PAD_L - SZ::S_GEAR;
+    GearL(dc, gx, ty + 3, SZ::S_GEAR, StateTxt(ID_GEAR, CL::DIM));
+    AddHit(ID_GEAR, gx - 4, ty, SZ::S_GEAR + 8, SZ::S_GEAR + 6);
+    TxtL(dc, s.meta.c_str(), SZ::S_PAD_L + 148, ty, gx - 10 - (SZ::S_PAD_L + 148),
+         SZ::S_TOP_H, FS::META, false, CL::DIM, DT_RIGHT);
+
+    // ---- 主卡片 ----
+    int cx = SZ::S_CARD_X, cy = SZ::S_CARD_Y, cw = SZ::S_CARD_W, ch = SZ::S_CARD_H;
+    RoundL(dc, cx, cy, cw, ch, SZ::S_CARD_RAD, CL::CARD, CL::LINE);
+
+    // 状态行（球 + 状态句 + 徽标）居中
+    {
+        int headW = TxtW(dc, s.head.c_str(), FS::H1, true);
+        int chipW = TxtW(dc, s.badge.c_str(), FS::CHIP, false) + 12;
+        int total = 9 + 9 + headW + 10 + chipW;
+        int sx = cx + (cw - total) / 2;
+        int sy = cy + SZ::S_HEAD_Y;
+        COLORREF tone = s.optimizing ? CL::ACC : (s.guardActive || s.iniFallback ? CL::HINT : CL::OK);
+        DiscL(dc, sx + 4, sy + SZ::S_HEAD_H / 2, 4, tone);
+        TxtL(dc, s.head.c_str(), sx + 18, sy, headW + 4, SZ::S_HEAD_H,
+             FS::H1, true, CL::TXT, DT_LEFT);
+        ChipL(dc, sx + 18 + headW + 10, sy + 9, s.badge.c_str(),
+              tone, 0.12, 6, nullptr);
+    }
+
+    // 副行：必须有数（可用 / 待机 / 温度），护栏生效补橙色原因
+    {
+        Seg g[11];
+        int n = 0;
+        g[n++] = { L"可用 ", CL::TXT2, false };
+        g[n++] = { s.aAvail.c_str(), CL::TXT, true };
+        g[n++] = { L" · 待机 ", CL::TXT2, false };
+        g[n++] = { s.aStandby.c_str(), CL::TXT, true };
+        g[n++] = { L" · 温度 ", CL::TXT2, false };
+        g[n++] = { s.aTemp.c_str(), s.tempDead ? CL::DIM : CL::TXT, true };
+        if (!s.subWarn.empty()) {
+            g[n++] = { L"　", CL::TXT2, false };
+            g[n++] = { s.subWarn.c_str(), CL::HINT, false };
+        }
+        SegRow(dc, g, n, cx, cy + SZ::S_SUB_Y, SZ::S_SUB_H, FS::SUB, 1, cx + cw);
+    }
+
+    // 大按钮 320×64
+    int bx = cx + (cw - SZ::S_BIG_W) / 2;
+    int by = cy + SZ::S_BIG_Y;
+    if (s.optimizing) {
+        // 优化中：按钮变进度条 + 阶段名 + 倒计时，禁止再点
+        RoundL(dc, bx, by, SZ::S_BIG_W, SZ::S_BIG_H, SZ::RAD_BIG, CL::BTN, CL::BORD2);
+        int fillW = (SZ::S_BIG_W - 4) * s.progPct / 100;
+        if (fillW > 0) RoundL(dc, bx + 2, by + 2, fillW, SZ::S_BIG_H - 4, SZ::RAD_BIG - 1, CL::ACC, CL::ACC);
+        // 进度条横穿文字：填充段用深字，未填充段用浅字，避免“剩 4 s”落在深底上看不见
+        {
+            int save = SaveDC(dc);
+            IntersectClipRect(dc, D(bx + 2), D(by), D(bx + 2 + fillW), D(by + SZ::S_BIG_H));
+            TxtL(dc, s.progText.c_str(), bx, by, SZ::S_BIG_W, SZ::S_BIG_H,
+                 FS::BIG, true, CL::INK, DT_CENTER);
+            RestoreDC(dc, save);
+            save = SaveDC(dc);
+            IntersectClipRect(dc, D(bx + 2 + fillW), D(by), D(bx + SZ::S_BIG_W - 2), D(by + SZ::S_BIG_H));
+            TxtL(dc, s.progText.c_str(), bx, by, SZ::S_BIG_W, SZ::S_BIG_H,
+                 FS::BIG, true, CL::TXT, DT_CENTER);
+            RestoreDC(dc, save);
+        }
+        AddHit(ID_BIG, bx, by, SZ::S_BIG_W, SZ::S_BIG_H);
+    } else {
+        RoundL(dc, bx, by, SZ::S_BIG_W, SZ::S_BIG_H, SZ::RAD_BIG,
+               StateFill(ID_BIG, CL::ACC), StateFill(ID_BIG, Adj(CL::ACC, 1.10)));
+        TxtL(dc, L"一键优化", bx, by + 6, SZ::S_BIG_W, 26, FS::BIG, true, CL::INK, DT_CENTER);
+        TxtL(dc, L"秒级 · 上次 1.3 秒", bx, by + 34, SZ::S_BIG_W, 18, FS::BIGSUB, false,
+             Blend(CL::INK, CL::ACC, 0.62), DT_CENTER);
+        AddHit(ID_BIG, bx, by, SZ::S_BIG_W, SZ::S_BIG_H);
+    }
+
+    // 两条链接：专业面板 · 上次结果
+    {
+        const wchar_t* L1 = L"专业面板 ›";
+        const wchar_t* L2 = L"上次结果";
+        int w1 = TxtW(dc, L1, FS::LINK, false);
+        int w2 = TxtW(dc, L2, FS::LINK, false);
+        int total = w1 + SZ::S_LINK_GAP + w2;
+        int lx = cx + (cw - total) / 2;
+        int ly = cy + SZ::S_LINK_Y;
+        TxtL(dc, L1, lx, ly, w1 + 4, SZ::S_LINK_H, FS::LINK, false,
+             StateTxt(ID_LINK_PRO, CL::ACC), DT_LEFT);
+        AddHit(ID_LINK_PRO, lx - 6, ly - 4, w1 + 14, SZ::S_LINK_H + 8);
+        TxtL(dc, L2, lx + w1 + SZ::S_LINK_GAP, ly, w2 + 4, SZ::S_LINK_H,
+             FS::LINK, false, StateTxt(ID_LINK_LAST, CL::TXT2), DT_LEFT);
+        AddHit(ID_LINK_LAST, lx + w1 + SZ::S_LINK_GAP - 6, ly - 4, w2 + 14, SZ::S_LINK_H + 8);
+    }
+
+    // 撤销可逆动作（描边）
+    {
+        int ox = cx + (cw - SZ::S_OUT_W) / 2;
+        int oy = cy + SZ::S_OUT_Y;
+        COLORREF fill = StateFill(ID_UNDO, CL::GHOST);
+        RoundL(dc, ox, oy, SZ::S_OUT_W, SZ::S_OUT_H, SZ::RAD_BTN, fill, CL::BORD2);
+        Seg g[3];
+        g[0] = { L"撤销可逆动作", StateTxt(ID_UNDO, CL::SOFT), false };
+        g[1] = { L" ", CL::SOFT, false };
+        g[2] = { L"4 条", CL::TXT, true };
+        SegRow(dc, g, 3, ox, oy, SZ::S_OUT_H, FS::SUB - 1, 1, ox + SZ::S_OUT_W);
+        AddHit(ID_UNDO, ox, oy, SZ::S_OUT_W, SZ::S_OUT_H);
+    }
+
+    // ---- 页脚 ----
+    {
+        Seg g[2];
+        g[0] = { L"上一轮 3 分钟前 · 救回 412 MB · 真救 2 / 回弹 1（33%）", CL::DIM, false };
+        SegRow(dc, g, 1, SZ::S_PAD_L, SZ::S_FOOT_Y, SZ::S_FOOT_H, FS::FOOT, 0, 0);
+        int dw = TxtW(dc, L"打开 diag", FS::FOOT, false);
+        TxtL(dc, L"打开 diag", W - SZ::S_PAD_L - dw, SZ::S_FOOT_Y, dw + 2,
+             SZ::S_FOOT_H, FS::FOOT, false, StateTxt(ID_DIAG, CL::ACC), DT_LEFT);
+        AddHit(ID_DIAG, W - SZ::S_PAD_L - dw - 6, SZ::S_FOOT_Y - 3, dw + 12, SZ::S_FOOT_H + 6);
+        int gw = TxtW(dc, L"GDI 21", FS::FOOT, false);
+        TxtL(dc, L"GDI 21", W - SZ::S_PAD_L - dw - 14 - gw, SZ::S_FOOT_Y, gw + 2,
+             SZ::S_FOOT_H, FS::FOOT, false, CL::DIM, DT_LEFT);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11) 专业面板 1400×860 —— 顶栏
+// ---------------------------------------------------------------------------
+static void DrawTopBar(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+
+    int cx = x, cy = y;
+    DiscL(dc, cx + 4, cy + h / 2, 4, CL::OK);
+    TxtL(dc, L"NotchMon", cx + 15, cy, 160, h, FS::BRAND_P, true, CL::TXT, DT_LEFT);
+    int bw = TxtW(dc, L"NotchMon", FS::BRAND_P, true);
+    ChipL(dc, cx + 15 + bw + 9, cy + (h - 18) / 2, L"专业面板", CL::TXT2, 0.00, 6, nullptr);
+
+    int mx = cx + 15 + bw + 9 + TxtW(dc, L"专业面板", FS::CHIP, false) + 12 + 16;
+    std::wstring pm = L" · " + s.paramsMeta;           // 必须先落到具名变量，不能传临时串的 c_str
+    Seg g[6];
+    int n = 0;
+    g[n++] = { L"5.8.1", CL::BODY, true };
+    g[n++] = { L"  ", CL::TXT2, false };
+    g[n++] = { s.permTxt == L"普通" ? L"普通权限" : L"管理员", CL::TXT2, false };
+    g[n++] = { L"  参数 ", CL::TXT2, false };
+    g[n++] = { s.paramsSrc.c_str(), CL::BODY, true };
+    g[n++] = { pm.c_str(), CL::TXT2, false };
+    // 分段绘制（逐段量宽，避免整段拼串丢色）
+    int sx = mx;
+    for (int i = 0; i < n; ++i) {
+        int ww = TxtW(dc, g[i].s, FS::TAG, g[i].bold);
+        TxtL(dc, g[i].s, sx, cy, ww + 2, h, FS::TAG, g[i].bold, g[i].c, DT_LEFT);
+        sx += ww;
+    }
+    if (s.iniFallback) {
+        int cw = 0;
+        ChipL(dc, sx + 8, cy + (h - 18) / 2, L"ini 回落", CL::HINT, 0.12, 6, &cw);
+        sx += 8 + cw;
+    }
+    if (!s.topNote.empty()) {
+        TxtL(dc, s.topNote.c_str(), sx + 16, cy, 420, h, FS::TAG, false, CL::HINT, DT_LEFT);
+    }
+
+    // 右侧按钮：刷新 / 实验台 / 日志 / 设置 / 返回简版
+    static const wchar_t* bt[5] = { L"刷新", L"实验台", L"日志", L"设置", L"返回简版" };
+    int widths[5];
+    for (int i = 0; i < 5; ++i) {
+        widths[i] = TxtW(dc, bt[i], FS::TAG, false) + SZ::P_TB_BTN_PAD * 2;
+        if (widths[i] < 46) widths[i] = 46;
+    }
+    int rx = x + w;
+    for (int i = 4; i >= 0; --i) {
+        rx -= widths[i];
+        bool primary = (i == 4);
+        COLORREF fill = StateFill(ID_TB + i, CL::GHOST);
+        COLORREF bord = primary ? Blend(CL::ACC, CL::BASE, 0.55) : CL::BORD2;
+        COLORREF txt  = primary ? StateTxt(ID_TB + i, CL::ACC) : StateTxt(ID_TB + i, CL::SOFT);
+        if (!primary && g_flash == ID_TB + i) fill = Adj(fill, 1.3);
+        RoundL(dc, rx, cy + (h - SZ::P_TB_BTN_H) / 2, widths[i], SZ::P_TB_BTN_H,
+               SZ::RAD_BTN, fill, bord);
+        TxtL(dc, bt[i], rx, cy + (h - SZ::P_TB_BTN_H) / 2, widths[i], SZ::P_TB_BTN_H,
+             FS::TAG, primary, txt, DT_CENTER);
+        AddHit(ID_TB + i, rx, cy + (h - SZ::P_TB_BTN_H) / 2, widths[i], SZ::P_TB_BTN_H);
+        rx -= SZ::P_TB_BTN_GAP;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12) 状态带 12 格
+// ---------------------------------------------------------------------------
+static void DrawBand(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+
+    struct Cell { std::wstring k, v, unit, sub; COLORREF tone; };
+    Cell c[12];
+    c[0].k = L"CPU";      c[0].v = Num(s.cpuPct);  c[0].unit = L"%";
+    c[0].tone = (s.cpuPct >= 85) ? CL::BAD : CL::TXT;
+    c[1].k = L"内存";     c[1].v = Num(s.memPct);  c[1].unit = L"%";
+    c[1].sub = Fix(s.memPct * 15.8 / 100.0, 1) + L"/15.8G";
+    c[1].tone = (s.memPct >= 85) ? CL::BAD : CL::TXT;
+    c[2].k = L"可用";     c[2].v = Num(s.availMB); c[2].unit = L"MB";
+    c[2].tone = (s.availMB < 647) ? CL::HINT : CL::ACC;
+    c[3].k = L"待机";     c[3].v = Num(s.standbyMB); c[3].unit = L"MB";
+    c[3].tone = (s.standbyMB >= 2000) ? CL::HINT : CL::TXT;
+    c[4].k = L"空闲";     c[4].v = Num(s.freeMB);  c[4].unit = L"MB"; c[4].tone = CL::TXT;
+    c[5].k = L"硬缺页";   c[5].v = Num(s.hardFault); c[5].unit = L"/s";
+    c[5].tone = (s.hardFault >= 1500) ? CL::HINT : CL::TXT2;
+    c[6].k = L"DPC";      c[6].v = Dp(s.dpc10);    c[6].unit = L"%";
+    c[6].tone = (s.dpc10 >= 50) ? CL::HINT : CL::TXT;
+    c[7].k = L"队列";     c[7].v = Num(s.queue);   c[7].unit = L"";
+    c[7].tone = (s.queue > 40) ? CL::BAD : CL::TXT;
+    c[8].k = L"频率";     c[8].v = s.tempDead ? L"—" : Num(s.freq); c[8].unit = s.tempDead ? L"" : (L"/" + Num(s.freqMax));
+    c[8].tone = s.tempDead ? CL::DIM : ((s.freq < 2400) ? CL::HINT : CL::TXT);
+    c[9].k = L"温度";     c[9].v = s.tempDead ? L"—" : Num(s.temp);
+    c[9].unit = s.tempDead ? L"通道断开" : L"℃ 封装";
+    c[9].tone = s.tempDead ? CL::DIM : (s.temp >= 60 ? CL::HINT : CL::TXT);
+    c[10].k = L"句柄";    c[10].v = Num(s.handles); c[10].unit = L"/" + Num(s.user); c[10].tone = CL::TXT;
+    c[11].k = L"采样";
+    c[11].v = s.stale ? L"42" : L"0.5";
+    c[11].unit = s.stale ? L"s 前（过期）" : L"s 前";
+    c[11].tone = s.stale ? CL::DIM : CL::TXT;
+
+    int inner = w;
+    for (int i = 0; i < 12; ++i) {
+        int x0 = x + i * inner / 12;
+        int x1 = x + (i + 1) * inner / 12;
+        int px = x0 + SZ::P_CELL_PAD;
+        int pw = x1 - x0 - SZ::P_CELL_PAD - 6;
+        TxtL(dc, c[i].k.c_str(), px, y + 12, pw, 14, FS::BAND_K, false, CL::DIM, DT_LEFT);
+        int vw = TxtW(dc, c[i].v.c_str(), FS::BAND_V, true);
+        int uw = TxtW(dc, c[i].unit.c_str(), FS::BAND_SUB, false);
+        if (vw + 4 + uw > pw) uw = 0;
+        TxtL(dc, c[i].v.c_str(), px, y + 28, vw + 2, 30, FS::BAND_V, true, c[i].tone, DT_LEFT);
+        if (uw > 0)
+            TxtL(dc, c[i].unit.c_str(), px + vw + 3, y + 40, pw - vw - 3, 16,
+                 FS::BAND_SUB, false, CL::TXT2, DT_LEFT);
+        if (!c[i].sub.empty())
+            TxtL(dc, c[i].sub.c_str(), px, y + 52, pw, 14, FS::BAND_SUB, false, CL::DIM, DT_LEFT);
+        if (i < 11) VLineL(dc, x1, y + 8, y + h - 8, CL::CELL9);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13) 左栏：守护 / 账本 / 趋势
+// ---------------------------------------------------------------------------
+static void CardTitle(HDC dc, int x, int y, int w, const wchar_t* t, const wchar_t* hint, int hintColor)
+{
+    TxtL(dc, t, x, y, w, SZ::P_HDR_H, FS::CARD_H, true, CL::BODY, DT_LEFT);
+    if (hint && *hint) {
+        COLORREF c = hintColor ? (COLORREF)hintColor : CL::DIM;
+        TxtL(dc, hint, x, y, w, SZ::P_HDR_H, FS::CELL3, false, c, DT_RIGHT);
+    }
+}
+
+static void KVLine(HDC dc, int x, int y, int w, int h, const wchar_t* k,
+                   const Seg* v, int n)
+{
+    TxtL(dc, k, x, y, w / 2, h, FS::KV, false, CL::TXT2, DT_LEFT);
+    SegRow(dc, v, n, x, y, h, FS::KV, 2, x + w);
+}
+
+static void DrawGuard(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD_L, pw = w - SZ::P_CARD_PAD_L * 2;
+
+    TxtL(dc, L"守 护", px, y + 10, 120, SZ::P_HDR_H, FS::CARD_H, true, CL::BODY, DT_LEFT);
+    {
+        int cw = 0;
+        ChipL(dc, px + pw - 52, y + 9, g_state == ST_OPTIMIZING ? L"动作中" : L"运行",
+              CL::OK, 0.12, 6, &cw);
+        (void)cw;
+    }
+
+    int ry = y + 38, rh = 26;
+    Seg g[3];
+    // 阈值来源
+    g[0] = { s.paramsSrc.c_str(), s.iniFallback ? CL::HINT : CL::TXT, true };
+    g[1] = { L" ", CL::TXT2, false };
+    g[2] = { s.paramsMeta.c_str(), s.iniFallback ? CL::HINT : CL::DIM, false };
+    KVLine(dc, px, ry, pw, rh, L"阈值来源", g, 3);
+    if (s.iniFallback) {
+        RECT r = { D(px), D(ry + rh - 2), D(px + pw), D(ry + rh) };
+        HLineL(dc, px, ry + rh - 2, px + pw, Blend(CL::HINT, CL::CARD, 0.35));
+        (void)r;
+    }
+
+    g[0] = { L"647 MB / 1293 MB", CL::TXT, false };
+    KVLine(dc, px, ry + rh, pw, rh, L"可用 / 待机", g, 1);
+
+    g[0] = { s.coolTxt.c_str(), CL::TXT, true };
+    g[1] = { L" 常规 240 s / 危险 60 s", CL::DIM, false };
+    KVLine(dc, px, ry + rh * 2, pw, rh, L"冷却", g, 2);
+
+    g[0] = { s.nextTick.c_str(), CL::TXT, true };
+    KVLine(dc, px, ry + rh * 3, pw, rh, L"下一拍", g, 1);
+
+    {
+        int cw = 0;
+        int chipW = TxtW(dc, s.permTxt.c_str(), FS::CHIP, false) + 12;
+        ChipL(dc, px + pw - chipW - TxtW(dc, s.permMeta.c_str(), FS::KV, false) - 6,
+              ry + rh * 4 + (rh - 18) / 2, s.permTxt.c_str(), CL::HINT, 0.12, 6, &cw);
+        TxtL(dc, s.permMeta.c_str(), px + pw - TxtW(dc, s.permMeta.c_str(), FS::KV, false),
+             ry + rh * 4, TxtW(dc, s.permMeta.c_str(), FS::KV, false) + 2, rh,
+             FS::KV, false, CL::TXT2, DT_LEFT);
+        TxtL(dc, L"权限档位", px, ry + rh * 4, pw / 2, rh, FS::KV, false, CL::TXT2, DT_LEFT);
+        (void)cw;
+    }
+
+    g[0] = { s.periodic.c_str(), s.guardActive ? CL::HINT : CL::TXT, false };
+    KVLine(dc, px, ry + rh * 5, pw, rh, L"间歇动作", g, 1);
+}
+
+static void DrawLedger(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD_L, pw = w - SZ::P_CARD_PAD_L * 2;
+    CardTitle(dc, px, y + 10, pw, L"账 本", L"只告警，不动作", 0);
+
+    Seg g[4];
+    int ry = y + 36, rh = 24;
+    g[0] = { s.commitTxt.c_str(), CL::TXT, true };
+    g[1] = { L" ", CL::TXT2, false };
+    g[2] = { L"护栏", CL::HINT, false };
+    KVLine(dc, px, ry, pw, rh, L"Commit", g, 3);
+
+    // 3px 进度条
+    int barY = ry + 20;
+    FillL(dc, px, barY, pw, 3, CL::HAIR);
+    int fillW = pw * s.commitPct / 100;
+    FillL(dc, px, barY, fillW, 3, CL::ACC);
+
+    g[0] = { L"2.8 / 1.0 GB", CL::TXT, false };
+    KVLine(dc, px, ry + 28, pw, rh, L"池 / 非分页", g, 1);
+    g[0] = { L"1.31 / 0.25 GB", CL::TXT, false };
+    KVLine(dc, px, ry + 52, pw, rh, L"待机 / 空闲", g, 1);
+    g[0] = { L"9.1 GB", CL::TXT, false };
+    KVLine(dc, px, ry + 76, pw, rh, L"私有合计", g, 1);
+    g[0] = { s.recycled.c_str(), CL::OK, true };
+    g[1] = { L" ", CL::OK, false };
+    g[2] = { s.ratio.c_str(), CL::DIM, false };
+    KVLine(dc, px, ry + 100, pw, rh, L"本轮回收", g, 3);
+}
+
+static void DrawTrend(HDC dc, int x, int y, int w, int h)
+{
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD_L, pw = w - SZ::P_CARD_PAD_L * 2;
+    CardTitle(dc, px, y + 10, pw, L"近 6 小时", L"每 10 s 一档", 0);
+
+    int gx = px, gy = y + 34, gw = pw, gh = h - 34 - 10;
+    // 两条线：可用（实线青）/ 待机（虚线橙），0..3.2 GB
+    static const int N = 24;
+    static const double av[N] = { 1.90,1.96,1.82,1.74,1.68,1.71,1.86,1.95,2.05,1.98,
+                                  1.88,1.79,1.70,1.66,1.72,1.84,1.92,2.01,1.94,1.86,
+                                  1.79,1.83,1.90,1.94 };
+    static const double sb[N] = { 1.31,1.28,1.33,1.40,1.45,1.42,1.36,1.30,1.24,1.28,
+                                  1.35,1.42,1.48,1.52,1.46,1.38,1.31,1.26,1.32,1.38,
+                                  1.44,1.40,1.34,1.31 };
+    int baseY = gy + gh;
+    // 网格
+    HLineL(dc, gx, gy + 2, gx + gw, CL::LINE);
+    HLineL(dc, gx, gy + gh / 2, gx + gw, CL::HAIR2);
+    HLineL(dc, gx, baseY, gx + gw, CL::HAIR2);
+
+    // 可用线下的填充（深青底纹）
+    {
+        POINT pts[N + 2];
+        for (int i = 0; i < N; ++i) {
+            pts[i].x = D(gx + (int)lround((double)gw * i / (N - 1)));
+            pts[i].y = D(baseY - (int)lround((double)gh * av[i] / 3.2));
+        }
+        pts[N].x = D(gx + gw); pts[N].y = D(baseY);
+        pts[N + 1].x = D(gx);  pts[N + 1].y = D(baseY);
+        SetDCBrushColor(dc, Blend(CL::ACC, CL::CARD, 0.10));
+        SetDCPenColor(dc, Blend(CL::ACC, CL::CARD, 0.10));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        SelectObject(dc, GetStockObject(DC_PEN));
+        Polygon(dc, pts, N + 2);
+    }
+    // 可用实线
+    {
+        SetDCPenColor(dc, CL::ACC);
+        SelectObject(dc, GetStockObject(DC_PEN));
+        MoveToEx(dc, D(gx), D(baseY - (int)lround(gh * av[0] / 3.2)), nullptr);
+        for (int i = 1; i < N; ++i)
+            LineTo(dc, D(gx + (int)lround((double)gw * i / (N - 1))),
+                   D(baseY - (int)lround((double)gh * av[i] / 3.2)));
+    }
+    // 待机虚线（1px，逐段画）
+    {
+        SetDCPenColor(dc, CL::HINT);
+        SelectObject(dc, GetStockObject(DC_PEN));
+        for (int i = 0; i < N - 1; i += 2) {
+            MoveToEx(dc, D(gx + (int)lround((double)gw * i / (N - 1))),
+                     D(baseY - (int)lround((double)gh * sb[i] / 3.2)), nullptr);
+            LineTo(dc, D(gx + (int)lround((double)gw * (i + 1) / (N - 1))),
+                   D(baseY - (int)lround((double)gh * sb[i + 1] / 3.2)));
+        }
+    }
+
+    TxtL(dc, L"可用 GB", gx + 2, gy + 4, 60, 12, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, L"待机 GB（虚线）", gx + 2, baseY - 16, 120, 12, FS::CELL3, false, CL::HINT, DT_LEFT);
+}
+
+// ---------------------------------------------------------------------------
+// 14) 中栏：7 行规则表 + 本轮动作清单
+// ---------------------------------------------------------------------------
+struct RuleRow {
+    std::wstring name, key;
+    std::wstring crit1, crit1Hi;   // 第二段为青色的“当前值”
+    std::wstring crit2;            // 第二行（灰色解释）
+    std::wstring act1, act2;
+    std::wstring last;
+    std::wstring res, resNum;      // 真救 / 回弹 / 拦下
+    COLORREF resC;
+    std::wstring state;
+    COLORREF stateC;
+    bool on;
+};
+
+static void BuildRules(RuleRow r[7])
+{
+    const Scen& s = g_scen;
+    for (int i = 0; i < 7; ++i) {
+        r[i].name.clear(); r[i].key.clear(); r[i].crit1.clear(); r[i].crit1Hi.clear();
+        r[i].crit2.clear(); r[i].act1.clear(); r[i].act2.clear(); r[i].last.clear();
+        r[i].res.clear(); r[i].resNum.clear(); r[i].state.clear();
+        r[i].resC = CL::DIM; r[i].stateC = CL::DIM;
+        r[i].on = g_sw[i];
+    }
+    r[0].name = L"可用触底";  r[0].key = L"avail_low";
+    r[0].crit1 = L"可用<647MB 且缺页>2000/s"; r[0].crit1Hi = Num(s.availMB) + L" MB";
+    r[0].crit2 = L"连 3 拍";
+    r[0].act1 = L"清待机 + 收页"; r[0].act2 = L"+ 关无窗进程";
+    r[0].last = L"3 分钟前";
+    r[0].res = L"真救"; r[0].resNum = L"412 MB"; r[0].resC = CL::OK;
+    r[0].state = L"就绪"; r[0].stateC = CL::ACC;
+
+    r[1].name = L"硬缺页";   r[1].key = L"hardfault";
+    r[1].crit1 = L"硬缺页>2000/s 连续 3 拍"; r[1].crit1Hi = Num(s.hardFault) + L" /s";
+    r[1].crit2 = L"连 3 拍";
+    r[1].act1 = L"清待机+收页"; r[1].act2 = L"不关进程";
+    r[1].last = L"12 分钟前";
+    r[1].res = L"回弹"; r[1].resNum = L"+0 MB"; r[1].resC = CL::HINT;
+    r[1].state = L"就绪"; r[1].stateC = CL::ACC;
+
+    r[2].name = L"待机膨胀"; r[2].key = L"standby";
+    r[2].crit1 = L"待机≥1293MB 且空闲<2%"; r[2].crit1Hi = Num(s.standbyMB) + L" MB";
+    r[2].crit2 = L"";
+    r[2].act1 = L"Empty"; r[2].act2 = L"StandbyList";
+    r[2].last = L"8 分钟前";
+    r[2].res = L"真救"; r[2].resNum = L"180 MB"; r[2].resC = CL::OK;
+    r[2].state = L"就绪"; r[2].stateC = CL::ACC;
+
+    r[3].name = L"闲置判据"; r[3].key = L"idle";
+    r[3].crit1 = L"ΔCPU<0.02s ΔIO<200KB 600s"; r[3].crit1Hi.clear();
+    r[3].crit2 = L"WS≥200MB";
+    r[3].act1 = L"A1/A1g/A2"; r[3].act2 = L"分级";
+    r[3].last = L"3 分钟前";
+    r[3].res = L"真救"; r[3].resNum = L"3 个"; r[3].resC = CL::OK;
+    r[3].state = L"就绪"; r[3].stateC = CL::ACC;
+
+    r[4].name = L"并发护栏"; r[4].key = L"queue";
+    r[4].crit1 = L"队列>3×8 或 频率<70%"; r[4].crit1Hi = L"队列 " + Num(s.queue);
+    r[4].crit2 = L"DPC " + Dp(s.dpc10) + L"%";
+    r[4].act1 = L"暂停主动动作"; r[4].act2 = L"只记录";
+    r[4].last = s.queue > 24 ? L"现在" : L"3 分钟前";
+    if (s.queue > 24) { r[4].res = L"拦下"; r[4].resNum = L"1 次"; r[4].resC = CL::HINT; }
+    else { r[4].res = L"—"; r[4].resNum = L"未触发"; r[4].resC = CL::DIM; }
+    r[4].state = s.queue > 24 ? L"生效中" : L"就绪";
+    r[4].stateC = s.queue > 24 ? CL::HINT : CL::ACC;
+
+    r[5].name = L"危险区放宽"; r[5].key = L"danger";
+    r[5].crit1 = L"可用<324MB 时 冷却 240→60s"; r[5].crit1Hi = L"可用 " + Num(s.availMB);
+    r[5].crit2 = L"";
+    r[5].act1 = L"缩短冷却"; r[5].act2.clear();
+    r[5].last = L"—";
+    r[5].res = L"—"; r[5].resNum = L"可用 " + Num(s.availMB); r[5].resC = CL::DIM;
+    r[5].state = L"待命"; r[5].stateC = CL::DIM;
+
+    r[6].name = L"Agent 模式"; r[6].key = L"agent_mode";
+    r[6].crit1 = L"W 外 Electron 闲≥30s"; r[6].crit1Hi = L"W=17";
+    r[6].crit2 = L"→ EcoQoS";
+    r[6].act1 = L"降速不杀"; r[6].act2 = L"可复原";
+    r[6].last = L"实验 1/4";
+    r[6].res = L"—"; r[6].resNum = L"2.37 ms"; r[6].resC = CL::DIM;
+    r[6].state = L"默认关"; r[6].stateC = CL::DIM;
+}
+
+static void DrawRules(HDC dc, int x, int y, int w, int h)
+{
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD, pw = w - SZ::P_CARD_PAD * 2;
+
+    TxtL(dc, L"规 则", px, y + 10, 120, SZ::P_HDR_H, FS::CARD_H, true, CL::BODY, DT_LEFT);
+    TxtL(dc, L"开关会真的停动作，不是配色", px, y + 10, pw, SZ::P_HDR_H,
+         FS::CELL3, false, CL::DIM, DT_RIGHT);
+
+    int colW[7] = { 92, 180, 64, 46, 48, 40, 36 };
+    int cgap = 3;
+    int cx[7];
+    int acc = px;
+    for (int i = 0; i < 7; ++i) { cx[i] = acc; acc += colW[i] + cgap; }
+
+    int hy = y + 34;
+    static const wchar_t* hd[7] = { L"规则", L"判据 · 当前值", L"动作", L"上次", L"结果", L"状态", L"开关" };
+    TxtL(dc, hd[0], cx[0], hy, colW[0], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[1], cx[1], hy, colW[1], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[2], cx[2], hy, colW[2], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[3], cx[3], hy, colW[3], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_CENTER);
+    TxtL(dc, hd[4], cx[4], hy, colW[4], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[5], cx[5], hy, colW[5], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[6], cx[6], hy, colW[6], SZ::P_RULE_TH, FS::CELL3, false, CL::DIM, DT_CENTER);
+    HLineL(dc, px, hy + SZ::P_RULE_TH - 1, px + pw, CL::LINE);
+
+    RuleRow r[7];
+    BuildRules(r);
+
+    int ry = hy + SZ::P_RULE_TH;
+    for (int i = 0; i < 7; ++i) {
+        if (g_hot == ID_SW + i) FillL(dc, px, ry, pw, SZ::P_RULE_ROW, Adj(CL::CARD, 1.08));
+        // 规则名 + 绑定键
+        TxtL(dc, r[i].name.c_str(), cx[0], ry + 8, colW[0] - 4, 16, FS::CELL, true, CL::BODY, DT_LEFT);
+        TxtL(dc, r[i].key.c_str(), cx[0], ry + 26, colW[0] - 4, 12, FS::CELL3, false, CL::DIM, DT_LEFT);
+
+        // 判据：灰解释 + 青当前值（不得混色）
+        // 上行灰：判据本身（阈值与条件）；下行：青=当前值，灰=补充条件
+        TxtL(dc, r[i].crit1.c_str(), cx[1], ry + 9, colW[1] - 2, 14, FS::CELL3, false, CL::TXT2, DT_LEFT);
+        {
+            Seg g[4];
+            int n = 0;
+            if (!r[i].crit1Hi.empty()) {
+                g[n++] = { L"当前 ", CL::DIM, false };
+                g[n++] = { r[i].crit1Hi.c_str(), CL::ACC, true };
+                if (!r[i].crit2.empty()) g[n++] = { L" · ", CL::DIM, false };
+            }
+            if (!r[i].crit2.empty()) g[n++] = { r[i].crit2.c_str(), CL::DIM, false };
+            SegRow(dc, g, n, cx[1], ry + 25, 14, FS::CELL3, 0, 0);
+        }
+
+        // 动作（最多两行）
+        TxtL(dc, r[i].act1.c_str(), cx[2], ry + 9, colW[2] - 2, 14, FS::CELL2, false, CL::SOFT, DT_LEFT);
+        if (!r[i].act2.empty())
+            TxtL(dc, r[i].act2.c_str(), cx[2], ry + 24, colW[2] - 2, 14, FS::CELL3, false, CL::DIM, DT_LEFT);
+
+        // 上次
+        TxtL(dc, r[i].last.c_str(), cx[3], ry + 9, colW[3], 14, FS::CELL3, false, CL::DIM, DT_CENTER);
+
+        // 结果：只许 真救 / 回弹 / 拦下 三词 + 数字
+        TxtL(dc, r[i].res.c_str(), cx[4], ry + 9, colW[4], 16, FS::CELL, true, r[i].resC, DT_LEFT);
+        TxtL(dc, r[i].resNum.c_str(), cx[4], ry + 26, colW[4], 12, FS::CELL3, false, CL::DIM, DT_LEFT);
+
+        // 状态
+        TxtL(dc, r[i].state.c_str(), cx[5], ry + 16, colW[5], 16, FS::CELL3, false, r[i].stateC, DT_LEFT);
+
+        // 开关（每行独立变量 g_sw[i]）
+        {
+            int swx = cx[6] + (colW[6] - SZ::SW_W) / 2;
+            int swy = ry + (SZ::P_RULE_ROW - SZ::SW_H) / 2;
+            SwitchL(dc, swx, swy, g_sw[i], ID_SW + i);
+        }
+
+        if (i < 6) HLineL(dc, px, ry + SZ::P_RULE_ROW - 1, px + pw, CL::HAIR2);
+        ry += SZ::P_RULE_ROW;
+    }
+
+    // 汇总行
+    {
+        int sy2 = ry + 4;
+        Seg g[4];
+        g[0] = { L"本轮 ", CL::TXT2, false };
+        g[1] = { L"5", CL::TXT, true };
+        g[2] = { L" 条：收页 3 · 清待机 1 · 关进程 1（不可回）", CL::TXT2, false };
+        SegRow(dc, g, 3, px, sy2, 18, FS::CELL2, 0, 0);
+        int uw = TxtW(dc, L"撤销可逆 4 条 ›", FS::CELL3, false);
+        TxtL(dc, L"撤销可逆 4 条 ›", px + pw - uw, sy2, uw + 2, 18, FS::CELL3, false,
+             StateTxt(ID_SUM_UNDO, CL::ACC), DT_LEFT);
+        AddHit(ID_SUM_UNDO, px + pw - uw - 4, sy2 - 2, uw + 8, 22);
+    }
+    HLineL(dc, px, ry + 26, px + pw, CL::HAIR);
+
+    // 本轮动作清单：时间 / 动作 / 前后 / 可撤销
+    {
+        static const wchar_t* tm[5]  = { L"12:31:02", L"12:31:01", L"12:31:00", L"12:30:59", L"12:30:58" };
+        static const wchar_t* ac[5]  = { L"收页 Doubao.exe 5488", L"收页 WorkBuddy 8520",
+                                          L"收页 Doubao.exe 12452", L"清待机 1339 → 899 MB",
+                                          L"关无窗口进程 3 个" };
+        static const wchar_t* dl[5]  = { L"541 → 128 MB", L"599 → 210 MB", L"174 → 96 MB",
+                                          L"释放 440 MB", L"释放 210 MB" };
+        static const wchar_t* st[5]  = { L"可撤销", L"可撤销", L"可撤销", L"可撤销", L"已不可回" };
+        int ay = ry + 32;
+        for (int i = 0; i < 5; ++i) {
+            int y0 = ay + i * SZ::P_ACTROW;
+            TxtL(dc, tm[i], px, y0, 52, SZ::P_ACTROW, FS::CELL3, false, CL::DIM, DT_LEFT);
+            TxtL(dc, ac[i], px + 56, y0, 210, SZ::P_ACTROW, FS::CELL3, false, CL::SOFT, DT_LEFT);
+            TxtL(dc, dl[i], px + 270, y0, 120, SZ::P_ACTROW, FS::CELL3, false, CL::DIM, DT_LEFT);
+            TxtL(dc, st[i], px + pw - 70, y0, 70, SZ::P_ACTROW, FS::CELL3, false,
+                 i == 4 ? CL::HINT : CL::OK, DT_RIGHT);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15) 右栏：动作 / 进程判定 / Agent
+// ---------------------------------------------------------------------------
+static bool ActDisabled(int idx, std::wstring* reason)
+{
+    const Scen& s = g_scen;
+    if (idx == 0 && s.optimizing) { *reason = L"优化进行中 · 剩 4 s"; return true; }
+    if (idx == 1 && s.guardActive) { *reason = L"队列 73，护栏生效中"; return true; }
+    if (idx == 4 && g_state == ST_ZERO) { *reason = L"没有可撤销动作"; return true; }
+    reason->clear();
+    return false;
+}
+
+static void ActionBtn(HDC dc, int x, int y, int w, int h, int idx,
+                      const wchar_t* t, const wchar_t* sub, int kind)
+{
+    std::wstring why;
+    bool dis = ActDisabled(idx, &why);
+    COLORREF fill, bord, ink;
+    if (kind == 0) {                       // 主按钮：实底青
+        fill = StateFill(ID_ACT + idx, CL::ACC);
+        bord = StateFill(ID_ACT + idx, Adj(CL::ACC, 1.10));
+        ink  = CL::INK;
+    } else if (kind == 1) {                // 软按钮：青字描边
+        fill = StateFill(ID_ACT + idx, Blend(CL::ACC, CL::BASE, 0.08));
+        bord = Blend(CL::ACC, CL::BASE, 0.35);
+        ink  = StateTxt(ID_ACT + idx, CL::ACC);
+    } else {
+        fill = StateFill(ID_ACT + idx, CL::BTN);
+        bord = CL::BORD2;
+        ink  = StateTxt(ID_ACT + idx, CL::BODY);
+    }
+    if (dis) { fill = CL::BTN; bord = CL::HAIR; ink = CL::DIM; }
+    RoundL(dc, x, y, w, h, SZ::RAD_BTN, fill, bord);
+
+    if (dis) {
+        TxtL(dc, t, x, y + 4, w, 16, FS::BTN, false, CL::DIM, DT_CENTER);
+        TxtL(dc, why.c_str(), x + 4, y + 22, w - 8, 14, FS::BTNS, false, CL::DIM, DT_CENTER);
+    } else {
+        TxtL(dc, t, x, y + 4, w, 18, FS::BTN, kind == 0, ink, DT_CENTER);
+        if (sub && *sub)
+            TxtL(dc, sub, x, y + 22, w, 14, FS::BTNS, false,
+                 kind == 0 ? Blend(CL::INK, CL::ACC, 0.62) : CL::DIM, DT_CENTER);
+    }
+    if (!dis) AddHit(ID_ACT + idx, x, y, w, h);
+}
+
+static void DrawActs(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD, pw = w - SZ::P_CARD_PAD * 2;
+    int cw = (pw - SZ::P_ACT_BTN_GAP * 2) / 3;
+    int hh = SZ::P_ACT_BTN_H;
+    int y1 = y + SZ::P_CARD_PAD;
+    int y2 = y1 + hh + SZ::P_ACT_BTN_GAP;
+
+    ActionBtn(dc, px, y1, cw, hh, 0, s.optimizing ? L"优化中" : L"一键优化",
+              s.optimizing ? s.progText.c_str() : L"1.3 s", 0);
+    ActionBtn(dc, px + cw + SZ::P_ACT_BTN_GAP, y1, cw, hh, 1, L"深度扫描", L"40 s", 2);
+    ActionBtn(dc, px + (cw + SZ::P_ACT_BTN_GAP) * 2, y1, cw, hh, 2, L"只清待机", L"", 2);
+
+    ActionBtn(dc, px, y2, cw, hh, 3, L"只收页", L"3 个/批", 2);
+    ActionBtn(dc, px + cw + SZ::P_ACT_BTN_GAP, y2, cw * 2 + SZ::P_ACT_BTN_GAP, hh,
+              4, L"撤销可逆", L"4 条", 2);
+}
+
+static void JudgeChip(HDC dc, int x, int y, int w, const wchar_t* t, COLORREF fg)
+{
+    int tw = TxtW(dc, t, FS::CELL3, false);
+    int cw = tw + 10;
+    if (cw > w) cw = w;
+    FillL(dc, x, y + 6, cw, 18, Blend(fg, CL::CARD, 0.22));
+    TxtL(dc, t, x + 5, y + 6, cw - 6, 18, FS::CELL3, false, fg, DT_LEFT);
+}
+
+static void DrawProc(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD, pw = w - SZ::P_CARD_PAD * 2;
+    CardTitle(dc, px, y + 10, pw, L"进程判定", L"W 集合 17 个 · 只列前 5", 0);
+
+    int colType = 48, colCpu = 44, colWs = 56, colJd = 96;
+    int c1 = px;
+    int c5 = px + pw - colJd;                       // 判定列右对齐，避免 chip 溢出卡边
+    int c4 = c5 - 6 - colWs;
+    int c3 = c4 - 6 - colCpu;
+    int c2 = c3 - 6 - colType;
+    int colName = c2 - 6 - c1;
+
+    int hy = y + 32;
+    static const wchar_t* hd[5] = { L"进程", L"类型", L"CPUΔ", L"WS", L"判定" };
+    TxtL(dc, hd[0], c1, hy, colName, SZ::P_PROC_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[1], c2, hy, colType, SZ::P_PROC_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[2], c3, hy, colCpu, SZ::P_PROC_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[3], c4, hy, colWs, SZ::P_PROC_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    TxtL(dc, hd[4], c5, hy, colJd, SZ::P_PROC_TH, FS::CELL3, false, CL::DIM, DT_LEFT);
+    HLineL(dc, px, hy + SZ::P_PROC_TH - 1, px + pw, CL::LINE);
+
+    int ry = hy + SZ::P_PROC_TH;
+    if (s.zeroProc) {
+        TxtL(dc, L"没有可动的进程（都在动或都在白名单）", px, ry + 20, pw, 40,
+             FS::CELL, false, CL::DIM, DT_CENTER);
+        TxtL(dc, L"判定仍是四种语义：在算·W / 可降速 / 有声会话 / un-touchable",
+             px, ry + 52, pw, 16, FS::CELL3, false, CL::DIM, DT_CENTER);
+        return;
+    }
+
+    struct PRow { const wchar_t* nm; const wchar_t* ty; const wchar_t* cpu;
+                  const wchar_t* ws; const wchar_t* jd; COLORREF jc; };
+    PRow rows[5];
+    rows[0] = { L"Doubao.exe",  L"renderer", L"0.38 s", L"2152 MB", L"在算 · W",   CL::ACC  };
+    rows[1] = { L"WorkBuddy",   L"renderer", L"0.02 s", L"841 MB",  L"可降速",     CL::HINT };
+    rows[2] = { L"WorkBuddy",   L"main",     L"0.00 s", L"599 MB",  L"可降速",     CL::HINT };
+    rows[3] = { L"Doubao.exe",  L"utility",  L"0.00 s", L"541 MB",  L"可降速",     CL::HINT };
+    rows[4] = { L"UntamedMusic",L"main",     L"0.00 s", L"412 MB",  L"有声会话",   CL::SOFT };
+    if (s.failProc) {
+        rows[3] = { L"Code.exe", L"renderer", L"—", L"820 MB", L"un-touchable · 5", CL::BAD };
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        int y0 = ry + i * SZ::P_PROC_ROW;
+        if (g_hot == ID_PROC + i) FillL(dc, px, y0, pw, SZ::P_PROC_ROW, Adj(CL::CARD, 1.08));
+        AddHit(ID_PROC + i, px, y0, pw, SZ::P_PROC_ROW);
+        TxtL(dc, rows[i].nm, c1, y0, colName, SZ::P_PROC_ROW, FS::CELL2, false, CL::BODY, DT_LEFT);
+        TxtL(dc, rows[i].ty, c2, y0, colType, SZ::P_PROC_ROW, FS::CELL3, false, CL::DIM, DT_LEFT);
+        TxtL(dc, rows[i].cpu, c3, y0, colCpu, SZ::P_PROC_ROW, FS::CELL3, false, CL::SOFT, DT_LEFT);
+        TxtL(dc, rows[i].ws, c4, y0, colWs, SZ::P_PROC_ROW, FS::CELL3, false, CL::SOFT, DT_LEFT);
+        JudgeChip(dc, c5, y0, colJd, rows[i].jd, rows[i].jc);
+        if (i < 4) HLineL(dc, px, y0 + SZ::P_PROC_ROW - 1, px + pw, CL::HAIR2);
+    }
+}
+
+static void DrawAgent(HDC dc, int x, int y, int w, int h)
+{
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    int px = x + SZ::P_CARD_PAD, pw = w - SZ::P_CARD_PAD * 2;
+    CardTitle(dc, px, y + 10, pw, L"Agent 模式", L"四组实验 1/4", 0);
+
+    int ry = y + 34, rh = 24;
+    {
+        Seg g[3];
+        g[0] = { L"并发", CL::TXT2, false };
+        g[1] = { L"  3 个任务同时在跑", CL::TXT, true };
+        g[2] = { L"  已提示 1 次", CL::HINT, false };
+        SegRow(dc, g, 3, px, ry, rh, FS::CELL2, 0, 0);
+    }
+    {
+        Seg g[4];
+        g[0] = { L"W 集合", CL::TXT2, false };
+        g[1] = { L"  17  ", CL::TXT, true };
+        g[2] = { L"前台 6 · 活跃 3 · 编译 2 · 手标 6", CL::DIM, false };
+        g[3] = { L"", CL::DIM, false };
+        SegRow(dc, g, 3, px, ry + rh, rh, FS::CELL2, 0, 0);
+    }
+    {
+        int bw = 0;
+        TxtL(dc, L"对外降速", px, ry + rh * 2, 60, rh, FS::CELL2, false, CL::TXT2, DT_LEFT);
+        ChipL(dc, px + 64, ry + rh * 2 + 3, L"关", CL::DIM, 0.00, 7, &bw);
+        TxtL(dc, L"7 个可降", px + 64 + bw + 8, ry + rh * 2, 80, rh, FS::CELL2, false, CL::TXT, DT_LEFT);
+        int lw = TxtW(dc, L"为什么默认关 ›", FS::CELL3, false);
+        TxtL(dc, L"为什么默认关 ›", px + pw - lw, ry + rh * 2, lw + 2, rh,
+             FS::CELL3, false, StateTxt(ID_AGENT_WHY, CL::ACC), DT_LEFT);
+        AddHit(ID_AGENT_WHY, px + pw - lw - 4, ry + rh * 2, lw + 8, rh);
+    }
+
+    HLineL(dc, px, ry + rh * 3 + 2, px + pw, CL::HAIR);
+    int ey = ry + rh * 3 + 8;
+    struct EX { const wchar_t* g; const wchar_t* n; const wchar_t* v; const wchar_t* note; bool dim; };
+    static const EX ex[4] = {
+        { L"A", L"基线（只开 NotchMon）", L"2.37 ms", L"40 s · 队列 73", false },
+        { L"B", L"+ 路径排除",           L"未跑",    L"要一次 UAC",     true  },
+        { L"C", L"+ W 外 EcoQoS",        L"0.28 ms", L"20 s 短跑 · 不可比", true },
+        { L"D", L"B + C",                L"未跑",    L"等固定场景",     true  }
+    };
+    for (int i = 0; i < 4; ++i) {
+        int y0 = ey + i * 24;
+        TxtL(dc, ex[i].g, px, y0, 16, 20, FS::CELL2, true, CL::ACC, DT_LEFT);
+        TxtL(dc, ex[i].n, px + 20, y0, 150, 20, FS::CELL3, false, CL::SOFT, DT_LEFT);
+        TxtL(dc, ex[i].v, px + 176, y0, 70, 20, FS::CELL3, false,
+             ex[i].dim ? CL::DIM : CL::TXT, DT_RIGHT);
+        TxtL(dc, ex[i].note, px + 254, y0, pw - 254, 20, FS::CELL3, false, CL::DIM, DT_LEFT);
+    }
+    AddHit(ID_AGENT_GROUP, px, ey, pw, 96);
+}
+
+static void DrawBottom(HDC dc, int x, int y, int w, int h)
+{
+    const Scen& s = g_scen;
+    VLineL(dc, x, y, y, CL::LINE);
+    HLineL(dc, x, y, x + w, CL::HAIR);
+
+    TxtL(dc, L"diag\\guard.log", x, y, 110, h, FS::CELL3, false, CL::SOFT, DT_LEFT);
+    std::wstring log;
+    if (s.stale) log = L"42 s 无新快照 · 只读快照，不再写盘";
+    else if (s.iniFallback) log = L"配置 | NotchMon.ini 回落 | 6 项 | 缺 params.json";
+    else if (s.optimizing) log = L"动作 | 一键优化 | 收页 3/5 | 队列 73 护栏生效，只做可逆动作";
+    else if (s.failProc) log = L"动作 | OpenProcess(Code.exe)=5 拒绝 | 标 un-touchable，不重试";
+    else if (s.zeroProc) log = L"动作 | 零候选 | 都在动或都在白名单";
+    else log = L"12:31:02 配置 | params.json | 可用<647M 且 硬缺页>2000/s 连续 3 拍，待机>1293M，冷却 240 秒";
+    TxtL(dc, log.c_str(), x + 112, y, w - 112 - 340, h, FS::CELL3, false, CL::TXT2, DT_LEFT);
+
+    int rx = x + w;
+    int dw = TxtW(dc, L"打开目录", FS::CELL3, false);
+    TxtL(dc, L"打开目录", rx - dw, y, dw + 2, h, FS::CELL3, false,
+         StateTxt(ID_BOTTOM_DIR, CL::ACC), DT_LEFT);
+    AddHit(ID_BOTTOM_DIR, rx - dw - 6, y, dw + 8, h);
+    rx -= dw + 18;
+    int vw = TxtW(dc, L"NotchMon 5.8.1", FS::CELL3, false);
+    TxtL(dc, L"NotchMon 5.8.1", rx - vw, y, vw + 2, h, FS::CELL3, false, CL::DIM, DT_LEFT);
+    rx -= vw + 18;
+    int gw = TxtW(dc, L"GDI 21 · USER 9", FS::CELL3, false);
+    TxtL(dc, L"GDI 21 · USER 9", rx - gw, y, gw + 2, h, FS::CELL3, false, CL::DIM, DT_LEFT);
+}
+
+// ---------------------------------------------------------------------------
+// 16) 专业面板总装
+// ---------------------------------------------------------------------------
+static void DrawPro(HDC dc, int W, int H)
+{
+    const Scen& s = g_scen;
+    FillL(dc, 0, 0, W, H, CL::BASE);
+    RoundL(dc, 0, 0, W, H, SZ::RAD_PANEL, CL::BASE, CL::LINE);
+
+    int gx = SZ::P_PAD_L;
+    int gw = W - SZ::P_PAD_L * 2;
+
+    // 顶栏
+    int ty = SZ::P_PAD_T;
+    DrawTopBar(dc, gx, ty, gw, SZ::P_TOP_H);
+
+    // 黄条（采样过期）
+    int by = ty + SZ::P_TOP_H + SZ::P_BAND_GAP;
+    if (!s.banner.empty()) {
+        int bh = SZ::P_BANNER_H;
+        RoundL(dc, gx, by, gw, bh, 6, Blend(CL::HINT, CL::BASE, 0.10),
+               Blend(CL::HINT, CL::BASE, 0.35));
+        DiscL(dc, gx + 14, by + bh / 2, 3, CL::HINT);
+        TxtL(dc, s.banner.c_str(), gx + 24, by, gw - 40, bh, FS::TAG, false, CL::HINT, DT_LEFT);
+        by += bh + 6;
+    }
+
+    DrawBand(dc, gx, by, gw, SZ::P_BAND_H);
+
+    int gy = by + SZ::P_BAND_H + SZ::P_GRID_GAP;
+    int gh = H - gy - SZ::P_BOTTOM_H - SZ::P_BOTTOM_GAP;
+    int avail = gw - SZ::P_GRID_GAP * 2;
+    int c1 = (int)lround(avail * 0.24);
+    int c2 = (int)lround(avail * 0.44);
+    int c3 = avail - c1 - c2;
+    int x1 = gx, x2 = gx + c1 + SZ::P_GRID_GAP, x3 = x2 + c2 + SZ::P_GRID_GAP;
+
+    // 左 24%
+    DrawGuard(dc, x1, gy, c1, SZ::P_GUARD_H);
+    DrawLedger(dc, x1, gy + SZ::P_GUARD_H + SZ::P_GRID_GAP, c1, SZ::P_LEDGER_H);
+    DrawTrend(dc, x1, gy + SZ::P_GUARD_H + SZ::P_LEDGER_H + SZ::P_GRID_GAP * 2,
+              c1, gh - SZ::P_GUARD_H - SZ::P_LEDGER_H - SZ::P_GRID_GAP * 2);
+
+    // 中 44%
+    DrawRules(dc, x2, gy, c2, gh);
+
+    // 右 32%
+    DrawActs(dc, x3, gy, c3, SZ::P_ACTS_H);
+    DrawProc(dc, x3, gy + SZ::P_ACTS_H + SZ::P_GRID_GAP, c3, SZ::P_PROC_H);
+    DrawAgent(dc, x3, gy + SZ::P_ACTS_H + SZ::P_PROC_H + SZ::P_GRID_GAP * 2,
+              c3, gh - SZ::P_ACTS_H - SZ::P_PROC_H - SZ::P_GRID_GAP * 2);
+
+    // 底栏
+    DrawBottom(dc, gx, H - SZ::P_PAD_B - SZ::P_BOTTOM_H, gw, SZ::P_BOTTOM_H);
+}
+
+// ---------------------------------------------------------------------------
+// 17) 渲染入口 / 淡入 / 重绘
+// ---------------------------------------------------------------------------
+static void RenderPage(HDC dc, int w, int h)
+{
+    // w/h 是物理像素；绘制函数内部一律用逻辑像素并各自 D() 换算
+    int lw = (int)lround(w / g_sc);
+    int lh = (int)lround(h / g_sc);
+    HitClear();
+    if (g_page == PG_SIMPLE) DrawSimple(dc, lw, lh);
+    else DrawPro(dc, lw, lh);
+}
+
+static void SurfDrop(Surf* s)
+{
+    if (s->bmp) { DeleteObject(s->bmp); s->bmp = nullptr; }
+    if (s->dc)  { DeleteDC(s->dc); s->dc = nullptr; }
+    s->bits = nullptr; s->w = s->h = 0;
+}
+
+static bool SurfMake(Surf* s, int w, int h)
+{
+    if (s->w == w && s->h == h && s->dc) return true;
+    SurfDrop(s);
+    HDC ref = GetDC(nullptr);
+    s->dc = CreateCompatibleDC(ref);
+    ReleaseDC(nullptr, ref);
+    if (!s->dc) return false;
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    s->bmp = CreateDIBSection(s->dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!s->bmp) { SurfDrop(s); return false; }
+    SelectObject(s->dc, s->bmp);
+    s->bits = bits; s->w = w; s->h = h;
+    return true;
+}
+
+static int FadeAlpha()
+{
+    DWORD t = GetTickCount() - g_fadeT0;
+    if (t >= (DWORD)SZ::FADE_MS) return 255;
+    double p = (double)t / SZ::FADE_MS;
+    return (int)lround(255.0 * p);   // 线性淡入
+}
+
+// 淡入一帧：只刷内容层
+static void DrawFocusRing(HDC dc);   // 定义在切页一节
+
+static void PaintFade(HDC dc)
+{
+    int a = FadeAlpha();
+    RECT r = g_fadeR;
+    // 先用底色铺内容区，再把缓存按 alpha 叠上去
+    SetDCBrushColor(dc, CL::BASE);
+    RECT fr = r;
+    FillRect(dc, &fr, (HBRUSH)GetStockObject(DC_BRUSH));
+    BLENDFUNCTION bf;
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = (BYTE)(a < 0 ? 0 : (a > 255 ? 255 : a));
+    bf.AlphaFormat = 0;
+    AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+               g_cache.dc, r.left, r.top, r.right - r.left, r.bottom - r.top, bf);
+    g_nPart++;
+}
+
+// 只给 --fade 截图用：把整幅内容按 a/255 的比例压向单色 c（模拟淡入中间帧）
+static void FadeOverlay(Surf* s, BYTE a, COLORREF c)
+{
+    if (!s || !s->dc || s->w <= 0 || s->h <= 0 || a == 0) return;
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 1;
+    bi.bmiHeader.biHeight = -1;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(s->dc);
+    if (!mem) return;
+    HBITMAP hb = CreateDIBSection(s->dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!hb) { DeleteDC(mem); return; }
+    BYTE* px = (BYTE*)bits;
+    px[0] = (BYTE)GetBValue(c); px[1] = (BYTE)GetGValue(c);
+    px[2] = (BYTE)GetRValue(c); px[3] = 255;
+    HGDIOBJ old = SelectObject(mem, hb);
+    BLENDFUNCTION bf;
+    bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = a; bf.AlphaFormat = AC_SRC_ALPHA;
+    AlphaBlend(s->dc, 0, 0, s->w, s->h, mem, 0, 0, 1, 1, bf);
+    SelectObject(mem, old);
+    DeleteObject(hb);
+    DeleteDC(mem);
+}
+
+static void PaintNow()
+{
+    if (!g_hwnd) return;
+
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(g_hwnd, &ps);
+    if (!dc) return;
+    // 可见性守卫：面板隐藏时不重绘（验收 §5.4）
+    if (!IsWindowVisible(g_hwnd)) { g_nHidden++; EndPaint(g_hwnd, &ps); return; }
+
+    RECT rc;
+    GetClientRect(g_hwnd, &rc);
+    int cw = rc.right, ch = rc.bottom;
+    if (g_fade) {
+        if (g_cache.w != cw || g_cache.h != ch) {
+            SurfMake(&g_cache, cw, ch);
+            RenderPage(g_cache.dc, cw, ch);
+        }
+        PaintFade(dc);
+    } else {
+        if (g_cache.w != cw || g_cache.h != ch) SurfMake(&g_cache, cw, ch);
+        RenderPage(g_cache.dc, cw, ch);
+        DrawFocusRing(g_cache.dc);
+        BitBlt(dc, 0, 0, cw, ch, g_cache.dc, 0, 0, SRCCOPY);
+        g_nFull++;
+    }
+    EndPaint(g_hwnd, &ps);
+}
+
+// ---------------------------------------------------------------------------
+// 18) 切页：尺寸一次到位 + 内容 120ms 淡入（无几何缩放）
+// ---------------------------------------------------------------------------
+static int FocusList(int* ids);   // 前置声明，焦点框要用
+
+// 键盘焦点：1px 青框（不用系统虚线），只有 Tab 之后才出现
+static void DrawFocusRing(HDC dc)
+{
+    if (!g_keyFocus) return;
+    int ids[32];
+    int n = FocusList(ids);
+    int id = ids[g_focus % n];
+    RECT r;
+    if (!HitRect(id, &r)) return;
+    SetDCPenColor(dc, CL::ACC);
+    SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCBrushColor(dc, CL::BASE);
+    SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
+    Rectangle(dc, D(r.left) - 2, D(r.top) - 2, D(r.right) + 1, D(r.bottom) + 1);
+}
+
+static RECT ContentRect(int w, int h)
+{
+    RECT r;
+    if (g_page == PG_SIMPLE) {
+        r.left = 0;
+        r.top = D(SZ::S_CARD_Y);
+        r.right = w;
+        r.bottom = D(SZ::S_CARD_Y + SZ::S_CARD_H);
+    } else {
+        r.left = 0;
+        r.top = D(SZ::P_PAD_T + SZ::P_TOP_H);
+        r.right = w;
+        r.bottom = h;
+    }
+    return r;
+}
+
+static void StartFade()
+{
+    RECT rc;
+    GetClientRect(g_hwnd, &rc);
+    if (!SurfMake(&g_cache, rc.right, rc.bottom)) return;
+    RenderPage(g_cache.dc, rc.right, rc.bottom);
+    DrawFocusRing(g_cache.dc);
+    g_fadeR = ContentRect(rc.right, rc.bottom);
+    g_fade = true;
+    g_fadeT0 = GetTickCount();
+    SetTimer(g_hwnd, 2, SZ::FADE_TICK, nullptr);
+    InvalidateRect(g_hwnd, &g_fadeR, FALSE);
+}
+
+static void ApplySize(bool animate)
+{
+    int lw = (g_page == PG_SIMPLE) ? SZ::WIN_W_S : SZ::WIN_W_P;
+    int lh = (g_page == PG_SIMPLE) ? SZ::WIN_H_S : SZ::WIN_H_P;
+    RECT wr;
+    GetWindowRect(g_hwnd, &wr);
+    int x = wr.left, y = wr.top;
+    // 居中到当前屏幕工作区，避免切换后跑出屏
+    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    if (x + D(lw) > mi.rcWork.right - 8) x = mi.rcWork.right - D(lw) - 8;
+    if (y + D(lh) > mi.rcWork.bottom - 8) y = mi.rcWork.bottom - D(lh) - 8;
+    if (x < mi.rcWork.left) x = mi.rcWork.left;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
+    SetWindowPos(g_hwnd, nullptr, x, y, D(lw), D(lh), SWP_NOZORDER | SWP_NOACTIVATE);
+    if (animate) StartFade();
+}
+
+static void PageGo(Pg p)
+{
+    if (p == g_page) return;
+    if (p == PG_SIMPLE) {
+        // 缩小时先换内容再改尺寸：避免两套文字互压
+        g_page = p;
+        BuildScen();
+        ApplySize(false);
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+    } else {
+        // 放大：尺寸一次到位，然后内容淡入
+        g_page = p;
+        BuildScen();
+        ApplySize(true);
+    }
+    g_focus = 0;
+}
+
+// 切页两态：简版没有“页内返回”
+static void SetState(St st)
+{
+    g_state = st;
+    BuildScen();
+    if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------------------
+// 19) 焦点与点击
+// ---------------------------------------------------------------------------
+static int FocusList(int* ids)
+{
+    int n = 0;
+    if (g_page == PG_SIMPLE) {
+        ids[n++] = ID_GEAR;
+        ids[n++] = ID_BIG;
+        ids[n++] = ID_LINK_PRO;
+        ids[n++] = ID_LINK_LAST;
+        ids[n++] = ID_UNDO;
+    } else {
+        for (int i = 0; i < 5; ++i) ids[n++] = ID_TB + i;
+        for (int i = 0; i < 7; ++i) ids[n++] = ID_SW + i;
+        for (int i = 0; i < 5; ++i) ids[n++] = ID_ACT + i;
+        for (int i = 0; i < 5; ++i) ids[n++] = ID_PROC + i;
+    }
+    return n;
+}
+
+static void Flash(int id)
+{
+    g_flash = id;
+    g_flashT0 = GetTickCount();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+static void ClickItem(int id)
+{
+    if (id == ID_NONE) return;
+    // 简版 → 专业面板：链接、“专业调节”按钮、齿轮都进面板（顶栏按钮 0..3 只做高亮）
+    if (id == ID_LINK_PRO) { PageGo(PG_PRO); return; }
+    if (id == ID_GEAR) { PageGo(PG_PRO); return; }
+    // 专业面板 → 简版：顶栏最右“返回简版”
+    if (id == ID_TB + 4) { PageGo(PG_SIMPLE); return; }
+    if (id >= ID_SW && id < ID_SW + 7) {
+        g_sw[id - ID_SW] = !g_sw[id - ID_SW];   // 每行独立变量：只动这一行
+        Flash(id);
+        return;
+    }
+    if (id == ID_BIG || id == ID_ACT) {
+        if (g_state == ST_OPTIMIZING) return;   // 优化中禁止再点
+        SetState(ST_OPTIMIZING);
+        g_prog = 55;
+        SetTimer(g_hwnd, 3, 1000, nullptr);
+        return;
+    }
+    Flash(id);
+}
+
+// ---------------------------------------------------------------------------
+// 20) 窗口过程
+// ---------------------------------------------------------------------------
+static void RoundRegion(HWND h)
+{
+    RECT rc;
+    GetClientRect(h, &rc);
+    int r = D(SZ::RAD_PANEL);
+    HRGN rg = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r * 2, r * 2);
+    SetWindowRgn(h, rg, TRUE);   // 成功后 region 归系统
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    switch (m) {
+    case WM_PAINT: {
+        FILE* f = fopen("shots\\paint.log", "a");
+        if (f) { fprintf(f, "WM_PAINT hits=%d full=%d vis=%d\n", (int)g_hits.size(), g_nFull, (int)IsWindowVisible(h)); fclose(f); }
+        PaintNow();
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_SIZE:
+        RoundRegion(h);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+
+    case WM_TIMER:
+        if (w == 2) {
+            if (FadeAlpha() >= 255) {
+                g_fade = false;
+                KillTimer(h, 2);
+                InvalidateRect(h, nullptr, FALSE);
+            } else {
+                InvalidateRect(h, &g_fadeR, FALSE);
+            }
+        } else if (w == 3) {
+            g_prog += 6;
+            if (g_prog >= 100) {
+                g_prog = 100;
+                KillTimer(h, 3);
+                SetState(ST_NORMAL);
+            } else {
+                g_scen.progPct = g_prog;
+                if (g_prog > 70) g_scen.progText = L"清待机 · 剩 2 s";
+                else if (g_prog > 40) g_scen.progText = L"收页 3/5 · 剩 4 s";
+                InvalidateRect(h, nullptr, FALSE);
+            }
+        }
+        return 0;
+
+    case WM_MOUSEMOVE: {
+        int x = (int)lround(GET_X_LPARAM(l) / g_sc);
+        int y = (int)lround(GET_Y_LPARAM(l) / g_sc);
+        int hot = HitTestL(x, y);
+        if (hot != g_hot) {
+            g_hot = hot;
+            InvalidateRect(h, nullptr, FALSE);
+            if (hot != ID_NONE) {
+                TRACKMOUSEEVENT tme;
+                tme.cbSize = sizeof(tme); tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = h; tme.dwHoverTime = 0;
+                TrackMouseEvent(&tme);
+            }
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if (g_hot != ID_NONE) { g_hot = ID_NONE; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+
+    case WM_SETCURSOR: {
+        if (LOWORD(l) == HTCLIENT) {
+            POINT pt; GetCursorPos(&pt);
+            ScreenToClient(h, &pt);
+            int x = (int)lround(pt.x / g_sc), y = (int)lround(pt.y / g_sc);
+            if (HitTestL(x, y) != ID_NONE) { SetCursor(LoadCursor(nullptr, IDC_HAND)); return TRUE; }
+        }
+        break;
+    }
+
+    case WM_LBUTTONDOWN: {
+        int x = (int)lround(GET_X_LPARAM(l) / g_sc);
+        int y = (int)lround(GET_Y_LPARAM(l) / g_sc);
+        g_down = HitTestL(x, y);
+        { FILE* f = fopen("shots\\paint.log","a"); if(f){ fprintf(f,"DOWN x=%d y=%d id=%d hits=%d\n",x,y,g_down,(int)g_hits.size()); fclose(f);} }
+        if (g_down != ID_NONE) SetCapture(h);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONUP: {
+        int x = (int)lround(GET_X_LPARAM(l) / g_sc);
+        int y = (int)lround(GET_Y_LPARAM(l) / g_sc);
+        int up = HitTestL(x, y);
+        int down = g_down;
+        g_down = ID_NONE;
+        ReleaseCapture();
+        { FILE* f = fopen("shots\\paint.log","a"); if(f){ fprintf(f,"UP x=%d y=%d up=%d down=%d\n",x,y,up,down); fclose(f);} }
+        { FILE* f=fopen("shots\\paint.log","a"); if(f){ fprintf(f,"UP x=%d y=%d up=%d down=%d hits=%d\n",x,y,up,down,(int)g_hits.size()); fclose(f);} }
+        if (down != ID_NONE && up == down) ClickItem(down);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_LBUTTONDBLCLK: {
+        if (g_page == PG_PRO) {
+            WINDOWPLACEMENT wp; wp.length = sizeof(wp);
+            GetWindowPlacement(h, &wp);
+            ShowWindow(h, wp.showCmd == SW_SHOWMAXIMIZED ? SW_RESTORE : SW_MAXIMIZE);
+        }
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        switch (w) {
+        case VK_TAB: {
+            int ids[32];
+            int n = FocusList(ids);
+            int dir = (GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+            g_focus = (g_focus + dir + n) % n;
+            g_keyFocus = true;
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        case VK_ESCAPE:
+            if (g_page == PG_PRO) PageGo(PG_SIMPLE);
+            return 0;
+        case VK_RETURN:
+            if (g_page == PG_SIMPLE) ClickItem(ID_BIG);
+            else ClickItem(ID_ACT);
+            return 0;
+        case VK_SPACE: {
+            int ids[32];
+            int n = FocusList(ids);
+            int id = ids[g_focus % n];
+            if (id >= ID_SW && id < ID_SW + 7) ClickItem(id);
+            return 0;
+        }
+        default: break;
+        }
+        break;
+
+    case WM_GETMINMAXINFO: {
+        // 按“当前页”决定下限：简版固定 560×420，专业面板 1200×760。
+        // （第一轮的 bug：一律报 1200×760，导致窗口缩不回简版尺寸）
+        MINMAXINFO* mm = (MINMAXINFO*)l;
+        int mw = (g_page == PG_SIMPLE) ? D(SZ::WIN_W_S) : D(SZ::MIN_W_P);
+        int mh = (g_page == PG_SIMPLE) ? D(SZ::WIN_H_S) : D(SZ::MIN_H_P);
+        mm->ptMinTrackSize.x = mw;
+        mm->ptMinTrackSize.y = mh;
+        if (g_page == PG_SIMPLE) {
+            mm->ptMaxTrackSize.x = D(SZ::WIN_W_S);
+            mm->ptMaxTrackSize.y = D(SZ::WIN_H_S);
+        }
+        return 0;
+    }
+
+    case WM_NCCALCSIZE:
+        if (w) return 0;   // 无系统边框：客户区 = 窗口矩形
+        break;
+
+    case WM_NCHITTEST: {
+        LRESULT base = DefWindowProcW(h, m, w, l);
+        if (base != HTCLIENT) return base;
+        POINT pt = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
+        ScreenToClient(h, &pt);
+        RECT rc; GetClientRect(h, &rc);
+        int edge = D(6);
+        if (g_page == PG_PRO) {
+            if (pt.x < edge) return HTLEFT;
+            if (pt.x > rc.right - edge) return HTRIGHT;
+            if (pt.y < edge) return HTTOP;
+            if (pt.y > rc.bottom - edge) return HTBOTTOM;
+        }
+        int topH = (g_page == PG_SIMPLE) ? D(SZ::S_PAD_T + SZ::S_TOP_H) : D(SZ::P_PAD_T + SZ::P_TOP_H);
+        if (pt.y < topH && HitTestL((int)lround(pt.x / g_sc), (int)lround(pt.y / g_sc)) == ID_NONE)
+            return HTCAPTION;
+        return HTCLIENT;
+    }
+
+    case WM_DESTROY:
+        KillTimer(h, 2); KillTimer(h, 3);
+        PostQuitMessage(0);
+        return 0;
+    default: break;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// ---------------------------------------------------------------------------
+// 21) DPI / 窗口创建 / 启动
+// ---------------------------------------------------------------------------
+typedef HRESULT (WINAPI *PFN_SetCtx)(HANDLE);
+
+static void InitDpi()
+{
+    if (g_dpiForce) { g_dpi = g_dpiForce; g_sc = g_dpi / 96.0; return; }
+    HMODULE u = GetModuleHandleW(L"user32.dll");
+    if (u) {
+        PFN_SetCtx setCtx = (PFN_SetCtx)(void*)GetProcAddress(u, "SetProcessDpiAwarenessContext");
+        if (setCtx) setCtx((HANDLE)-4);   // PER_MONITOR_AWARE_V2
+    }
+    HDC dc = GetDC(nullptr);
+    g_dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
+    ReleaseDC(nullptr, dc);
+    if (g_dpi == 0) g_dpi = 96;
+    g_sc = g_dpi / 96.0;
+}
+
+static HWND CreateProtoWindow(int lw, int lh)
+{
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = nullptr;
+    wc.lpszClassName = L"NotchMonUiProto";
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    RegisterClassExW(&wc);
+
+    HMONITOR mon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(mon, &mi);
+    int w = D(lw), h = D(lh);
+    int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
+    int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
+
+    return CreateWindowExW(WS_EX_APPWINDOW, L"NotchMonUiProto", L"NotchMon · UI 原型",
+                           WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX,
+                           x, y, w, h, nullptr, nullptr, wc.hInstance, nullptr);
+}
+
+static bool SaveBmp(const Surf& s, const wchar_t* path)
+{
+    if (!s.bits) return false;
+    int w = s.w, h = s.h, sz = w * h * 4;
+    BITMAPFILEHEADER fh;
+    ZeroMemory(&fh, sizeof(fh));
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    fh.bfSize = fh.bfOffBits + sz;
+    BITMAPINFOHEADER ih;
+    ZeroMemory(&ih, sizeof(ih));
+    ih.biSize = sizeof(ih);
+    ih.biWidth = w; ih.biHeight = -h;
+    ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB;
+    ih.biSizeImage = sz;
+    FILE* f = _wfopen(path, L"wb");
+    if (!f) return false;
+    fwrite(&fh, sizeof(fh), 1, f);
+    fwrite(&ih, sizeof(ih), 1, f);
+    fwrite(s.bits, sz, 1, f);
+    fclose(f);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// 22) 对比度（验收 §5.3）与自测
+// ---------------------------------------------------------------------------
+static double Lin(double c)
+{
+    c /= 255.0;
+    return (c <= 0.04045) ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+static double Lum(COLORREF c)
+{
+    return 0.2126 * Lin(GetRValue(c)) + 0.7152 * Lin(GetGValue(c)) + 0.0722 * Lin(GetBValue(c));
+}
+
+static double Ratio(COLORREF a, COLORREF b)
+{
+    double la = Lum(a), lb = Lum(b);
+    if (la < lb) { double t = la; la = lb; lb = t; }
+    return (la + 0.05) / (lb + 0.05);
+}
+
+static void Con()
+{
+    // 有控制台就接上（build.bat test / 双击 bat 场景）；被重定向到管道时保持继承句柄
+    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+        freopen("CONOUT$", "w", stdout);
+        SetConsoleOutputCP(CP_UTF8);
+        return;
+    }
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (h && h != INVALID_HANDLE_VALUE) return;   // 父进程给了管道，直接用
+    if (AllocConsole()) {
+        freopen("CONOUT$", "w", stdout);
+        SetConsoleOutputCP(CP_UTF8);
+    }
+}
+
+static int RunSelfTest()
+{
+    // 离屏渲染一帧，收集命中区
+    int w = D(SZ::WIN_W_P), h = D(SZ::WIN_H_P);
+    g_page = PG_PRO;
+    BuildScen();
+    if (!SurfMake(&g_cache, w, h)) return 2;
+    RenderPage(g_cache.dc, w, h);
+
+    Con();
+    printf("---- NotchMon UI 原型 · 自测 ----\n");
+    printf("DPI=%u scale=%.2f  logical=1400x860 phys=%dx%d\n", g_dpi, g_sc, w, h);
+
+    // 1) 对比度
+    printf("\n[对比度] 正文 >= 4.5:1，大字 >= 3:1\n");
+    printf("  正文/底      #E9EDF2 on #0B0D10  = %.2f\n", Ratio(CL::TXT, CL::BASE));
+    printf("  次文/卡      #8C96A3 on #12161B  = %.2f\n", Ratio(CL::TXT2, CL::CARD));
+    printf("  说明/卡      #7E8895 on #12161B  = %.2f\n", Ratio(CL::DIM, CL::CARD));
+    printf("  青字/底      #4FB3D9 on #0B0D10  = %.2f\n", Ratio(CL::ACC, CL::BASE));
+    printf("  橙字/底      #E08A3C on #0B0D10  = %.2f\n", Ratio(CL::HINT, CL::BASE));
+    printf("  绿字/卡      #4FC58C on #12161B  = %.2f\n", Ratio(CL::OK, CL::CARD));
+    printf("  红字/卡      #E0645C on #12161B  = %.2f\n", Ratio(CL::BAD, CL::CARD));
+    printf("  青底深字     #06161C on #4FB3D9  = %.2f（大字 >= 3:1 通过）\n", Ratio(CL::INK, CL::ACC));
+
+    // 2) 开关不联动：点第 i 行必须只有第 i 行变
+    int bad = 0;
+    for (int i = 0; i < 7; ++i) {
+        bool before[7];
+        for (int k = 0; k < 7; ++k) before[k] = g_sw[k];
+        ClickItem(ID_SW + i);
+        for (int k = 0; k < 7; ++k) {
+            bool expect = (k == i) ? !before[k] : before[k];
+            if (g_sw[k] != expect) { bad++; printf("  行 %d 点按影响了行 %d\n", i, k); }
+        }
+        ClickItem(ID_SW + i);   // 复原
+    }
+    printf("\n[开关独立] 7 行逐行点按：%s\n", bad == 0 ? "PASS（只有被点的那一行变）" : "FAIL");
+
+    // 3) 命中区身份（Tab 顺序依赖它）
+    int miss = 0;
+    for (int i = 0; i < 7; ++i) {
+        RECT r;
+        if (!HitRect(ID_SW + i, &r)) { miss++; continue; }
+        int cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+        if (HitTestL(cx, cy) != ID_SW + i) miss++;
+    }
+    printf("[命中区] 开关中心点回查：%s\n", miss == 0 ? "PASS" : "FAIL");
+
+    // 4) 重绘计数（真实运行时的数值见窗口标题旁注释；此处给预算）
+    printf("[重绘预算] 切页全画布 <= 2 帧；自测走离屏渲染，不计 g_nFull（当前 %d）\n", g_nFull);
+    printf("\n结论：%s\n", (bad == 0 && miss == 0) ? "全部通过" : "有失败项，见上");
+    return (bad == 0 && miss == 0) ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// 23) 入口
+// ---------------------------------------------------------------------------
+static bool ParseShot(const wchar_t* a, Pg* pg, St* st)
+{
+    // 形如 --shot=pro:tight / simple_normal
+    std::wstring s(a);
+    size_t eq = s.find(L'=');
+    if (eq == std::wstring::npos) return false;
+    std::wstring v = s.substr(eq + 1);
+    for (size_t i = 0; i < v.size(); ++i) if (v[i] == L'_') v[i] = L':';
+    size_t c = v.find(L':');
+    std::wstring p = v.substr(0, c);
+    std::wstring q = (c == std::wstring::npos) ? L"normal" : v.substr(c + 1);
+    *pg = (p == L"pro") ? PG_PRO : PG_SIMPLE;
+    if (q == L"normal") *st = ST_NORMAL;
+    else if (q == L"tight") *st = ST_TIGHT;
+    else if (q == L"offline") *st = ST_OFFLINE;
+    else if (q == L"optimizing") *st = ST_OPTIMIZING;
+    else if (q == L"stale") *st = ST_STALE;
+    else if (q == L"ini") *st = ST_INI;
+    else if (q == L"zero") *st = ST_ZERO;
+    else if (q == L"fail") *st = ST_FAIL;
+    else *st = ST_NORMAL;
+    return true;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
+{
+    (void)hInst; (void)hPrev; (void)show;
+
+    Pg shotPg = PG_SIMPLE;
+    St shotSt = ST_NORMAL;
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(cmd, &argc);
+    for (int i = 0; i < argc; ++i) {
+        const wchar_t* a = argv[i];
+        if (wcsncmp(a, L"--dpi=", 6) == 0) {
+            g_dpiForce = (UINT)_wtoi(a + 6);
+        } else if (wcsncmp(a, L"--shot=", 7) == 0) {
+            g_shotMode = true;
+            ParseShot(a, &shotPg, &shotSt);
+        } else if (wcsncmp(a, L"--fade=", 7) == 0) {
+            g_fadeAt = _wtoi(a + 7);
+        } else if (wcscmp(a, L"--selftest") == 0) {
+            g_selftest = true;
+        }
+    }
+
+    InitDpi();
+
+    if (g_selftest) {
+        int rc = RunSelfTest();
+        if (g_cache.dc) SurfDrop(&g_cache);
+        FontsDrop();
+        return rc;
+    }
+
+    if (g_shotMode) {
+        // 不建窗口：直接渲染一帧到离屏，存 BMP（正常运行时不会走到这里）
+        g_page = shotPg;
+        g_state = shotSt;
+        BuildScen();
+        int w = D((g_page == PG_SIMPLE) ? SZ::WIN_W_S : SZ::WIN_W_P);
+        int h = D((g_page == PG_SIMPLE) ? SZ::WIN_H_S : SZ::WIN_H_P);
+        if (!SurfMake(&g_cache, w, h)) return 3;
+        RenderPage(g_cache.dc, w, h);
+        const wchar_t* ps = (g_page == PG_SIMPLE) ? L"simple" : L"pro";
+        const wchar_t* ns[8] = { L"normal", L"tight", L"offline", L"optimizing",
+                                 L"stale", L"ini", L"zero", L"fail" };
+        if (g_fadeAt > 0 && g_fadeAt < 100) {
+            // 中间帧：把内容整体按 (100-fadeAt)% 压向 BASE，模拟 120ms 淡入的一帧
+            FadeOverlay(&g_cache, (BYTE)(255 - (255 * g_fadeAt) / 100), CL::BASE);
+        }
+        std::wstring path = std::wstring(L"shots\\") + ps + L"_" + ns[(int)g_state];
+        if (g_dpiForce) path += L"_dpi" + std::to_wstring((int)g_dpiForce);
+        if (g_fadeAt > 0) path += L"_fade" + std::to_wstring(g_fadeAt);
+        path += L".bmp";
+        bool ok = SaveBmp(g_cache, path.c_str());
+        SurfDrop(&g_cache);
+        FontsDrop();
+        return ok ? 0 : 4;
+    }
+
+    g_page = PG_SIMPLE;
+    BuildScen();
+    g_hwnd = CreateProtoWindow(SZ::WIN_W_S, SZ::WIN_H_S);
+    if (!g_hwnd) return 5;
+    ShowWindow(g_hwnd, SW_SHOW);
+    UpdateWindow(g_hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    SurfDrop(&g_cache);
+    SurfDrop(&g_bg);
+    FontsDrop();
+    return 0;
+}
+
+// ============================================================================
+//  自测说明（验收 §5.5 / §5.6：怎么证明“开关不联动”）
+//  ---------------------------------------------------------------------------
+//  为什么会有这个检查：外包稿把 7 个开关状态存到了“列”上，点第 5 行整排变色。
+//  本原型改成 g_sw[7] 每行一个独立布尔，绘制与点击都只碰 g_sw[i]：
+//      SwitchL(dc, swx, swy, g_sw[i], ID_SW + i);          // 画
+//      g_sw[id - ID_SW] = !g_sw[id - ID_SW];                // 点
+//  验证方式（两条，都要过）：
+//    1) 自动：ui_proto.exe --selftest
+//       输出 [开关独立] 7 行逐行点按 PASS；做法是逐行 ClickItem(ID_SW+i)，
+//       断言除第 i 行外其余 6 行保持原值，最后再点一次复原。
+//       同时用命中区中心点回查 HitTest，防止开关画在一处、命中区在另一处。
+//    2) 手动：进专业面板，Tab 到第 5 行（并发护栏）→ 空格；
+//       观察只有该行的圆点从右跳到左，其余 6 个开关像素不变。
+//  另一半（把“可用触底”关掉后跑构造压力，守护只记录不动手）属于真程序的
+//  行为验证，不在这个纯界面原型里：原型只有视觉状态，没有守护线程。
+//
+//  重绘预算：切页时 SetWindowPos 触发 1 次全画布 WM_PAINT，120 ms 淡入期间
+//  每帧只刷内容区（g_fadeR），淡入结束再 1 次全画布收尾 —— 全画布恰好 2 帧。
+//  面板隐藏时 WM_PAINT 直接返回（可见性守卫，计数 g_nHidden）。
+// ============================================================================

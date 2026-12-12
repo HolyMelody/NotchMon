@@ -76,6 +76,8 @@ schtasks /run /tn NotchMonUI
 | 真交互验证（窗口在提权进程里） | 从**进程内部**用调试钩子触发，例如临时编译一份读环境变量后调 `PanOpen()` 的副本 | `diag\panel_shot.png`（584×488，七行完整） | 仅测试期，正式包不含任何开关 |
 | 守护误清收口 | 判据改 `可用<800M` 且 `硬缺页>2000/s` 连续 3 拍 + `待机≥250M` + 冷却 240 s，成功后计数清零 | `diag\guard.log` 的 `配置 |` 与 `账本 |` 行 | 每 4 分钟一次采样，几乎零 CPU |
 | 版本回滚 | `src\backup\restore.ps1 -Check / -To old / -To new`，成对替换 UI+Sens（结构体字段变过，禁止混搭） | `-Check` 两段全绿 | 无 |
+| 温度通道自测（不需要真装 HWiNFO） | `tools\hwsm-selftest.exe <秒数>` 自建 `Local\HWiNFO_SENS_SM2` 假表（包温 45.5℃ + 四核 + 干扰项），界面下一轮自动接上 | `ui.log` 的 `hwinfo: 表 … 封装偏移=…，核心 4 个`；条上 `46℃`；面板 `核 44 45 46 47` | 零依赖，跑完自动写坏值让界面断开 |
+| 缺 ini 自愈 | 程序启动时检查根目录，缺失就写默认 7 个键，已有不覆盖 | 删 `NotchMon.ini` 重启 → 文件重建、界面仍贴任务栏 | 无 |
 
 ## 5. 不可行的路径（试过、死了、别再试）
 
@@ -101,6 +103,45 @@ schtasks /run /tn NotchMonUI
 - **日志**：`diag\ui.log`（每次启动清空）、`diag\guard.log`、`diag\guard_ack.log`、`diag\guard_request.flag`。
 - **窗口类名**：条 `NotchMonTaskBar`、面板 `NotchMonPanel`、消息窗 `NotchMonMsg`、刘海条 `NotchMon`。
 - **计划任务**：`NotchMonUI`（界面，Highest）、`NotchMonSens`（传感器）、`NotchMonGuard`（守护）。
+- **自测工具**：	ools\hwsm-selftest.exe <秒数> 造 Local\HWiNFO_SENS_SM2 假表；源码 	ools\hwsm-selftest.cpp。
+
+## 6.5 未验证清单（`已写代码` ≠ `已在这台机器跑通`）
+
+下一个接手的人最容易犯的错，就是把「代码写了」当成「验证过了」。凡是没实测过的能力，一律列在这里，验证过了就删掉并写进第 7 节的变更记录。
+
+| 能力 | 状态 | 阻塞点 | 验证方法 |
+|---|---|---|---|
+| 条左侧点击 → 打开管理页 | **未验证（真人点击）** | 目标进程提权，脚本无法合成点击（UIPI） | 人手点一次条子左侧，看是否弹 `panel: WxH` 日志并出现管理页 |
+| 药丸点击 → 秒级优化 | 已验证一次（真人点击命中，日志 `药丸按下` + `fast lane: … ms=1297`） | 同上，合成点击不稳定 | 人手再点一次，看结果卡与 `fast lane` 日志 |
+| DPI 125% / 100% | **未验证** | 本机只有 150% | 改缩放重启，看条是否压住托盘、文字是否溢出 |
+| ≥90℃ 橙色告警 | **未验证** | 本机跑不到 90℃ | 用 `tools\hwsm-selftest.exe` 把包温写成 95 再截面板 |
+| 卸载后残留 | **未验证（本轮改动后）** | 需要跑一次卸载 | 装到临时目录 → 卸载 → 查目录、任务、注册表、ini 是否清空 |
+| 安装器注册任务 | 已验证（历史多次） | 安装器本身是提权的 | `/extractonly <dir>` 只摊文件；完整安装需 UAC |
+| 副屏行为 | 按设计不做 | 默认只主屏 | 不验 |
+| 真 HWiNFO 接上 | **未验证（对方未开 Shared Memory）** | 由使用者手勾，工具侧不改配置 | 勾选后看 `ui.log` 的 `hwinfo: 共享内存接上` |
+
+## 6.6 出包前验收清单（逐条过，缺一条不出包）
+
+1. 编译三条全过（界面 / 传感器 / 守护），无新增警告。
+2. `powershell -File src\backup\restore.ps1 -Check` `[new]` 段五项全绿，盘上就是本套。
+3. 条截图：四段数字齐全、温度有值、药丸在右端、未压托盘图标（`diag\tb_overlay.png`）。
+4. 面板截图：七行不溢出、`温度` 行有封装值（`diag\panel_shot.png`）。
+5. `diag\ui.log` 无 `card show skipped`、无重复 `start:`。
+6. `diag\guard.log` 的 `账本 |` 行：硬缺页不是离谱值，阈值与 ini 一致。
+7. 进程开销：`WS ≤ 18 MB`、10 秒采样 `CPU ≤ 0.3%`。
+8. 出包后核对 setup / zip 的体积与 sha256，写进 README 与验收报告。
+9. 文档三件同步：`README.md` 版本节、`ENGINEERING.md` 第 7 节、验收报告对应小节。
+10. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub。
+
+## 6.7 新增一个指标（最高频的定制动作）
+
+以「条上再加一个数字」为例，固定五步，照抄即可：
+
+1. **采样侧**：`NotchMonSens.cpp` 的 `SensData` 加字段；结构体变了就把版本号 +1（现在叫 `NotchMonSens_v1`），旧 UI 配新 reader 会读错位。
+2. **读取侧**：`NotchMon.cpp` 的 `SensLoad()` 同步改结构体；两处必须同一次提交，成对替换。
+3. **展示侧**：`TbText()` 拼字符串 → `TbMeasure()` 重算宽度（最小 150 DIP，右端还要给 48 DIP 药丸让位）。
+4. **降级**：新指标拿不到值时显示 `—`，不要显示 0（0 会被当成真实读数）。
+5. **验收**：截 `tb_overlay.png`；若是温度类，先用 `hwsm-selftest.exe` 造数据，别等真传感器。
 
 ## 7. 变更记录（每次改动都往这里追加）
 
@@ -128,6 +169,24 @@ schtasks /run /tn NotchMonUI
 - **验证**：README 两节与第 4、5 节内容一致；`AGENTS.md` 能在仓库根直接命中。
 - **回滚**：`git revert` 对应提交。
 
+### 2026-12-12 · v5.7.6 · 修三处缺陷 + 温度通道自测
+
+- **目标**：把「未验证」变成「已验证」，顺手修掉会误伤的三处缺陷。
+- **文件**：`src\NotchMon.cpp`（守护速率首拍、`HwEnsure` 每拍重试、封装优先级、`Local\` 回退、`EnsureDefaultIni`、空卡拦截、`card load` 日志）、`tools\hwsm-selftest.cpp`、`installer\Installer.cpp`（`APPVERSION` 5.7.6）、`tools\build-release.ps1`（`$Ver`）。
+- **决定（按「不引入新风险、不涨开销」这条线做的取舍）**：
+  1. 守护缺页率**不换数据源**，仍用 PDH，只在间隔 <2 s 或首拍时记未知。换 NtQuery 之类会引入新 API 依赖，收益不抵风险。
+  2. 温度验证**不改第三方配置**，改为自己造同名假表（`Local\` 命名空间）。为此给 `HwEnsure` 加了一条 `Local\` 回退——对真 HWiNFO（Global）无影响，只是多一次失败的 `OpenFileMapping`。
+  3. 封装值优先级写成四级，而不是删掉旧条件。旧条件 `!strstr(lb,"Package")` 实际会让任意 °C 读数当封装，这是选择错误的根因。
+  4. ini 自愈放在**程序启动**而不是安装器。安装在 Program Files 需要提权，程序自己写根目录更简单，也顺带覆盖绿色版；安装器里对应的代码撤掉，避免留一段没被测过的提权写文件逻辑。
+  5. 空卡处理选「不显示 + 留日志」，不选「弹一张占位卡」。白板比没卡更让人困惑。
+  6. 没有新增常驻线程、没有新增定时器：重试并进现有每秒那一拍，内存与 CPU 与 5.7.5 持平（`WS 16.2 MB / 3 线程 / 0.01–0.02%`）。
+- **新踩的坑**：
+  1. `EnsureDefaultIni` 第一版编进了 exe 但没生效——原因是**替换 exe 前那次编译早于该改动**，`Copy-Item` 把旧产物又拷了一遍，`Test-Path NotchMon.ini` 为 False。教训：改完先确认二进制里真的有新代码（直接读 exe 里的特征字符串），再谈验证。
+  2. `HwEnsure` 原本只在启动和面板重绘时调用，任务栏模式下永远不重试；假表建好后日志一条都没有，正是这个原因——不是解析器的问题。
+  3. `Stop-Process` 传了不存在的参数名（`-ErrorAccessPreference`）直接报错，后面整段没执行；PowerShell 参数写错不会自动降级。
+- **验证**：`hwsm-selftest` 假表 → `hwinfo: 表 2 传感器/8 读数 … 封装偏移=928，核心 4 个`、`共享内存接上，封装 45.5℃`；条 `46℃`；面板 `封装 46℃ · 核 44 45 46 47`；删 ini 重启后 7 键自动重建；`guard.log` 首拍写 `硬缺页 未知（首拍）/s`。
+- **回滚**：`restore.ps1 -To new`（本套）；`-To old` 回四行竖排版。
+
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。
@@ -135,3 +194,4 @@ schtasks /run /tn NotchMonUI
 3. 读 `README.md` 最新一节，确认当前行为。
 4. 动手；改完按第 3 节编译、按第 7 节追加记录、跑 `-Check`、提交三处指纹。
 5. 任何新坑先进第 5 节（现象/根因/替代），不要只写在提交信息里。
+

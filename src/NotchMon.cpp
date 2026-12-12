@@ -1858,6 +1858,7 @@ static bool CardLoad(void)
     CloseHandle(h);
     if (n == 0) return false;
     buf[n] = 0;
+    UiLog("card load: bytes=%lu\n", (unsigned long)n);
 
     wchar_t wbuf[20480];
     int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)n, wbuf, 20460);
@@ -2368,6 +2369,12 @@ static void CardShow(void)
 {
     CardEnsure();
     if (!g_card) return;
+    if (!g_cHead[0])
+    {
+        // 解析出 0 行又没有标题，弹出来就是一张空卡；宁可日志留痕，不给人看白板
+        UiLog("card show skipped: head empty rows=%d\n", g_cRowsN);
+        return;
+    }
     g_cardMode = 0;
     wcscpy_s(g_cTitleL, 32, L"本次优化");
     {
@@ -3567,6 +3574,7 @@ static MemLedger g_led = { 0 };
 static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
 static bool g_pdhOk = false, g_pdhInited = false;
+static DWORD g_pdhPrevAt = 0;             // 上一次 PDH 采样的时刻，用来判断速率值是否可信
 static bool g_guardOn = true;
 static volatile LONG g_refStage = 0;      // 0=空闲 1=PDH 初始化 2=GlobalMemoryStatus 3=GetPerformanceInfo 4=PDH 取值
 static DWORD g_refStartAt = 0;
@@ -3585,6 +3593,30 @@ static DWORD              g_cfgCooldown  = 240000; // 两轮清理之间的最�
 static int g_thrashHits = 0;                       // 连续满足“紧 + 卡”的拍数
 
 static void GuardLog(const wchar_t* fmt, ...);   // 先声明：配置加载时就要写日志
+
+// 安装包不再内嵌 NotchMon.ini（windres 读 payload 里的 ini 会失败，历史坑）。
+// 改成程序启动时自愈：没有 ini 就在根目录写一份默认值，用户才有东西可改。
+// 已有就一个字都不碰 —— 升级、换机器都保留用户自己调过的阈值。
+static void EnsureDefaultIni(void)
+{
+    if (!P_INI[0]) return;
+    if (GetFileAttributesW(P_INI) != INVALID_FILE_ATTRIBUTES) return;
+    static const char kDefault[] =
+        "[ui]\r\n"
+        "mode=taskbar\r\n"
+        "bar=overlay\r\n"
+        "\r\n"
+        "[guard]\r\n"
+        "avail_mb=800\r\n"
+        "pages_in=2000\r\n"
+        "standby_mb=250\r\n"
+        "cooldown_s=240\r\n";
+    HANDLE f = CreateFileW(P_INI, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(f, kDefault, (DWORD)(sizeof(kDefault) - 1), &w, NULL);
+    CloseHandle(f);
+}
 
 static int IniGet(const wchar_t* sec, const wchar_t* key, int def)
 {
@@ -3685,6 +3717,7 @@ static void LedgerRefresh(void)
         g_led.cacheMB       = (unsigned long long)pi.SystemCache * page / (1024ull * 1024);
     }
     InterlockedExchange(&g_refStage, 4);
+    DWORD pcNow = GetTickCount();
     if (g_pdhQ && PdhCollectQueryData(g_pdhQ) == ERROR_SUCCESS)
     {
         g_led.nonpagedMB        = PdhLL(g_hPoolNP) / (1024ull * 1024);
@@ -3692,7 +3725,15 @@ static void LedgerRefresh(void)
         g_led.standbyNormalMB   = PdhLL(g_hStbN)   / (1024ull * 1024);
         g_led.standbyReserveMB  = PdhLL(g_hStbR)   / (1024ull * 1024);
         g_led.freeZeroMB        = PdhLL(g_hFreeZ)  / (1024ull * 1024);
-        g_led.pagesInPerSec     = (long long)PdhD(g_hPagesIn);
+        // 速率型计数器只有两次采样之间的差才有意义：间隔不到 2 秒（含首拍）一律当“未知”，
+        // 否则会拿一个瞬时垃圾值当硬缺页率（实测首拍报过 217473/s，物理上不可能）。
+        if (g_pdhPrevAt && pcNow - g_pdhPrevAt >= 2000)
+        {
+            double r = PdhD(g_hPagesIn);
+            g_led.pagesInPerSec = (r >= 0.0 && r < 500000.0) ? (long long)r : -1;
+        }
+        else g_led.pagesInPerSec = -1;
+        g_pdhPrevAt = pcNow;
     }
     g_led.at = GetTickCount();
     InterlockedExchange(&g_refStage, 0);
@@ -3791,9 +3832,12 @@ static void GuardStep(void)
 {
     if (g_guardN == 0)
     {
-        GuardLog(L"账本 | 可用 %llu M · 提交 %llu/%llu G · 非分页 %llu M · 分页池 %llu M · 待机 %llu+%llu M · 空闲 %llu M · 硬缺页 %lld/s",
+        wchar_t pinTxt[32];
+        if (g_led.pagesInPerSec < 0) wcsncpy_s(pinTxt, 32, L"未知（首拍）", _TRUNCATE);
+        else swprintf_s(pinTxt, 32, L"%lld", g_led.pagesInPerSec);
+        GuardLog(L"账本 | 可用 %llu M · 提交 %llu/%llu G · 非分页 %llu M · 分页池 %llu M · 待机 %llu+%llu M · 空闲 %llu M · 硬缺页 %ls/s",
                  g_led.availMB, g_led.commitMB / 1024, g_led.commitLimitMB / 1024, g_led.nonpagedMB, g_led.pagedMB,
-                 g_led.standbyNormalMB, g_led.standbyReserveMB, g_led.freeZeroMB, g_led.pagesInPerSec);
+                 g_led.standbyNormalMB, g_led.standbyReserveMB, g_led.freeZeroMB, pinTxt);
     }
     g_guardN++;
     if (!g_guardOn) return;
@@ -4386,6 +4430,7 @@ static bool HwScan(void)
     if (cpuSensor == 0xFFFFFFFFu) return false;
 
     g_hwPkgOff = 0; g_hwNCore = 0;
+    size_t exactPkg = 0, anyPkg = 0, anyCpu = 0, firstC = 0;
     int dbg = 0;
     for (DWORD i = 0; i < nR; i++)
     {
@@ -4396,13 +4441,14 @@ static bool HwScan(void)
         if (dbg < 6) { UiLog("hwinfo: 样本[%d] \"%s\" 单位 \"%s\"\n", dbg, lb, un); dbg++; }
         if (!strstr(un, "C")) continue;
         size_t voff = b + szR - 32;             // 末尾四连 double：Value/Min/Max/Avg
-        if (!_stricmp(lb, "CPU Package") || !strstr(lb, "Package") || !_stricmp(lb, "CPU (Tctl/Tdie)"))
-        {
-            if (!g_hwPkgOff) g_hwPkgOff = voff;
-        }
-        else if (!_strnicmp(lb, "Core ", 5) && lb[5] >= '0' && lb[5] <= '9' && g_hwNCore < 16)
-            g_hwCoreOff[g_hwNCore++] = voff;
+        if (!_stricmp(lb, "CPU Package")) { if (!exactPkg) exactPkg = voff; }
+        else if (strstr(lb, "Package") || !_stricmp(lb, "CPU (Tctl/Tdie)")) { if (!anyPkg) anyPkg = voff; }
+        else if (!_strnicmp(lb, "Core ", 5) && lb[5] >= '0' && lb[5] <= '9') { if (g_hwNCore < 16) g_hwCoreOff[g_hwNCore++] = voff; }
+        else if (strstr(lb, "CPU")) { if (!anyCpu) anyCpu = voff; }
+        else if (!firstC) firstC = voff;
     }
+    // 优先真·封装，其次任何带 Package 的，再次带 CPU 的，最后拿第一条 °C 兜底
+    g_hwPkgOff = exactPkg ? exactPkg : (anyPkg ? anyPkg : (anyCpu ? anyCpu : firstC));
     UiLog("hwinfo: 表 %u 传感器/%u 读数 元素 %u/%u 字节，封装偏移=%llu，核心 %d 个\n",
           nS, nR, szS, szR, (unsigned long long)g_hwPkgOff, g_hwNCore);
     return g_hwPkgOff != 0;
@@ -4416,6 +4462,7 @@ static void HwEnsure(void)
     if (g_hwTryAt && now - g_hwTryAt < 15000) return;
     g_hwTryAt = now;
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Global\\HWiNFO_SENS_SM2");
+    if (!h) h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\HWiNFO_SENS_SM2");
     if (!h) return;
     BYTE* p = (BYTE*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
     if (!p) { CloseHandle(h); return; }
@@ -4677,6 +4724,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (w == 11)
         {
             SampleCpu(); SampleMem();
+            HwEnsure();               // 没接上就按 15 秒节流重试；接了以后这里是空转
             HwPoll();                 // 已接上就只读一个 double；没接上这里是空转
             // 全屏程序（游戏/播放器/PPT）时让位；任务栏自动隐藏时跟着藏；
             // 其余时间每秒对一次位置，任务栏换边、缩放变化不会留孤儿。
@@ -5160,6 +5208,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     // 显示位置：默认按 ini 来（新装默认任务栏），失败自动降级成 overlay，仍失败就回刘海条
     g_tbEmbed = CfgEmbed();
+    EnsureDefaultIni();
     LoadGuardCfg();
     HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
     {

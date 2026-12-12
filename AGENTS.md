@@ -10,12 +10,13 @@
 
 ## 每次收工前
 
-1. 编译：`ENGINEERING.md` 第 3 节的 g++ 命令，界面/传感器/守护各自一条。
+1. 编译：`ENGINEERING.md` 第 3 节的 g++ 命令，界面/传感器/守护各自一条。改完先确认新代码进了二进制（必要时读 exe 里的特征字符串），再部署。
 2. 部署：`Stop-Process -Name NotchMon -Force` → 等 3 秒 → 覆盖 exe → `schtasks /run /tn NotchMonUI`。
 3. 指纹同步三处：`src\backup\new\`、`restore.ps1` 的 `[new]` 段、README 的哈希。
-4. 在 `ENGINEERING.md` 第 7 节追加一条变更记录：目标 / 文件 / **新踩的坑** / 验证 / 回滚。
-5. 新坑写进第 5 节（现象 → 根因 → 替代），不要只写在提交信息里。
-6. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub 两个远端。
+4. 按 `ENGINEERING.md` 第 6.6 节逐条过验收清单，缺一条不出包。
+5. 在 `ENGINEERING.md` 第 7 节追加一条变更记录：目标 / 文件 / **决定与取舍** / **新踩的坑** / 验证 / 回滚。
+6. 新坑写进第 5 节（现象 → 根因 → 替代），未验证的能力写进第 6.5 节，不要只写在提交信息里。
+7. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub 两个远端。
 
 ## 硬约束
 

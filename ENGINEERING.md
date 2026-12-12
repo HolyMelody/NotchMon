@@ -1,4 +1,4 @@
-﻿# 工程账本（ENGINEERING）
+# 工程账本（ENGINEERING）
 
 这份文件是给「下一个接手的人或 AI」看的，不是用户手册。目标只有一个：**换一台机器、换一个 AI，能在不重复踩坑的前提下把定制改完。**
 
@@ -417,3 +417,4 @@ schtasks /run /tn NotchMonUI
 - 导出四件套升级：`bundle.json` v2 带 machine / current / profiles（六键 + 收益）/ runs / samples_summary / curve_avail / actions_csv；`report.md` 加机器与运行记录；空 samples/actions 也落表头。
 - 应用即生效：`ParamReset()` + `LoadGuardCfg()`；手动调参写 `p<时刻>`（src=manual）后走同一条 ExpApply。
 - 行数预算：`nm_panel.cpp` 约 3,300 行（ADR-7 上限抬到 3,600）。
+- 闭环补齐（同日）：到点托盘提醒 / 7 天自动体检 / ★建议与采纳 / 删除所选 / clean 真回收落账 / 调参改动键数提示。

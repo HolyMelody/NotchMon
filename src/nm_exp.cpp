@@ -680,6 +680,47 @@ int ExpPin(const char* ver, int on)
     return 1;
 }
 
+int ExpDel(const char* ver, wchar_t* msg, int cap)
+{
+    if (msg && cap > 0) msg[0] = 0;
+    if (!s_ready || !ver || !ver[0]) return 0;
+    char cur[28] = { 0 };
+    ExpCurrent(cur, 28);
+    if (cur[0] && _stricmp(cur, ver) == 0) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE,
+                                         L"这份正在生效：先应用别的策略，再删它");
+        return 0;
+    }
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &n);
+    int hit = FindRow(rows, n, ver);
+    if (hit < 0) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"策略库里没有这一份");
+        return 0;
+    }
+    for (int i = hit; i + 1 < n; ++i) rows[i] = rows[i + 1];
+    --n;
+    SaveProfiles(rows, n);
+    wchar_t fp[520], vw[40];
+    Wz(ver, vw, 40);
+    _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+    DeleteFileW(fp);
+    ExpAction("del", ver, 1, 0);
+    return 1;
+}
+
+long long ExpLastProbeAt(void)
+{
+    if (!s_ready) return 0;
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    long long mx = 0;
+    for (int i = 0; i < n; ++i)
+        if (_stricmp(rows[i].src, "probe") == 0 && rows[i].created > mx) mx = rows[i].created;
+    return mx;
+}
+
 int ExpImportFile(const wchar_t* path, wchar_t* msg, int cap)
 {
     if (msg && cap > 0) msg[0] = 0;

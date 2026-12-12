@@ -177,6 +177,8 @@ enum {
     // 实验台：策略表行内（+0..31 勾选 / +32..63 应用 / +64..95 钉住）
     ID_LAB = 100,
     ID_LAB_EXPORT_MD = 200, ID_LAB_EXPORT_JSON, ID_LAB_IMPORT, ID_LAB_PROBE,
+    // 采纳建议（应用「★」那一份） / 删除所选（勾起来的那几份）
+    ID_LAB_ADOPT = 210, ID_LAB_DEL,
     // 手动调参浮层（四键，小步进；落成新 profile 再应用）
     ID_TUNE = 300, ID_TUNE_BG,
     ID_TUNE_MINUS = 310,          // +i (i=0..3)
@@ -1865,6 +1867,21 @@ static COLORREF ClsColor(int c)
     }
 }
 
+// 「★建议」：窗口已满、样本够、判为更好的那些里收益最高的那一份。
+// 只做展示与一键采纳，不自动应用（用户否决过无人值守）。
+static int LabBestIdx(void)
+{
+    int best = -1, bs = 0;
+    for (int i = 0; i < g_in.labN; ++i) {
+        const NmProfile* p = &g_in.labRows[i];
+        if (p->applied || p->classify != 1 || !p->hasBase) continue;
+        if (p->winSec < EXP_WIN_SEC) continue;
+        int s = p->availGainMB + p->standbyCutMB / 2;
+        if (best < 0 || s > bs) { best = i; bs = s; }
+    }
+    return best;
+}
+
 static void DrawCurPolicy(HDC dc, int x, int y, int w, int h)
 {
     RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
@@ -1936,6 +1953,7 @@ static void DrawLab(HDC dc, int W, int H)
     int lw = (int)lround(gw * 0.615);
     int rw = gw - lw - SZ::P_GRID_GAP;
     int rx = gx + lw + SZ::P_GRID_GAP;
+    int best = LabBestIdx();                 // ★ 建议（无则 -1）
 
     // ——— 左：策略库 ———
     RoundL(dc, gx, ly, lw, bh, SZ::RAD_CARD, CL::CARD, CL::LINE);
@@ -2010,7 +2028,11 @@ static void DrawLab(HDC dc, int W, int H)
                 else               swprintf(b, 24, L"—");
                 TxtL(dc, b, xWin, y0 + 4, cWin - 8, 18, FS::CELL2, false, CL::TXT2, DT_RIGHT);
             }
-            TxtL(dc, ClsTxt(p->classify), xCls + 6, y0 + 4, cCls, 18, FS::CELL2, p->classify == 1, ClsColor(p->classify), DT_LEFT);
+            const wchar_t* ctxt = ClsTxt(p->classify);
+            wchar_t cbuf[20];
+            if (i == best) { swprintf(cbuf, 20, L"★%ls", ctxt); ctxt = cbuf; }
+            TxtL(dc, ctxt, xCls + 6, y0 + 4, cCls, 18, FS::CELL2, p->classify == 1 || i == best,
+                 (i == best) ? CL::HINT : ClsColor(p->classify), DT_LEFT);
             {
                 std::wstring gain = L"—";
                 if (p->classify != 0) {
@@ -2047,7 +2069,7 @@ static void DrawLab(HDC dc, int W, int H)
     }
 
     // ——— 右：对比 / 曲线 / 动作 ———
-    int ch = 232, curveH = 196;
+    int ch = 232, curveH = 168;
     RoundL(dc, rx, ly, rw, ch, SZ::RAD_CARD, CL::CARD, CL::LINE);
     {
         int px = rx + SZ::P_CARD_PAD_L, pw = rw - SZ::P_CARD_PAD_L * 2;
@@ -2107,7 +2129,7 @@ static void DrawLab(HDC dc, int W, int H)
         CardTitle(dc, px, cy + 10, pw, L"收益曲线（可用内存）", hint.c_str(), 0);
 
         int N = (g_in.labCurveN > 0) ? g_in.labCurveN : 0;
-        int gx2 = px, gw2 = pw, gh2 = 116, gy2 = cy + 36;
+        int gx2 = px, gw2 = pw, gh2 = 96, gy2 = cy + 36;
         int lx = gx2, lw2 = 44;                       // 左侧刻度槽，曲线从槽右开始，不压标签
         int x0 = gx2 + lw2 + 4, w0 = gw2 - lw2 - 4;
         int baseY = gy2 + gh2;
@@ -2186,14 +2208,46 @@ static void DrawLab(HDC dc, int W, int H)
             TxtL(dc, bs[i].sub, bx, by + 26, bw2, 14, FS::CELL3, false, CL::DIM, DT_CENTER);
             if (!dis) AddHit(bs[i].id, bx, by, bw2, bh2);
         }
-        // 第五个出口：手动调参（四键浮层）
+        // 第三行：手动调参 / 采纳 ★ 建议 / 删除勾选的那几份
         {
-            int tx = px, ty = ay + 34 + 2 * (bh2 + 8), tw = pw;
-            bool dis2 = !g_in.tuneLive;
-            RoundL(dc, tx, ty, tw, 32, SZ::RAD_BTN, dis2 ? CL::BTN : StateFill(ID_TUNE, CL::GHOST), CL::BORD2);
-            TxtL(dc, L"手动调参 · 四键（生成新策略并应用）", tx, ty, tw, 32, FS::KV, false,
-                 dis2 ? CL::DIM : StateTxt(ID_TUNE, CL::SOFT), DT_CENTER);
-            if (!dis2) AddHit(ID_TUNE, tx, ty, tw, 32);
+            int ty3 = ay + 34 + 2 * (bh2 + 8), th3 = 32;
+            int b3 = (pw - 16) / 3, gap3 = 8;
+            // 调参
+            {
+                bool dis3 = !g_in.tuneLive;
+                int tx = px;
+                RoundL(dc, tx, ty3, b3, th3, SZ::RAD_BTN, dis3 ? CL::BTN : StateFill(ID_TUNE, CL::GHOST), CL::BORD2);
+                TxtL(dc, L"手动调参", tx, ty3, b3, th3, FS::KV, false,
+                     dis3 ? CL::DIM : StateTxt(ID_TUNE, CL::SOFT), DT_CENTER);
+                if (!dis3) AddHit(ID_TUNE, tx, ty3, b3, th3);
+            }
+            // 采纳建议：没有 ★ 就置灰，不给"点了没反应"
+            {
+                int tx = px + b3 + gap3;
+                bool has = (best >= 0 && g_in.onLab);
+                RoundL(dc, tx, ty3, b3, th3, SZ::RAD_BTN,
+                       has ? Blend(CL::HINT, CL::CARD, 0.16) : CL::BTN,
+                       has ? Blend(CL::HINT, CL::CARD, 0.55) : CL::BORD2);
+                std::wstring t = L"采纳 ★ 建议";
+                if (has) {
+                    std::wstring v = Wc(g_in.labRows[best].ver);
+                    if (v.size() > 9) v = L"…" + v.substr(v.size() - 8);
+                    t += L"（" + v + L"）";
+                }
+                TxtL(dc, t.c_str(), tx, ty3, b3, th3, FS::CELL2, has, has ? CL::HINT : CL::DIM, DT_CENTER);
+                if (has) AddHit(ID_LAB_ADOPT, tx, ty3, b3, th3);
+            }
+            // 删除所选：勾了才可点；正在生效那份由主程序拒绝
+            {
+                int tx = px + 2 * (b3 + gap3);
+                bool has = (g_labPickN > 0 && g_in.labLive && g_in.onLab);
+                wchar_t t[40];
+                swprintf(t, 40, L"删除所选（%d）", g_labPickN);
+                RoundL(dc, tx, ty3, b3, th3, SZ::RAD_BTN, has ? StateFill(ID_LAB_DEL, CL::GHOST) : CL::BTN,
+                       has ? CL::BORD2 : CL::HAIR2);
+                TxtL(dc, t, tx, ty3, b3, th3, FS::CELL2, has, has ? CL::BAD : CL::DIM, DT_CENTER);
+                if (has) AddHit(ID_LAB_DEL, tx, ty3, b3, th3);
+            }
         }
         // 反馈行：成功绿 / 失败红 / 进行中橙
         COLORREF mc = CL::DIM;
@@ -2253,7 +2307,7 @@ static void DrawTune(HDC dc, int lw, int lh)
 {
     AddHit(ID_TUNE_BG, 0, 0, lw, lh);
     FillL(dc, 0, 0, lw, lh, RGB(0x07, 0x08, 0x0A));
-    int w = 600, h = 356;
+    int w = 600, h = 372;
     int x = (lw - w) / 2, y = (lh - h) / 2;
     RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
     TxtL(dc, L"手动调参 · 四键", x + 26, y + 16, w - 52, 26, FS::CARD_H, true, CL::TXT, DT_LEFT);
@@ -2281,6 +2335,29 @@ static void DrawTune(HDC dc, int lw, int lh)
         TxtL(dc, L"+", px, ry + 2, 28, 26, FS::BTN, true, CL::SOFT, DT_CENTER);
         AddHit(ID_TUNE_PLUS + i, px, ry + 2, 28, 26);
         ry += rh;
+    }
+
+    // 改动键数：多键同改，收益就分不清是谁的功劳 —— 明说
+    {
+        static const wchar_t* n4[4] = { L"可用低点", L"待机回收", L"冷却", L"硬缺页" };
+        int chg = 0;
+        std::wstring who;
+        for (int i = 0; i < 4; ++i) {
+            if (g_tuneV[i] == g_in.tuneVals[i]) continue;
+            ++chg;
+            if (!who.empty()) who += L"、";
+            who += n4[i];
+        }
+        wchar_t b[220];
+        if (chg == 0)
+            swprintf(b, 220, L"四键都没动：这时应用只是把当前策略再记一次（可以不做）");
+        else if (chg == 1)
+            swprintf(b, 220, L"本次改动 1 键（%ls）：收益可归因，推荐这样", who.c_str());
+        else
+            swprintf(b, 220, L"本次改动 %d 键（%ls）：多键同改，收益分不清是谁的，建议一次只改一键",
+                     chg, who.c_str());
+        TxtL(dc, b, x + 26, y + 278, w - 52, 18, FS::CELL3, false,
+             (chg > 1) ? CL::HINT : CL::DIM, DT_LEFT);
     }
 
     int by = y + h - 56;
@@ -2541,6 +2618,7 @@ static int FocusList(int* ids)
         ids[n++] = ID_TB + 3;
         ids[n++] = ID_LAB_EXPORT_MD; ids[n++] = ID_LAB_EXPORT_JSON;
         ids[n++] = ID_LAB_IMPORT;    ids[n++] = ID_LAB_PROBE;
+        ids[n++] = ID_LAB_ADOPT;     ids[n++] = ID_LAB_DEL;
         for (int i = 0; i < g_in.labN && i < 32; ++i) ids[n++] = ID_LAB + i;
     } else {
         ids[n++] = ID_MIN; ids[n++] = ID_CLOSE;
@@ -2653,6 +2731,18 @@ static void ClickItem(int id)
     if (id >= ID_LAB + 64 && id < ID_LAB + 96) {
         const NmProfile* p = LabByIdx(id - ID_LAB - 64);
         if (p && g_in.labLive && g_in.onLab) { g_in.onLab(1, p->ver); Flash(id); }
+        return;
+    }
+    if (id == ID_LAB_ADOPT) {
+        int bi = LabBestIdx();
+        if (bi >= 0 && g_in.onLab) { g_in.onLab(0, g_in.labRows[bi].ver); Flash(id); }
+        return;
+    }
+    if (id == ID_LAB_DEL) {
+        if (!g_in.labLive || !g_in.onLab || g_labPickN <= 0) return;
+        for (int i = 0; i < g_labPickN; ++i) g_in.onLab(6, g_labPick[i]);
+        g_labPickN = 0;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
     if (id >= ID_LAB_EXPORT_MD && id <= ID_LAB_PROBE) {

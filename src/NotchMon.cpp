@@ -183,6 +183,17 @@ static DWORD  g_runStart = 0;               // 扫光起点
 static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一轮
 static DWORD  g_doneStart = 0;              // 结束对勾的起点（0 = 不显示）
 static HANDLE g_proc = NULL;                // 优化脚本进程句柄，只用来挡重复双击 + 记退出码
+static int    g_optBaseMB = -1;             // 优化起跑瞬间的可用内存；收尾时用它算真回收（-1=没在记）
+
+// 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算
+static int AvailPhysMB(void)
+{
+    MEMORYSTATUSEX ms;
+    ZeroMemory(&ms, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    if (!GlobalMemoryStatusEx(&ms)) return -1;
+    return (int)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+}
 static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 = 忙）
 
 // 界面线程心跳：每处理一条消息 +1。看门狗线程靠它抓"窗口未响应"的现场，
@@ -1374,6 +1385,7 @@ static void DoOptimizeDeep(void)
 
     CloseHandle(pi.hThread);
     g_proc = pi.hProcess;
+    g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
 }
 
@@ -3853,6 +3865,7 @@ static int PanelOptRun(void)
     }
     CloseHandle(pi.hThread);
     g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
+    g_optBaseMB = AvailPhysMB();                            // 记账基线（同上）
     GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
     return 1;
 }
@@ -4795,6 +4808,15 @@ static int LabAct(int act, const char* ver)
         return 1;
     }
     if (act == 5) { LabProbe(); return 1; }
+    if (act == 6) {                                  // 删除一份实验（不能删正在生效的）
+        if (!ver || !ver[0]) return 0;
+        wchar_t m[160] = L"";
+        if (!ExpDel(ver, m, 160)) { LabMsgSet(2, m[0] ? m : L"删除失败"); return 0; }
+        A2Wv(ver, vw, 40);
+        LabMsgSet(1, L"已删除这份实验：profiles 行与 params 文件一起清掉");
+        GuardLog(L"实验 | 删除策略 %s", vw);
+        return 1;
+    }
     return 0;
 }
 
@@ -4822,9 +4844,70 @@ static int LabTune(int av, int st, int cd, int hf)
     return 1;
 }
 
-static void Panel2Pull(NmPanelInput* in)
+// 实验闭环的两件"没人看着也要做"的事：到点提醒评估、7 天自动体检。
+// 挂在主定时器 10 s 那一档，所以面板不开也照走；不碰界面，只弹一次托盘气泡。
+static void LabTick(void)
 {
-    // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
+    if (!g_expReady) return;
+
+    // 列表 30 秒刷一次（面板没开时 g_labRows 也要是新的，提醒才有依据）
+    static DWORD listAt = 0;
+    DWORD nowL = GetTickCount();
+    if (!listAt || nowL - listAt >= 30000) {
+        listAt = nowL;
+        g_labN = ExpList(g_labRows, EXP_PROF_MAX);
+        ExpCurrent(g_labCur, 28);
+        long long ap0 = ExpAppliedAt();
+        g_labAppliedMin = (ap0 > 0) ? (int)(((long long)time(NULL) - ap0) / 60) : -1;
+    }
+
+    // 1) 到点提醒：窗口满 + 有结论 → 托盘气泡一次（按应用时刻去重）
+    static long long notifiedAt = 0;
+    long long ap = ExpAppliedAt();
+    if (ap > 0 && ap != notifiedAt && g_labAppliedMin >= EXP_WIN_MIN && g_labN > 0)
+    {
+        for (int i = 0; i < g_labN; ++i)
+        {
+            if (_stricmp(g_labRows[i].ver, g_labCur) != 0) continue;
+            if (g_labRows[i].classify == 0 || !g_labRows[i].hasBase) break;   // 还没结论：继续等
+            notifiedAt = ap;
+            const wchar_t* ct = L"已出结论";
+            switch (g_labRows[i].classify) {
+            case 1: ct = L"更好"; break;
+            case 2: ct = L"更差"; break;
+            case 3: ct = L"不可比"; break;
+            case 4: ct = L"持平"; break;
+            }
+            wchar_t b[240];
+            _snwprintf_s(b, 240, _TRUNCATE,
+                         L"%s 已跑满 %d 分钟：%s（可用 %+d MB / 待机 %+d MB）。打开实验台看收益，有 ★ 就点「采纳」。",
+                         g_labCur, EXP_WIN_MIN, ct,
+                         g_labRows[i].availGainMB, g_labRows[i].standbyCutMB);
+            TrayHintText(L"策略窗口已满", b);
+            LabMsgSet(3, b);
+            GuardLog(L"实验 | 窗口满，提醒评估 %s", g_labCur);
+            break;
+        }
+    }
+
+    // 2) 定期体检：7 天没有新体检、机器不忙、可用内存还宽裕，就自己补一份
+    //    （probe 永远写新版本，不覆盖当前生效那份；6 小时最多试一次，失败不刷屏）
+    static DWORD probeTryAt = 0;
+    long long lastProbe = ExpLastProbeAt();
+    bool due = (lastProbe == 0) || (((long long)time(NULL) - lastProbe) > 7LL * 86400);
+    if (due && !g_proc && !OptBusyByProgress()
+        && g_led.availMB > (double)g_cfgAvailMB * 2.0
+        && (!probeTryAt || (GetTickCount() - probeTryAt) > 6u * 3600u * 1000u))
+    {
+        probeTryAt = GetTickCount();
+        LabProbe();
+        LabMsgSet(3, L"自动体检：距上次超过 7 天，已生成新候选（不覆盖当前生效那份）");
+        GuardLog(L"实验 | 定期体检（7 天到期、机器不忙）");
+    }
+}
+
+static void Panel2Pull(NmPanelInput* in)
+{    // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
     // 超过 4 秒没有新账本就补一拍，保证"采样 N 秒前"不是一条假数字。
     if (!g_led.at || (GetTickCount() - g_led.at) > 4000) { PdhInit(); LedgerRefresh(); }
     SecureZeroMemory(in, sizeof(*in));
@@ -5046,6 +5129,7 @@ static void Panel2Pull(NmPanelInput* in)
                 long long ap = ExpAppliedAt();
                 g_labAppliedMin = (ap > 0) ? (int)(((long long)time(NULL) - ap) / 60) : -1;
             }
+            LabTick();                       // 到点提醒 / 定期体检（面板开着也照走）
         }
         in->labLive         = g_expReady ? 1 : 0;
         in->labRows         = g_labRows;
@@ -5751,6 +5835,17 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 g_proc = NULL;
                 UiLog("optimize done rc=%lu\n", (unsigned long)rc);
 
+                // 真回收记账：同一次优化，起跑前后可用内存差。这是唯一能对上真实数字的口径，
+                // 有了它，实验报告里的 trueSave 才不再是恒 0。
+                if (g_expReady && g_optBaseMB >= 0)
+                {
+                    int avNow = AvailPhysMB();
+                    int d = (avNow >= 0) ? (avNow - g_optBaseMB) : 0;
+                    ExpAction("clean", "optimize", (d > 0) ? 1 : 0, (d > 0) ? d : 0);
+                    GuardLog(L"账本 | optimize 收尾：可用 %+d MB（%s）", d, (d > 0) ? L"记为真回收" : L"未增，记 0");
+                    g_optBaseMB = -1;
+                }
+
                 // 脚本退了但卡片还停在“进行中”：说明它没写出结果（早期报错），说清楚，别让进度牌一直转
                 if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
                 {
@@ -5826,6 +5921,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                           AgentQueue());
             }
             SetThreadPriority(GetCurrentThread(), prio);
+            if (g_expReady) LabTick();          // 面板不开也要提醒 / 定期体检
             AgentTick();
         }
         return 0;

@@ -59,6 +59,12 @@ int  ExpApply(const char* ver, wchar_t* msg, int cap);
 int  ExpPin(const char* ver, int on);
 int  ExpRetention(void);
 
+// 删除一份实验：不能删正在生效的那份；params_<ver>.json 一并删，账本记一行 del
+int  ExpDel(const char* ver, wchar_t* msg, int cap);
+
+// 最近一次体检产出的时间（unix 秒；0=从没体检过）。给"7 天自动补一次"用，只读 profiles.csv
+long long ExpLastProbeAt(void);
+
 // 导入：吃固定 schema（含 avail_low_mb / standby_purge_mb / cooldown_normal_s /
 // hardfault_high_s 四键即可，其余保留本机现值），只生成候选，不自动应用。
 int  ExpImportFile(const wchar_t* path, wchar_t* msg, int cap);

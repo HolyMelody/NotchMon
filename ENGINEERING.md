@@ -82,6 +82,9 @@ schtasks /run /tn NotchMonUI
 | 两个入口一个口径 | 结构体与格式化函数只放 `src\nm_status.h`，`NotchMon.exe`（GUI）与 `nm.exe`（console）各自编译同一份 | 两个入口输出逐字比对 | 头文件里全是 static 函数，各自内联，没有导出依赖 |
 | 窗口可见性收成一道闸门 | `NoteApply()` 统一判 `g_showMode==0 && g_visible && !g_autoHidden`；启动、切形态、全屏自动藏/恢复、显示隐藏切换、第二实例提示全部走它 | 探针 `FindWindow("NotchMonBar")`+`IsWindowVisible`；合成无边框全屏进出两轮 | 一个函数、三个 bool，无新增线程与定时器 |
 | 合成全屏做回归 | PowerShell 建 `FormBorderStyle=None` + 手动 `Bounds=屏幕`（**不能用 `WindowState=Maximized`**，`IsZoomed` 会被判成“普通最大化”）+ `TopMost`，进出各 2 s | 修复前 `after note=VISIBLE`，修复后 `after note=hidden` | 零依赖，不装播放器、不进游戏 |
+| 任务栏条常驻不自隐 | 进制栏条只在自己那条规则下隐藏：任务栏本身不可见（自动隐藏）。不再判“前台全屏” | 合成全屏期间查 `NotchMonTaskBar` 仍是 `VISIBLE` | 少一套判断、少一个失败模式 |
+| 条“该在而不在”自愈 | 每秒查 `IsWindowVisible`，不在就 `TbShow()` 并写 `taskbar: bar was hidden, re-show`；每 10 秒重申置顶 | 外部隐藏/Explorer 重启后条自动回来 | 每秒一次 `IsWindowVisible`，可忽略 |
+| 自己拉起 HWiNFO（opt-in） | `[hw] wake=1` 时，映射打不开且进程不在且 exe 存在 → `ShellExecute` 拉起，每次开机最多一次 | 实测拉起成功（`ret=42`），但 HWiNFO 停在主窗口、无 Sensors 模式，映射仍 `err=2` | 只在用户明确打开开关时发生；默认关 |
 
 ## 5. 不可行的路径（试过、死了、别再试）
 
@@ -104,12 +107,15 @@ schtasks /run /tn NotchMonUI
 | 全屏判定对所有形态都跑 | 任务栏形态下每秒都做一次判定并“恢复”刘海条 | 任务栏条长在任务栏里，全屏时自己就看不见，这套逻辑只对刘海形态有意义 | 全屏判定只在 `g_showMode==0` 时执行 |
 | 用 `FindWindow("NotchMon")` 找刘海条 | 返回 0，误以为窗口没创建 | `NotchMon` 是窗口标题，类名是 `NotchMonBar` | 一律按类名找：`NotchMonBar` / `NotchMonTaskBar` / `NotchMonPanel` |
 | `Stop-Process` 后立刻 `Copy-Item` 覆盖 exe | `The process cannot access the file … being used by another process`，看着像没权限 | 进程被杀到镜像卸载之间有 3–5 s 间隔（提权进程更慢），不是权限问题 | 停进程后先 `Get-Process` 确认为空再拷；拷完再 `schtasks /run` |
+| 任务栏条也套“全屏就藏” | 条整条消失，过一会儿或切窗口才回来，`ui.log` 无任何记录 | 任务栏条长在任务栏里，真全屏时任务栏自己就被系统收了；这层判断只会误判（无边框播放器、F11 都能触发），且是 `SW_HIDE` 静默执行 | 删掉该判断，只保留“任务栏本身不可见才藏”（v5.7.9） |
+| 布局函数在空间不够时 `return false` | 托盘图标一多，整条消失 | 上层把 `return false` 直接当成“隐藏”，没有降级 | 贴住任务栏左缘，永不返回 false（v5.7.9） |
+| 拉 HWiNFO 进程就以为能拿到共享内存 | 进程起来了（53 MB）、窗口在主界面，`Global\HWiNFO_SENS_SM2` 还是 `err=2` | 映射只在 HWiNFO 的 Sensors 窗口里创建；`SensorsOnly=1/OpenSensors=1` 写在它自己的 INI 里也没让它进 Sensors 模式 | 不把“拉起”当“有数”，开关保持 opt-in，缺数照旧回落到 Sens |
 
 ## 6. 关键接口与数据
 
 - **SensData 共享内存**：`Local\NotchMonSens_v1`，字段含 `cpu/mem/freeMB/tempC/freqMHz/magic`。UI 与 Sens 必须同版本成对替换。
 - **HWiNFO 共享内存**：`Global\HWiNFO_SENS_SM2`；头偏移 `sig@0 / offS@24 / szS@28 / nS@32 / offR@36 / szR@40 / nR@44`；读数区每条末尾 32 B 是 `Value/Min/Max/Avg` 四个 double，取第一个；字符串为 ANSI。
-- **配置** `NotchMon.ini`：`[ui] mode=taskbar|notch|off`、`bar=overlay|embed`（`embed` 已废）；`[guard] avail_mb / pages_in / standby_mb / cooldown_s`。
+- **配置** `NotchMon.ini`：`[ui] mode=taskbar|notch|off`、`bar=overlay|embed`（`embed` 已废）；`[guard] avail_mb / pages_in / standby_mb / cooldown_s`；`[hw] wake=1` 才允许软件自己拉起 HWiNFO（默认关、每次开机最多一次）。
 - **日志**：`diag\ui.log`（每次启动清空）、`diag\guard.log`、`diag\guard_ack.log`、`diag\guard_request.flag`。
 - **窗口类名**：条 `NotchMonTaskBar`、面板 `NotchMonPanel`、消息窗 `NotchMonMsg`、刘海条 `NotchMonBar`（**不是** `NotchMon`，那是标题）。
 - **计划任务**：`NotchMonUI`（界面，Highest）、`NotchMonSens`（传感器）、`NotchMonGuard`（守护）。
@@ -131,6 +137,7 @@ schtasks /run /tn NotchMonUI
 | 安装器注册任务 | 已验证（历史多次） | 安装器本身是提权的 | `/extractonly <dir>` 只摊文件；完整安装需 UAC |
 | 副屏行为 | 按设计不做 | 默认只主屏 | 不验 |
 | 真 HWiNFO 接上 | **未验证（HWiNFO64 当前没在运行，`Global\HWiNFO_SENS_SM2` 打不开）** | 使用者手勾 Shared Memory 后必须让 HWiNFO 保持运行（管理员）；免费版 12 小时后会自动关掉，需重启 HWiNFO | 先 `OpenFileMapping` 探 `Global\HWiNFO_SENS_SM2`，有再跑 `nm status --json` 看 `temp_source=hwinfo`、`cores_c` 出数组 |
+| HWiNFO 由软件自己拉起 | 实测拉起成功，但**没有共享内存**（停在主窗口，未进 Sensors 模式，映射 `err=2`） | 映射只在 HWiNFO 的 Sensors 窗口里建，属它的交互；`[hw] wake=1` 只保证“进程在”，不保证“有数” | 要 0.5℃ 就手动让 HWiNFO 进 Sensors 并保持常开；否则用 Sens 的 1℃ |
 | 真实全屏程序（视频/F11/游戏）进出 | 未验证（只用合成无边框窗验过） | 合成窗覆盖“无边框铺满”这一路，独占全屏（`QUNS_RUNNING_D3D_FULL_SCREEN`）未实测 | 放一部全屏视频/进一次游戏，退出后看刘海形态能恢复、任务栏形态不冒刘海条 |
 | 非提权会话读快照 | 已验证本机（`nm status` 在普通 pwsh 里读出提权进程的快照） | — | 换一个普通用户账户再跑一次 |
 | 界面退出瞬间的快照窗口 | 已验证（`tick=0` 后立即走 `self`） | — | 停进程后 1 秒内跑 `nm status`，应显示 `source=self` |
@@ -245,6 +252,23 @@ schtasks /run /tn NotchMonUI
 - **回滚**：`git revert` 本提交；`restore.ps1 -To old` 回到 2026-12-10 四行竖排版，`-To new` 回本套。
 - **本版产物指纹**：`NotchMon.exe` 177,152 B `72CBCF3E…F1722C5F`；`nm.exe` 26,112 B `356EBE26…2FE14D65`；`NotchMonGuard.exe` / `NotchMonSens.exe` / `Optimize.ps1` / `IdleScan.ps1` / `hwsm-selftest.exe` 与 v5.7.6 同指纹；`dist\NotchMon-5.7.8-setup.exe` 484,864 B `4600129C…E0C82774`；`dist\NotchMon-5.7.8-portable.zip` 194,792 B `2780787B…3AE2392518`。
 - **HWiNFO 现状**：本机 HWiNFO64 未运行，`Global\HWiNFO_SENS_SM2` 与 `Local\` 都打不开，`temp_source` 仍是 `sens`；勾选 Shared Memory 后**必须让 HWiNFO 保持运行**，免费版 12 小时会自动关。
+### 2026-12-12 · v5.7.9 · 任务栏条不再自隐 + 自愈 + 精简第一刀
+
+- **目标**：修“任务栏条整条消失”；回答“软件能否自己拉起 HWiNFO”；在不改功能的前提下清掉确认无用的代码。
+- **决定与取舍**：
+  1. **任务栏条不再判“前台全屏”**。真全屏时 Windows 自己收任务栏，这层判断只会误判并把条 `SW_HIDE`，属于多余状态；整段 `FullscreenOn()` 删除。
+  2. **空间不够不再隐藏**。`TbLayout` 原来 `return false` → 上层隐藏整条；改成贴住任务栏左缘，宁可挤一点也不消失。
+  3. **加自愈但不加线程**：在已有的每秒一拍里查一次 `IsWindowVisible`，不在就重显并写日志；每 10 秒重申置顶。
+  4. **HWiNFO 唤醒做成 opt-in**。`[hw] wake=1` 才拉，每次开机最多一次，拉起失败/找不 exe 都只写日志。实测拉起来了却没共享内存（它停在主窗口），所以**不把这个开关默认打开**，缺数照旧回落 Sens。
+  5. **精简只动确认死掉的代码**：`FullscreenOn()`、4 个从未使用的排版变量、`CardPoll` 里只算不用的时间差、托盘悬停刷日志。画法层的重复（`DrawFrame`/`TbPaint`/`PanPaint`/`CardPaint`/`PolPaint` 五个自绘函数各自一套圆角+文字样板）先不动——那需要像素级回归工具，属于下一刀。
+- **新踩的坑**：
+  1. 拉 HWiNFO 起来 ≠ 有共享内存：映射只在它的 Sensors 窗口里创建，INI 里 `SensorsOnly=1/OpenSensors=1` 也没让它自动进 Sensors。差一点把“进程在”当成“接上了”。
+  2. 非提权会话对提权窗口发 `ShowWindow(SW_HIDE)` 不可靠（返回 False、状态读回也不稳），验证自愈不能靠跨进程调用，最后改用合成全屏 + 读 `IsWindowVisible`。
+  3. 之前写的 `CPU 0.01%` 是短窗口测出来的：24 秒采样实际 `0.39%`，大头是每 10 秒扫 110+ 进程的空闲采样（单次约 30 ms）。
+- **验证**：合成无边框全屏进出 → `NotchMonTaskBar` 全程 `VISIBLE`（旧版会 hidden）；`nm status` 正常；`nm status --json` `version=5.7.9`；24 秒采样 `WS 17.4 MB / 私有 9.8 MB / 5 线程 / 0.39% 单核`；`restore.ps1 -Check` `[new]` 六项全绿。
+- **回滚**：`git revert` 本提交；`restore.ps1 -To new/-To old` 同前。
+- **本版指纹**：`NotchMon.exe` 178,176 B `46C692D5…D4D4AACAD1`；`nm.exe` 26,112 B `7138AA7F…24CF51E1`；`dist\NotchMon-5.7.9-setup.exe` 488,448 B `7CCD3B83…5C4EDCC0`；`dist\NotchMon-5.7.9-portable.zip` 196,462 B `3F033B4D…40E42E9`。
+- **代码体量（精简基线）**：`NotchMon.cpp` 4,957 行 / 约 249 个函数 / exe 178 KB。五个可选子系统（管理页、结果卡、放行策略、账本守护、空闲采样）约 1,560 行（≈32%）；要“砍一半”必然砍掉其中两三个功能。下一刀优先：五个自绘函数抽公共图元（预计 −150~200 行）+ 空闲采样 10 s→30 s（CPU 约 0.39% → 0.2%）。
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

@@ -1,4 +1,4 @@
-// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
+﻿// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
 // 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
@@ -151,7 +151,6 @@ static bool     g_sensStale = false;
 
 // 排版
 static int   g_pt10 = 120;            // 字号（0.1pt），实测自适应
-static int   g_slotX[3] = { 0 }, g_slotW[3] = { 0 }, g_sepX[2] = { 0 };
 static int   g_boxX[3] = { 0 }, g_boxW[3] = { 0 };          // 每项整体（含胶囊）
 static int   g_lblW[3] = { 0 }, g_valW[3] = { 0 }, g_subW = 0;
 static bool  g_gauge[3] = { true, true, false };            // 只有 CPU/MEM 套胶囊
@@ -2434,15 +2433,6 @@ static void CardPoll(void)
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExW(RESULT_TXT, GetFileExInfoStandard, &fa)) return;
 
-    DWORD ageSec = 0;
-    {
-        FILETIME now; GetSystemTimeAsFileTime(&now);
-        ULARGE_INTEGER a, b;
-        a.LowPart = now.dwLowDateTime; a.HighPart = now.dwHighDateTime;
-        b.LowPart = fa.ftLastWriteTime.dwLowDateTime; b.HighPart = fa.ftLastWriteTime.dwHighDateTime;
-        ageSec = (DWORD)((a.QuadPart - b.QuadPart) / 10000000ULL);
-    }
-
     if (!seeded)
     {
         seeded = true;
@@ -3496,7 +3486,7 @@ static void PolOpen(void)
 #define PANEL_CLS L"NotchMonPanel"
 
 static HWND    g_pan = NULL;
-static HDC     g_panDc = NULL, g_panMeas = NULL;
+static HDC     g_panDc = NULL;
 static HBITMAP g_panBm = NULL;
 static void*   g_panBits = NULL;
 static int     g_panTW = 0, g_panTH = 0, g_panDibW = 0, g_panDibH = 0;
@@ -4484,6 +4474,71 @@ static bool HwScan(void)
     return g_hwPkgOff != 0;
 }
 
+// ---- 自己唤醒 HWiNFO：共享内存这条路的前提是它得在跑 ----
+// 默认不替用户做决定（新装默认关，ini `[hw] wake=1` 才开）。只做三件事：
+// 映射打不开、进程也不在、exe 找得到 —— 才拉起；30 分钟最多一次，每次写日志。
+// 本进程是提权态，拉起来的 HWiNFO 也带管理员权限，不需要再弹 UAC。
+static bool  g_hwWakeOn = false;
+static bool  g_hwWokeOnce = false;   // 每次开机最多拉一次，别跟用户抢
+
+// `[hw] wake=1` 才允许软件自己拉起 HWiNFO；默认关，不替用户决定要不要常驻一个 30 MB 的第三方。
+static void HwLoadCfg(void)
+{
+    g_hwWakeOn = IniGet(L"hw", L"wake", 0) != 0;
+    UiLog("hwinfo: wake=%d（ini [hw] wake=1 才自己拉起）\n", (int)g_hwWakeOn);
+}
+
+static bool HwProcRunning(void)
+{
+    DWORD pids[1024], n = 0;
+    if (!EnumProcesses(pids, sizeof(pids), &n)) return false;
+    int cnt = (int)(n / sizeof(DWORD));
+    for (int i = 0; i < cnt; i++)
+    {
+        if (!pids[i]) continue;
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
+        if (!hp) continue;
+        wchar_t img[MAX_PATH] = L"";
+        DWORD sz = MAX_PATH;
+        bool hit = false;
+        if (QueryFullProcessImageNameW(hp, 0, img, &sz))
+        {
+            const wchar_t* leaf = wcsrchr(img, L'\\');
+            leaf = leaf ? leaf + 1 : img;
+            if (!_wcsicmp(leaf, L"HWiNFO64.exe") || !_wcsicmp(leaf, L"HWiNFO32.exe")) hit = true;
+        }
+        CloseHandle(hp);
+        if (hit) return true;
+    }
+    return false;
+}
+
+static void HwWake(void)
+{
+    if (!g_hwWakeOn) return;
+    if (g_hwWokeOnce) return;
+    g_hwWokeOnce = true;
+
+    if (HwProcRunning())
+    {
+        UiLog("hwinfo: 进程在跑但共享内存打不开（Shared Memory 没勾，或免费版 12 小时到点自动关）\n");
+        return;
+    }
+    static const wchar_t* kPath[] = {
+        L"C:\\Program Files\\HWiNFO64\\HWiNFO64.exe",
+        L"C:\\Program Files (x86)\\HWiNFO64\\HWiNFO64.exe",
+        L"C:\\Program Files\\HWiNFO\\HWiNFO64.exe",
+    };
+    for (size_t i = 0; i < sizeof(kPath) / sizeof(kPath[0]); i++)
+    {
+        if (GetFileAttributesW(kPath[i]) == INVALID_FILE_ATTRIBUTES) continue;
+        INT_PTR r = (INT_PTR)ShellExecuteW(NULL, L"open", kPath[i], NULL, NULL, SW_SHOWNORMAL);
+        UiLog("hwinfo: 映射不在，拉起 %ls (ret=%lld)\n", kPath[i], (long long)r);
+        return;
+    }
+    UiLog("hwinfo: 找不到 HWiNFO64.exe，保持静默\n");
+}
+
 // 没开就隔 15 秒试一次；开了以后每拍只读一个值。
 static void HwEnsure(void)
 {
@@ -4493,7 +4548,7 @@ static void HwEnsure(void)
     g_hwTryAt = now;
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Global\\HWiNFO_SENS_SM2");
     if (!h) h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\HWiNFO_SENS_SM2");
-    if (!h) return;
+    if (!h) { HwWake(); return; }
     BYTE* p = (BYTE*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
     if (!p) { CloseHandle(h); return; }
     g_hwMap = h; g_hwBase = p;
@@ -4694,7 +4749,7 @@ static bool TbLayout(void)
     g_tbH = barH;
 
     int x = rcTray.left - g_tbW - PX(6);
-    if (x < rcBar.left + PX(2)) return false;      // 任务栏被图标占满，别硬挤
+    if (x < rcBar.left + PX(2)) x = rcBar.left + PX(2);   // 托盘被挤到最左：贴住任务栏左缘，不要整条消失
 
     bool embedded = false;
     if (g_tbEmbed && !g_tbFellBack)
@@ -4770,22 +4825,6 @@ static void TbShow(void)
 
 static void TbHide(void) { if (g_tb) ShowWindow(g_tb, SW_HIDE); }
 
-static bool FullscreenOn(void)
-{
-    HWND fg = GetForegroundWindow();
-    if (!fg) return false;
-    wchar_t cls[64] = L"";
-    GetClassNameW(fg, cls, 64);
-    if (!_wcsicmp(cls, L"Progman") || !_wcsicmp(cls, L"WorkerW") ||
-        !_wcsicmp(cls, L"Shell_TrayWnd") || !_wcsicmp(cls, L"NotchMonTaskBar")) return false;
-    RECT wr; if (!GetWindowRect(fg, &wr)) return false;
-    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(mon, &mi)) return false;
-    RECT mr = mi.rcMonitor;
-    return wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
-}
-
 static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (g_tbTaskbarMsg && m == g_tbTaskbarMsg)
@@ -4804,12 +4843,27 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
             SampleCpu(); SampleMem();
             HwEnsure();               // 没接上就按 15 秒节流重试；接了以后这里是空转
             HwPoll();                 // 已接上就只读一个 double；没接上这里是空转
-            // 全屏程序（游戏/播放器/PPT）时让位；任务栏自动隐藏时跟着藏；
-            // 其余时间每秒对一次位置，任务栏换边、缩放变化不会留孤儿。
+            // 只有任务栏本身藏起来（自动隐藏）时才跟着藏；不再因为“前台有全屏程序”而藏，
+            // 那是刘海条的逻辑——任务栏条就在任务栏里，真全屏时任务栏自己也看不见。
             if (g_showMode == 1)
             {
-                if (FullscreenOn() || !IsWindowVisible(SysTaskbar())) { ShowWindow(h, SW_HIDE); return 0; }
-                if (!IsWindowVisible(h)) { TbShow(); return 0; }
+                if (!IsWindowVisible(SysTaskbar()))
+                {
+                    static bool said = false;
+                    if (!said) { UiLog("taskbar: shell tray hidden, bar park\n"); said = true; }
+                    ShowWindow(h, SW_HIDE);
+                    return 0;
+                }
+                if (!IsWindowVisible(h))
+                {
+                    UiLog("taskbar: bar was hidden, re-show\n");
+                    TbShow();
+                    return 0;
+                }
+                static int reassert = 0;
+                if (++reassert % 10 == 0)          // 每 10 秒重申置顶，别被别的置顶窗口压住
+                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 TbLayout();
             }
             wchar_t t[80]; TbText(t, 80);
@@ -5060,10 +5114,12 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m)
     {
     case WM_TRAY:
-        UiLog("tray cb=%d\n", (int)LOWORD(l));
-        // 左键也弹菜单：不确定点哪儿的时候，随便点一下就有三项可选
+        // 悬停时系统会不停回 WM_MOUSEMOVE（512），只记真正的按键，别把日志刷满
         if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_LBUTTONUP || LOWORD(l) == WM_CONTEXTMENU)
+        {
+            UiLog("tray cb=%d\n", (int)LOWORD(l));
             ShowTrayMenu();
+        }
         return 0;
     case WM_HOTKEY:
         if (w == ID_HOTKEY) ToggleVisible();
@@ -5329,6 +5385,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     g_tbEmbed = CfgEmbed();
     EnsureDefaultIni();
     LoadGuardCfg();
+    HwLoadCfg();
     HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
     {
         int mode = CfgShowMode();

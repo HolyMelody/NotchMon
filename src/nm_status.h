@@ -16,7 +16,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define NM_VER_STR      L"5.7.8"
+#define NM_VER_STR      L"5.7.9"
 #define NM_STATUS_MAP   L"Local\\NotchMon_Status_v1"
 #define NM_STATUS_MAGIC 0x4E4D5331u    // 'NMS1'
 #define NM_STATUS_VER   1u

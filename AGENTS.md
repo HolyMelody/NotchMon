@@ -7,13 +7,14 @@
 1. 读 `ENGINEERING.md` 第 2 节（本机事实）与第 3 节（构建链）。机器换过就重测分辨率、DPI、任务栏位置。
 2. 跑 `powershell -NoProfile -ExecutionPolicy Bypass -File src\backup\restore.ps1 -Check`，确认盘上是哪一套、备份是否完整。
 3. 读 `README.md` 最新一节，确认当前行为，不要凭记忆改。
+4. 要看机器现在什么状态，直接跑 `nm.exe status --json`（唯一口径的取数口），不要现拼 `Get-Counter` 之类的命令。
 
 ## 每次收工前
 
-1. 编译：`ENGINEERING.md` 第 3 节的 g++ 命令，界面/传感器/守护各自一条。改完先确认新代码进了二进制（必要时读 exe 里的特征字符串），再部署。
+1. 编译：`ENGINEERING.md` 第 3 节的 g++ 命令，界面/传感器/守护/取数口各自一条。改完先确认新代码进了二进制（必要时读 exe 里的特征字符串），再部署。
 2. 部署：`Stop-Process -Name NotchMon -Force` → 等 3 秒 → 覆盖 exe → `schtasks /run /tn NotchMonUI`。
 3. 指纹同步三处：`src\backup\new\`、`restore.ps1` 的 `[new]` 段、README 的哈希。
-4. 按 `ENGINEERING.md` 第 6.6 节逐条过验收清单，缺一条不出包。
+4. 按 `ENGINEERING.md` 第 6.6 节逐条过验收清单，缺一条不出包。其中取数口那条：`nm status --json` 与 `NotchMon.exe /status --json` 都要出数，`source` 与温度来源要跟事实对得上。
 5. 在 `ENGINEERING.md` 第 7 节追加一条变更记录：目标 / 文件 / **决定与取舍** / **新踩的坑** / 验证 / 回滚。
 6. 新坑写进第 5 节（现象 → 根因 → 替代），未验证的能力写进第 6.5 节，不要只写在提交信息里。
 7. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub 两个远端。
@@ -25,3 +26,5 @@
 - 界面与传感器结构体同版本成对替换，禁止混搭（`SensData` 字段变过）。
 - 别改第三方的配置文件（HWiNFO 的 `Shared Memory` 由使用者自己勾）。
 - 条窗挂进任务栏、合成点击这两条已验证不可行，见 `ENGINEERING.md` 第 5 节，不要重试。
+- 对外取数只有 `src\nm_status.h` 一个实现点。新增指标必须同时进 `NmStatus` 与格式化函数，否则只有界面自己知道、AI 拿不到。
+- 测新编译的二进制先改成正式文件名（`.exe.new` 会被 PowerShell 当文档拒绝执行，表现为“程序没输出”）。

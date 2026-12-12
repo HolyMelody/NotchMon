@@ -1,0 +1,382 @@
+﻿// nm_status.h —— NotchMon 状态快照（单一取数口径）
+//
+// 设计要点（改了会破一致性，别随手改）：
+//   1. 界面进程（NotchMon.exe）每秒把已算好的值写进命名共享内存 Local\NotchMon_Status_v1，
+//      外部工具（nm.exe、NotchMon.exe /status）只读这份快照，亚毫秒返回，也不扰动界面。
+//   2. 界面没在跑时，读不到快照，退化为“现采”：CPU 用两次 GetSystemTimes 间隔 700ms 算，
+//      内存直接 GlobalMemoryStatusEx，温度读 NotchMonSens.exe 的共享内存（MSR 主路）。
+//      温度拿不到就写 temp_ok=false，绝不填 0 冒充。
+//   3. 同一份结构、同一套格式化函数给两个入口用，口径不会漂。
+#pragma once
+
+#include <windows.h>
+#include <psapi.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+
+#define NM_VER_STR      L"5.7.7"
+#define NM_STATUS_MAP   L"Local\\NotchMon_Status_v1"
+#define NM_STATUS_MAGIC 0x4E4D5331u    // 'NMS1'
+#define NM_STATUS_VER   1u
+#define NM_CORES_MAX    16
+#define NM_SENS_MAP     L"Local\\NotchMonSens_v1"
+#define NM_SENS_MAGIC   0x4D4D5331u    // 'MMS1'
+
+typedef struct NmStatus
+{
+    uint32_t magic, ver;
+    uint32_t tick;        // 写快照那一刻的 GetTickCount；0 = 界面已退出
+    uint32_t upSec;       // 界面进程已运行秒数
+    uint32_t elevated, showMode, guardOn, hwOn, sensValid, hwNCore, uiRunning;
+
+    double   cpu;         // 瞬时（上 1 秒区间）
+    double   cpuEma;      // 条上显示的那个（3 秒 EMA）
+    double   memTotalGB, memUsedGB, availMB;
+    double   tempPkg, tempSens;     // 0 = 该路没有
+    double   core[NM_CORES_MAX];
+
+    uint64_t ledAvailMB, ledStandbyMB, ledFreeZeroMB, ledCommitMB, ledCommitLimitMB, ledNonpagedMB, ledPagedMB;
+    int64_t  ledPagesIn;            // -1 = 未知（首拍或间隔不足 2 秒）
+    uint32_t ledAgeMs;
+    uint64_t cfgAvailMB, cfgStandbyMB, cfgCooldownS;
+    int64_t  cfgPagesIn;
+} NmStatus;
+
+typedef struct NmProc { wchar_t name[48]; DWORD wsMB; DWORD pid; } NmProc;
+
+// ---------------- 共享内存 ----------------
+typedef struct NmShm { HANDLE h; NmStatus* p; } NmShm;
+
+static NmShm nm_shm_create(void)
+{
+    NmShm s; s.h = NULL; s.p = NULL;
+    HANDLE h = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                  0, (DWORD)sizeof(NmStatus), NM_STATUS_MAP);
+    if (!h) return s;
+    void* p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(NmStatus));
+    if (!p) { CloseHandle(h); return s; }
+    s.h = h; s.p = (NmStatus*)p;
+    if (s.p->magic != NM_STATUS_MAGIC)
+    {
+        ZeroMemory(s.p, sizeof(NmStatus));
+        s.p->magic = NM_STATUS_MAGIC;
+        s.p->ver = NM_STATUS_VER;
+    }
+    return s;
+}
+
+// 1 = 读到快照（可能已过期，用 tick 判新鲜）；0 = 没有这个映射
+static int nm_shm_read(NmStatus* out)
+{
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, NM_STATUS_MAP);
+    if (!h) return 0;
+    void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(NmStatus));
+    if (!p) { CloseHandle(h); return 0; }
+    NmStatus t;
+    memcpy(&t, p, sizeof(t));
+    UnmapViewOfFile(p);
+    CloseHandle(h);
+    if (t.magic != NM_STATUS_MAGIC || t.ver != NM_STATUS_VER) return 0;
+    *out = t;
+    return 1;
+}
+
+static int nm_fresh(const NmStatus* s, int maxAgeMs)
+{
+    if (!s->tick) return 0;
+    return (int)((DWORD)(GetTickCount() - s->tick)) <= maxAgeMs;
+}
+
+// ---------------- 温度：Sens 主路（MSR）读不到才认“没有” ----------------
+typedef struct NmSens { double tempC; double freqMHz; uint32_t valid, stamp, magic; } NmSens;
+
+static double nm_sens_temp(void)
+{
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, NM_SENS_MAP);
+    if (!h) return 0.0;
+    void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(NmSens));
+    if (!p) { CloseHandle(h); return 0.0; }
+    NmSens s;
+    memcpy(&s, p, sizeof(s));
+    UnmapViewOfFile(p);
+    CloseHandle(h);
+    if (s.magic != NM_SENS_MAGIC || s.valid != 1) return 0.0;
+    if (s.tempC <= 1.0 || s.tempC >= 125.0) return 0.0;
+    return s.tempC;
+}
+
+// ---------------- 降级现采（界面没在跑时） ----------------
+static int nm_running_elevated(void)
+{
+    HANDLE tok = NULL;
+    int r = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+    {
+        TOKEN_ELEVATION te; DWORD n = 0;
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &n)) r = te.TokenIsElevated ? 1 : 0;
+        CloseHandle(tok);
+    }
+    return r;
+}
+
+static void nm_collect_self(NmStatus* s)
+{
+    ZeroMemory(s, sizeof(*s));
+    s->magic = NM_STATUS_MAGIC;
+    s->ver = NM_STATUS_VER;
+    s->tick = GetTickCount();
+    s->uiRunning = 0;
+    s->elevated = (uint32_t)nm_running_elevated();
+
+    {   // CPU：两次采样之间隔 700ms，跟条上“每秒区间”不是一个窗口，只能算近似
+        ULONG64 i1 = 0, k1 = 0, u1 = 0, i2 = 0, k2 = 0, u2 = 0;
+        GetSystemTimes((FILETIME*)&i1, (FILETIME*)&k1, (FILETIME*)&u1);
+        Sleep(700);
+        GetSystemTimes((FILETIME*)&i2, (FILETIME*)&k2, (FILETIME*)&u2);
+        ULONG64 di = i2 - i1, dt = (k2 - k1) + (u2 - u1);
+        double v = dt ? (1.0 - (double)di / (double)dt) * 100.0 : 0.0;
+        if (v < 0) v = 0; if (v > 100) v = 100;
+        s->cpu = v; s->cpuEma = v;
+    }
+
+    MEMORYSTATUSEX ms; ZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms))
+    {
+        s->memTotalGB = ms.ullTotalPhys / 1073741824.0;
+        s->memUsedGB  = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+        s->availMB    = ms.ullAvailPhys / 1048576.0;
+    }
+
+    s->tempSens = nm_sens_temp();
+    s->sensValid = s->tempSens > 0.0 ? 1u : 0u;
+    s->tempPkg = 0.0;
+    s->ledPagesIn = -1;
+    s->ledAgeMs = 0xFFFFFFFFu;      // 没对账
+}
+
+// ---------------- 进程 Top（只按工作集排，不算单进程 CPU） ----------------
+// 只保留前 cap 个：边扫边插，绝不先写满再排（第一版就是写成 out[cnt++] 越界，把栈踩坏，
+// 结果最大那个进程的工作集读出来是 6.6 TB —— 教训记在账本 6.9）
+static int nm_top_procs(NmProc* out, int cap)
+{
+    if (!out || cap <= 0) return 0;
+    DWORD pids[1024]; DWORD need = 0;
+    if (!EnumProcesses(pids, sizeof(pids), &need)) return 0;
+    int n = (int)(need / sizeof(DWORD));
+    if (n > 1024) n = 1024;
+    int cnt = 0;
+    for (int i = 0; i < n; i++)
+    {
+        if (pids[i] == 0) continue;
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pids[i]);
+        if (!h) continue;
+        PROCESS_MEMORY_COUNTERS_EX pmc; ZeroMemory(&pmc, sizeof(pmc));
+        if (GetProcessMemoryInfo(h, (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)))
+        {
+            DWORD mb = (DWORD)(pmc.WorkingSetSize / 1048576);
+            if (mb >= 20 && (cnt < cap || mb > out[cap - 1].wsMB))
+            {
+                wchar_t path[260] = L""; wchar_t nm[48] = L"";
+                if (GetModuleFileNameExW(h, NULL, path, 260) > 0)
+                    wcsncpy_s(nm, 48, wcsrchr(path, L'\\') ? wcsrchr(path, L'\\') + 1 : path, _TRUNCATE);
+                else
+                    wcscpy_s(nm, 48, L"?");
+                if (nm[0])
+                {
+                    int pos = cnt < cap ? cnt : cap - 1;
+                    if (cnt < cap) cnt++;
+                    wcsncpy_s(out[pos].name, 48, nm, _TRUNCATE);
+                    out[pos].wsMB = mb;
+                    out[pos].pid = pids[i];
+                    while (pos > 0 && out[pos].wsMB > out[pos - 1].wsMB)
+                    {
+                        NmProc t = out[pos]; out[pos] = out[pos - 1]; out[pos - 1] = t;
+                        pos--;
+                    }
+                }
+            }
+        }
+        CloseHandle(h);
+    }
+    return cnt;
+}
+
+// ---------------- 输出 ----------------
+// 一律写 UTF-8 字节：管道/重定向必然通，真控制台先临时切成 65001 再写回原 CP。
+// （第一版按 FILE_TYPE 分支用 WriteConsoleW，在“控制台存在但 stdout 被接管”的场景里整段静默丢失）
+static void nm_emit(const wchar_t* s)
+{
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    DWORD ft = GetFileType(h);
+    UINT oldCp = 0;
+    bool restore = false;
+    if (ft == FILE_TYPE_CHAR)
+    {
+        oldCp = GetConsoleOutputCP();
+        if (oldCp != CP_UTF8) { SetConsoleOutputCP(CP_UTF8); restore = true; }
+    }
+    DWORD need = WideCharToMultiByte(CP_UTF8, 0, s, -1, NULL, 0, NULL, NULL);
+    if (need > 1)
+    {
+        char* u = (char*)HeapAlloc(GetProcessHeap(), 0, need);
+        if (u)
+        {
+            WideCharToMultiByte(CP_UTF8, 0, s, -1, u, need, NULL, NULL);
+            DWORD wrote = 0;
+            WriteFile(h, u, (DWORD)(need - 1), &wrote, NULL);
+            HeapFree(GetProcessHeap(), 0, u);
+        }
+    }
+    if (restore) SetConsoleOutputCP(oldCp);
+}
+
+static const char* nm_source_str(int fresh) { return fresh ? "snapshot" : "self"; }
+
+// out 必须由调用方先置空（out[0]=0）
+static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, int np, wchar_t* out, int cap)
+{
+    double pct = s->memTotalGB > 0 ? (s->memUsedGB / s->memTotalGB * 100.0) : 0.0;
+    double tp = s->tempPkg > 0 ? s->tempPkg : s->tempSens;
+    const wchar_t* show = s->showMode == 0 ? L"刘海条" : (s->showMode == 1 ? L"任务栏" : L"不显示");
+    const wchar_t* esrc = s->tempPkg > 0 ? L"HWiNFO" : (s->tempSens > 0 ? L"Sens(MSR)" : L"无");
+
+    wchar_t t1[64];
+    if (tp > 0) swprintf_s(t1, 64, L"%.0f℃", tp);
+    else wcscpy_s(t1, 64, L"—℃");
+
+    wchar_t head[256];
+    if (fresh)
+        swprintf_s(head, 256, L"NotchMon %ls · %ls · %ls · 运行 %lu 分 %lu 秒 · 快照 %lu 毫秒前\n",
+                   NM_VER_STR, show, s->elevated ? L"提权" : L"普通权限",
+                   (unsigned long)(s->upSec / 60), (unsigned long)(s->upSec % 60),
+                   (unsigned long)(s->tick ? (GetTickCount() - s->tick) : 0));
+    else
+        wcscpy_s(head, 256, L"NotchMon 未运行（下面是现采值，CPU 为 700ms 区间近似）\n");
+
+    wchar_t line2[256];
+    swprintf_s(line2, 256, L"CPU %.0f%%（条上均值 %.0f%%） · 内存 %.0f%%（%.1f/%.1fG） · 可用 %.0fM · %ls %ls\n",
+               s->cpu, s->cpuEma, pct, s->memUsedGB, s->memTotalGB,
+               s->availMB, t1, esrc);
+    wcscat_s(out, cap, head);
+    wcscat_s(out, cap, line2);
+
+    if (fresh)
+    {
+        wchar_t line3[320];
+        if (s->ledPagesIn >= 0)
+            swprintf_s(line3, 320, L"账本 可用%lluM · 待机%lluM · 空闲%lluM · 非分页%lluM · 分页池%lluM · 硬缺页%lld/s · %lu 毫秒前\n",
+                       s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB, s->ledNonpagedMB, s->ledPagedMB,
+                       (long long)s->ledPagesIn, (unsigned long)s->ledAgeMs);
+        else
+            swprintf_s(line3, 320, L"账本 可用%lluM · 待机%lluM · 空闲%lluM · 非分页%lluM · 分页池%lluM · 硬缺页 未知（首拍或采样间隔不足）/s\n",
+                       s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB, s->ledNonpagedMB, s->ledPagedMB);
+        wcscat_s(out, cap, line3);
+
+        wchar_t line4[256];
+        swprintf_s(line4, 256, L"守护 %ls · 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍 · 待机>%lluM · 冷却 %llu 秒\n",
+                   s->guardOn ? L"开" : L"关", s->cfgAvailMB, (long long)s->cfgPagesIn,
+                   s->cfgStandbyMB, s->cfgCooldownS);
+        wcscat_s(out, cap, line4);
+    }
+
+    if (np > 0)
+    {
+        wcscat_s(out, cap, L"占用最高：");
+        for (int i = 0; i < np; i++)
+        {
+            wchar_t it[80];
+            swprintf_s(it, 96, L"%ls%ls(%lu) %luM", i ? L" · " : L"", procs[i].name, procs[i].pid, procs[i].wsMB);
+            wcscat_s(out, cap, it);
+        }
+        wcscat_s(out, cap, L"\n");
+    }
+}
+
+static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, int np, wchar_t* out, int cap)
+{
+    double pct = s->memTotalGB > 0 ? (s->memUsedGB / s->memTotalGB * 100.0) : 0.0;
+    int tempOk = (s->tempPkg > 0 || s->tempSens > 0);
+    double tp = s->tempPkg > 0 ? s->tempPkg : s->tempSens;
+    const char* tsrc = s->tempPkg > 0 ? "hwinfo" : (s->tempSens > 0 ? "sens" : "none");
+    const wchar_t* bTrue = L"true", *bFalse = L"false";
+    long long age = fresh ? (long long)(GetTickCount() - s->tick) : -1;
+
+    wchar_t b[2048];
+    swprintf_s(b, 2048,
+        L"{\"ok\":true,\"source\":\"%hs\",\"version\":\"%ls\","
+        L"\"snapshot_age_ms\":%lld,\"ui_running\":%ls,\"show\":\"%ls\",\"elevated\":%ls,"
+        L"\"cpu_pct\":%.1f,\"cpu_ema_pct\":%.1f,"
+        L"\"mem_total_gb\":%.2f,\"mem_used_gb\":%.2f,\"mem_pct\":%.1f,\"avail_mb\":%.0f,"
+        L"\"temp_ok\":%ls,\"temp_c\":%.1f,\"temp_source\":\"%hs\",\"temp_pkg_c\":%.1f,\"temp_sens_c\":%.1f,"
+        L"\"cores_c\":[",
+        nm_source_str(fresh), NM_VER_STR, age,
+        fresh ? bTrue : bFalse,
+        s->showMode == 0 ? L"notch" : (s->showMode == 1 ? L"taskbar" : L"off"),
+        s->elevated ? bTrue : bFalse,
+        s->cpu, s->cpuEma,
+        s->memTotalGB, s->memUsedGB, pct, s->availMB,
+        tempOk ? bTrue : bFalse, tp, tsrc, s->tempPkg, s->tempSens);
+
+    int nc = 0;
+    for (int i = 0; i < (int)s->hwNCore && i < NM_CORES_MAX; i++)
+        if (s->core[i] > 0.0)
+        {
+            wchar_t x[32];
+            swprintf_s(x, 32, L"%ls%.1f", nc ? L"," : L"", s->core[i]);
+            wcscat_s(b, 2048, x);
+            nc++;
+        }
+
+    wchar_t tail[1024];
+    swprintf_s(tail, 1024,
+        L"],\"ledger\":{\"ok\":%ls,\"avail_mb\":%llu,\"standby_mb\":%llu,\"free_zero_mb\":%llu,"
+        L"\"commit_mb\":%llu,\"commit_limit_mb\":%llu,\"nonpaged_mb\":%llu,\"paged_mb\":%llu,"
+        L"\"pages_in_per_sec\":%lld,\"age_ms\":%lld},"
+        L"\"guard\":{\"on\":%ls,\"avail_below_mb\":%llu,\"pages_in_above\":%lld,\"standby_above_mb\":%llu,\"cooldown_s\":%llu},"
+        L"\"top\":[",
+        fresh ? bTrue : bFalse,
+        s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB,
+        s->ledCommitMB, s->ledCommitLimitMB, s->ledNonpagedMB, s->ledPagedMB,
+        (long long)s->ledPagesIn, (long long)s->ledAgeMs,
+        s->guardOn ? bTrue : bFalse, s->cfgAvailMB, (long long)s->cfgPagesIn,
+        s->cfgStandbyMB, s->cfgCooldownS);
+    wcscat_s(b, 2048, tail);
+
+    for (int i = 0; i < np; i++)
+    {
+        char an[64] = "";
+        WideCharToMultiByte(CP_UTF8, 0, procs[i].name, -1, an, 64, "?", NULL);
+        for (char* c = an; *c; c++) if ((unsigned char)*c >= 0x80) *c = '?';   // 保持 JSON 纯 ASCII
+        wchar_t x[200];
+        swprintf_s(x, 200, L"%ls{\"name\":\"%hs\",\"pid\":%lu,\"ws_mb\":%lu}", i ? L"," : L"", an, procs[i].pid, procs[i].wsMB);
+        wcscat_s(b, 2048, x);
+    }
+    swprintf_s(out, cap, L"%ls]}\n", b);
+}
+
+// ---------------- 入口：两个程序共用 ----------------
+// 参数：--json（机器读）/ 默认文本。返回退出码。
+static int nm_run_cli(const wchar_t* args)
+{
+    int json = (args && wcsstr(args, L"--json")) ? 1 : 0;
+
+    NmStatus s;
+    int have = nm_shm_read(&s);
+    int fresh = have && nm_fresh(&s, 5000) && s.uiRunning;
+    if (!fresh) nm_collect_self(&s);
+
+    NmProc procs[5];
+    int np = nm_top_procs(procs, 5);
+
+    static wchar_t buf[6144];
+    buf[0] = 0;
+    if (json) nm_format_json(&s, fresh, procs, np, buf, 6144);
+    else      nm_format_text(&s, fresh, procs, np, buf, 6144);
+
+    nm_emit(buf);
+    return 0;
+}
+

@@ -1,4 +1,4 @@
-# 工程账本（ENGINEERING）
+﻿# 工程账本（ENGINEERING）
 
 这份文件是给「下一个接手的人或 AI」看的，不是用户手册。目标只有一个：**换一台机器、换一个 AI，能在不重复踩坑的前提下把定制改完。**
 
@@ -78,6 +78,8 @@ schtasks /run /tn NotchMonUI
 | 版本回滚 | `src\backup\restore.ps1 -Check / -To old / -To new`，成对替换 UI+Sens（结构体字段变过，禁止混搭） | `-Check` 两段全绿 | 无 |
 | 温度通道自测（不需要真装 HWiNFO） | `tools\hwsm-selftest.exe <秒数>` 自建 `Local\HWiNFO_SENS_SM2` 假表（包温 45.5℃ + 四核 + 干扰项），界面下一轮自动接上 | `ui.log` 的 `hwinfo: 表 … 封装偏移=…，核心 4 个`；条上 `46℃`；面板 `核 44 45 46 47` | 零依赖，跑完自动写坏值让界面断开 |
 | 缺 ini 自愈 | 程序启动时检查根目录，缺失就写默认 7 个键，已有不覆盖 | 删 `NotchMon.ini` 重启 → 文件重建、界面仍贴任务栏 | 无 |
+| 状态取数口（对外只读） | 界面每秒把已算好的值写进 `Local\NotchMon_Status_v1`；`nm.exe`、`NotchMon.exe /status` 只读快照 | `nm status --json` 里 `source=snapshot`、`snapshot_age_ms<1000`、数字与条上一致 | 界面 WS +1.6 MB（共享段），CPU 不变；`nm status` 约 10 ms |
+| 两个入口一个口径 | 结构体与格式化函数只放 `src\nm_status.h`，`NotchMon.exe`（GUI）与 `nm.exe`（console）各自编译同一份 | 两个入口输出逐字比对 | 头文件里全是 static 函数，各自内联，没有导出依赖 |
 
 ## 5. 不可行的路径（试过、死了、别再试）
 
@@ -94,6 +96,8 @@ schtasks /run /tn NotchMonUI
 | `schtasks /create /rl HIGHEST` 在普通会话 | `Access denied` | 建 Highest 任务本身就要管理员 | 用已提权的安装器/`setup-*.bat` 建任务，人工只做一次 |
 | `Start-Process -Verb RunAs` 自提权 | 本机秒拒 | UAC 策略 | 同上，靠计划任务的 Highest 直接起 |
 | `$pid` 当变量名写进 ps1 | `Cannot overwrite variable PID` | `$pid` 是 PowerShell 只读自动变量 | 换名（如 `$ppid`） |
+| 外部工具自己现采 CPU/内存当“实时数” | 每次 0.7–1 s，且和条上不是一个口径（一个 700 ms 窗、一个 1 s 窗口 + EMA） | CPU 占用必须两次采样间隔才有意义；口径不同必然对不上 | 读界面写好的快照（第 4 节第一行） |
+| 按 `GetFileType` 分支用 `WriteConsoleW` 输出 | 控制台存在但 stdout 被接管（管道/重定向/宿主进程）时整段静默，文件 0 字节 | `WriteConsoleW` 只认真控制台句柄，管道上直接失败且不报错 | 一律写 UTF-8 字节；真控制台先临时切 `CP_UTF8` 再写回原 CP |
 
 ## 6. 关键接口与数据
 
@@ -103,7 +107,9 @@ schtasks /run /tn NotchMonUI
 - **日志**：`diag\ui.log`（每次启动清空）、`diag\guard.log`、`diag\guard_ack.log`、`diag\guard_request.flag`。
 - **窗口类名**：条 `NotchMonTaskBar`、面板 `NotchMonPanel`、消息窗 `NotchMonMsg`、刘海条 `NotchMon`。
 - **计划任务**：`NotchMonUI`（界面，Highest）、`NotchMonSens`（传感器）、`NotchMonGuard`（守护）。
-- **自测工具**：	ools\hwsm-selftest.exe <秒数> 造 Local\HWiNFO_SENS_SM2 假表；源码 	ools\hwsm-selftest.cpp。
+- **状态快照**：`Local\NotchMon_Status_v1`，`sizeof(NmStatus)`，`magic='NMS1'/ver=1`；`tick` 是 `GetTickCount`，0 = 界面已退出；界面每秒覆盖一次，字段见 `src\nm_status.h`。
+- **取数口**：`nm.exe status [--json]`（console，推荐给 AI）；`NotchMon.exe /status [--json]`（GUI，先 `AttachConsole` 再退回 `CONOUT$`）。输出字段唯一实现点是 `src\nm_status.h`。
+- **自测工具**：`tools\hwsm-selftest.exe <秒数>` 造 `Local\HWiNFO_SENS_SM2` 假表；源码 `tools\hwsm-selftest.cpp`。
 
 ## 6.5 未验证清单（`已写代码` ≠ `已在这台机器跑通`）
 
@@ -119,6 +125,9 @@ schtasks /run /tn NotchMonUI
 | 安装器注册任务 | 已验证（历史多次） | 安装器本身是提权的 | `/extractonly <dir>` 只摊文件；完整安装需 UAC |
 | 副屏行为 | 按设计不做 | 默认只主屏 | 不验 |
 | 真 HWiNFO 接上 | **未验证（对方未开 Shared Memory）** | 由使用者手勾，工具侧不改配置 | 勾选后看 `ui.log` 的 `hwinfo: 共享内存接上` |
+| 非提权会话读快照 | 已验证本机（`nm status` 在普通 pwsh 里读出提权进程的快照） | — | 换一个普通用户账户再跑一次 |
+| 界面退出瞬间的快照窗口 | 已验证（`tick=0` 后立即走 `self`） | — | 停进程后 1 秒内跑 `nm status`，应显示 `source=self` |
+| 32 位调用方读快照 | **未验证** | 本机只有 64 位；结构体含 `uint64/double`，32 位下对齐可能不同 | 若真要在 32 位工具里读，改成按字段名逐项读，别整块 memcpy |
 
 ## 6.6 出包前验收清单（逐条过，缺一条不出包）
 
@@ -128,10 +137,11 @@ schtasks /run /tn NotchMonUI
 4. 面板截图：七行不溢出、`温度` 行有封装值（`diag\panel_shot.png`）。
 5. `diag\ui.log` 无 `card show skipped`、无重复 `start:`。
 6. `diag\guard.log` 的 `账本 |` 行：硬缺页不是离谱值，阈值与 ini 一致。
-7. 进程开销：`WS ≤ 18 MB`、10 秒采样 `CPU ≤ 0.3%`。
-8. 出包后核对 setup / zip 的体积与 sha256，写进 README 与验收报告。
-9. 文档三件同步：`README.md` 版本节、`ENGINEERING.md` 第 7 节、验收报告对应小节。
-10. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub。
+7. 取数口：`nm status --json` 与 `NotchMon.exe /status --json` 都出数，`source=snapshot`、`snapshot_age_ms < 1000`、`temp_source` 与实际一致（没有 HWiNFO 时应为 `sens` 或 `none`）。
+8. 进程开销：`WS ≤ 18 MB`、10 秒采样 `CPU ≤ 0.3%`。
+9. 出包后核对 setup / zip 的体积与 sha256，写进 README 与验收报告。
+10. 文档三件同步：`README.md` 版本节、`ENGINEERING.md` 第 7 节、验收报告对应小节。
+11. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub。
 
 ## 6.7 新增一个指标（最高频的定制动作）
 
@@ -142,6 +152,7 @@ schtasks /run /tn NotchMonUI
 3. **展示侧**：`TbText()` 拼字符串 → `TbMeasure()` 重算宽度（最小 150 DIP，右端还要给 48 DIP 药丸让位）。
 4. **降级**：新指标拿不到值时显示 `—`，不要显示 0（0 会被当成真实读数）。
 5. **验收**：截 `tb_overlay.png`；若是温度类，先用 `hwsm-selftest.exe` 造数据，别等真传感器。
+6. **对外可取**：把新字段加进 `NmStatus` 与 `nm_format_json/text`，否则只有界面自己知道，AI 拿不到（v5.7.7 起这是硬要求）。
 
 ## 7. 变更记录（每次改动都往这里追加）
 
@@ -187,6 +198,26 @@ schtasks /run /tn NotchMonUI
 - **验证**：`hwsm-selftest` 假表 → `hwinfo: 表 2 传感器/8 读数 … 封装偏移=928，核心 4 个`、`共享内存接上，封装 45.5℃`；条 `46℃`；面板 `封装 46℃ · 核 44 45 46 47`；删 ini 重启后 7 键自动重建；`guard.log` 首拍写 `硬缺页 未知（首拍）/s`。
 - **回滚**：`restore.ps1 -To new`（本套）；`-To old` 回四行竖排版。
 
+### 2026-12-12 · v5.7.7 · 状态取数口（nm status / NotchMon.exe /status）
+
+- **目标**：让“这台机器现在怎么样”有一个唯一口径的取数口，AI 不必每次现拼命令、算出跟条上不一样的数。
+- **文件**：`src\nm_status.h`（新增：结构体 + 快照读写 + 现采降级 + 文本/JSON 格式化 + 输出）、`src\nm.cpp`（新增：console 入口）、`src\NotchMon.cpp`（`NmSnapPush` 每秒推快照、`/status` 分支 + `AttachConsole`、退出置 `tick=0`、include 头文件）、`installer\Installer.cpp`（`APPVERSION` 5.7.7、`g_files` 加 110）、`installer\installer.rc`（110 RCDATA）、`tools\build-release.ps1`（`$Ver`、payload 与绿色版加 `nm.exe`）。
+- **决定与取舍**：
+  1. **快照由界面写，不由 CLI 现采**。CLI 现采要 0.7–1 s，且与条上不是一个窗口/口径；写快照后 `nm status` 约 10 ms，数字与条上同一份。
+  2. **A、B 都做，但只写一份实现**。方案 A（`NotchMon.exe /status`）复用同进程；方案 B（独立 `nm.exe` console）解决 GUI 子系统在 PowerShell 里“不等待、输出可能丢”的问题。两者共用 `nm_status.h`，格式化只写一次。
+  3. **温度不在 CLI 里重新解析 HWiNFO**。CLI 只读 Sens 的主路（`Local\NotchMonSens_v1`，四个字段，零解析成本）；HWiNFO 的封装与每核只在快照里有，界面没跑就没有——宁缺不猜。
+  4. **不加线程、不加定时器**：快照写进已有的每秒 `WM_TIMER`，`HwReadCores` 每次只读几个 double。实测 WS 16.2 → 17.8 MB、CPU 0.01%（共享段带来的页，不随采样增长）。
+  5. **进程 Top 只按工作集、不带单进程 CPU**。单进程 CPU 也要两次采样，会让一次查询从 10 ms 变 1 s，收益不抵。
+- **新踩的坑**：
+  1. `.exe.new` 后缀被 PowerShell 当“文档”拒绝执行（`Cannot run a document in the middle of a pipeline`），看起来像“程序没输出”；换成正式名 `nm.exe` 才跑通。**测试二进制一律先改成正式名**。
+  2. 第一版 `nm_emit` 按 `GetFileType` 分支用 `WriteConsoleW`：宿主进程把 stdout 换成管道、控制台仍存在时，整段静默、文件 0 字节。改成一律写 UTF-8 字节 + 真控制台临时切 `CP_UTF8`（见第 5 节）。
+  3. 进程 Top 第一版写成 `out[cnt++]` 填满整个 `procs[5]` 数组，越界把栈踩坏，最大那个进程的工作集读出来是 **6,619,256 MB**（6.6 TB）。改成边扫边插的 top-k，永远不越界。
+  4. 宽字符 `swprintf_s` 里混用 `%s` 和窄字符串字面量 `"true"`，输出成 `慦獬enotch`（把 `true\0` 当宽字符解码）。格式串统一 `%ls` + `L"true"`，窄字符串一律 `%hs`。
+  5. 文本里 Top 的分隔符也写成 `%s`，结果 `Doubao.exe 1623MWeixin.exe · 474M` 连成一行。
+- **验证**：`nm status` → `NotchMon 5.7.7 · 任务栏 · 提权 · 运行 0 分 4 秒 · 快照 31 毫秒前`，`账本 可用2775M · 待机2772M · 空闲2M … 硬缺页47/s`，`守护 开 · 可用<800M 且 硬缺页>2000/s 连续 3 拍 · 冷却 240 秒`；`--json` 里 `source=snapshot / ui_running=true / temp_source=sens / temp_c=45`；停 UI 后 `source=self / snapshot_age_ms=-1 / ledger.ok=false`；`NotchMon.exe /status`（含重定向到文件）500 B 文本、797 B JSON，两入口内容一致；开销 `WS 17.8 MB / 私有 10.1 MB / CPU 0.01%`。
+- **回滚**：`git revert` 本提交即可（`nm.exe`、`nm_status.h` 为新增文件；`NotchMon.exe` 的 `/status` 分支与快照写入可整体摘除，不影响条上显示）。
+- **本版产物指纹**：`NotchMon.exe` 176,640 B `58DD8945…297B15CB`；`nm.exe` 26,112 B `7E1EA49F…227434AE`；`NotchMonGuard.exe` / `NotchMonSens.exe` / `Optimize.ps1` / `IdleScan.ps1` 与 v5.7.6 同指纹；`dist\NotchMon-5.7.7-setup.exe` 484,352 B `7E690061…3749D30F`；`dist\NotchMon-5.7.7-portable.zip` 194,475 B `DD6E126E…579B48F5`。
+- **出包校验法**：`LoadLibraryExW(setup, 0, LOAD_LIBRARY_AS_DATAFILE)` + `FindResourceW(id, RT_RCDATA)` 逐个 ID 查在不在、`SizeofResource` 对不对得上源文件——不用提权、不用真装。实测 101–110 全在，110 = 26,112 B（`nm.exe`）。
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。
@@ -194,4 +225,8 @@ schtasks /run /tn NotchMonUI
 3. 读 `README.md` 最新一节，确认当前行为。
 4. 动手；改完按第 3 节编译、按第 7 节追加记录、跑 `-Check`、提交三处指纹。
 5. 任何新坑先进第 5 节（现象/根因/替代），不要只写在提交信息里。
+6. 要判断机器状态、改阈值前后对比，先跑 `nm status --json`，不要现拼 PowerShell 计数器。
+
+
+
 

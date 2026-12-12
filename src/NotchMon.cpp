@@ -31,6 +31,7 @@
 #include <math.h>
 #include <time.h>
 #include <string.h>
+#include "nm_status.h"     // 状态快照的结构 + 格式化：nm.exe 与本进程共用，口径不许分家
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
@@ -4500,6 +4501,54 @@ static int HwReadCores(double* out, int cap)
     return n;
 }
 
+// ---------------- 状态快照：每秒把本进程已经算好的值推一份出去 ----------------
+// 为什么由界面写、外部只读：CPU 要两次采样间隔才算得准，内存/温度散在几个计数器里。
+// 外部工具现采一次要 0.7–1 秒，且口径必然和条上不一致；写快照则亚毫秒可读、数字与条上同一份。
+static NmShm g_nmShm = { NULL, NULL };
+static DWORD g_upAt = 0;
+
+static void NmSnapPush(void)
+{
+    if (!g_nmShm.p)
+    {
+        g_nmShm = nm_shm_create();
+        if (!g_nmShm.p) return;
+    }
+    NmStatus* s = g_nmShm.p;
+    DWORD now = GetTickCount();
+    if (!g_upAt) g_upAt = now;
+    s->tick = now ? now : 1;
+    s->upSec = (now - g_upAt) / 1000;
+    s->uiRunning = 1;
+    s->elevated = OptElevated() ? 1u : 0u;
+    s->showMode = (uint32_t)(g_showMode < 0 ? 1 : g_showMode);
+    s->cpu = g_cpu;
+    s->cpuEma = g_cpuEma;
+    s->memTotalGB = g_memTotal;
+    s->memUsedGB = g_memUsed;
+    s->availMB = (g_memTotal - g_memUsed) * 1024.0;
+    s->tempPkg = g_tempPkg;
+    s->tempSens = g_tValid ? g_temp : 0.0;
+    s->sensValid = (!g_sensStale && g_tValid) ? 1u : 0u;
+    s->hwOn = g_hwMap ? 1u : 0u;
+    ZeroMemory(s->core, sizeof(s->core));
+    s->hwNCore = (uint32_t)HwReadCores(s->core, NM_CORES_MAX);
+    s->ledAvailMB = g_led.availMB;
+    s->ledStandbyMB = g_led.standbyNormalMB + g_led.standbyReserveMB;
+    s->ledFreeZeroMB = g_led.freeZeroMB;
+    s->ledCommitMB = g_led.commitMB;
+    s->ledCommitLimitMB = g_led.commitLimitMB;
+    s->ledNonpagedMB = g_led.nonpagedMB;
+    s->ledPagedMB = g_led.pagedMB;
+    s->ledPagesIn = g_led.pagesInPerSec;
+    s->ledAgeMs = g_led.at ? (uint32_t)(now - g_led.at) : 0xFFFFFFFFu;
+    s->guardOn = g_guardOn ? 1u : 0u;
+    s->cfgAvailMB = g_cfgAvailMB;
+    s->cfgPagesIn = g_cfgPagesIn;
+    s->cfgStandbyMB = g_cfgStandbyMB;
+    s->cfgCooldownS = g_cfgCooldown / 1000;
+}
+
 // ================= 任务栏条（两段数字） =================
 // 两种挂法：embed = SetParent 进 Shell_TrayWnd（跟随自动隐藏，最像系统自带）；
 //           overlay = 独立置顶窗贴在通知区左侧（Explorer 重启也不怕）。
@@ -4942,6 +4991,9 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+
+            // 不管条子现在遮不遮（全屏自动藏起时也在算），每秒推一份快照给外部取数口
+            NmSnapPush();
         }
         else if (w == 2) AnimStep();
         else if (w == 3) AnimHover();
@@ -5023,6 +5075,27 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 {
     InitPaths();      // 先按 exe 位置把所有绝对路径算出来，后面一律不再写死
+
+    // 命令行旁路：/status 或 --status 打印当前状态后退出（给人和 AI 看；不建窗口、不碰单实例）
+    // GUI 子系统天生没有自己的控制台：先争取附着到父进程控制台，拿不到就退回 CONOUT$，
+    // 被重定向到文件/管道时直接用继承来的标准句柄。三种情况都试过才敢说“打不出来”。
+    {
+        LPWSTR cl0 = GetCommandLineW();
+        if (cl0 && (wcsstr(cl0, L"/status") || wcsstr(cl0, L"--status")))
+        {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+            HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+            DWORD ft = hOut ? GetFileType(hOut) : FILE_TYPE_UNKNOWN;
+            if (!hOut || hOut == INVALID_HANDLE_VALUE || ft == FILE_TYPE_UNKNOWN)
+            {
+                HANDLE c = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                if (c != INVALID_HANDLE_VALUE) SetStdHandle(STD_OUTPUT_HANDLE, c);
+            }
+            int rc = nm_run_cli(cl0);
+            if (ft == FILE_TYPE_DISK) FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
+            return rc;
+        }
+    }
 
     // 命令行旁路：--snap <文件> 写全表快照（判闲用），--avail <文件> 只写可用内存；
     // 做完立刻退出，不建窗口、不装托盘，也不碰单实例互斥（本来就是一次性的）
@@ -5224,6 +5297,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
             ShowWindow(g_note, SW_SHOWNOACTIVATE);
         }
     }
+    NmSnapPush();                  // 窗口建好就先推一份，外部工具不必等满 1 秒
 
     // 主键 Win+Alt+M；被占用（1409 ERROR_HOTKEY_ALREADY_REGISTERED）则降级 Win+Alt+K
     int hkVk = 'M', hkWhich = 0, hkErr = 0;
@@ -5257,8 +5331,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     // 退出清理
-    KillTimer(g_note, 1);
-    KillTimer(g_note, 2);
+    // 先把快照标成“界面不在”，否则外部工具在 5 秒窗口内还会把旧数当实时
+    if (g_nmShm.p) { g_nmShm.p->tick = 0; g_nmShm.p->uiRunning = 0; }
+    KillTimer(g_note, 1);    KillTimer(g_note, 2);
     KillTimer(g_note, 3);
     UnregisterHotKey(g_msg, ID_HOTKEY);
     UnregisterHotKey(g_msg, ID_HOTKEY_OPT);

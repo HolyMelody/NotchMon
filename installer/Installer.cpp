@@ -1,4 +1,4 @@
-// NotchMon 安装/卸载器 —— 单文件、无第三方运行时。
+﻿// NotchMon 安装/卸载器 —— 单文件、无第三方运行时。
 //
 //   setup.exe                 安装到 C:\Program Files\NotchMon（弹一次 UAC）
 //   setup.exe /dir=D:\Apps\NM 换目录
@@ -20,7 +20,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define APPVERSION L"5.7.6"
+#define APPVERSION L"5.7.7"
 #define REGKEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotchMon"
 
 struct Entry { int id; const wchar_t* rel; };
@@ -34,6 +34,7 @@ static Entry g_files[] = {
     { 107, L"setup-optimize-task.ps1" },
     { 108, L"NotchMonGuard.exe" },
     { 109, L"tools\\setup-guard-task.ps1" },
+    { 110, L"nm.exe" },
 };
 
 static wchar_t g_dir[MAX_PATH] = { 0 };
@@ -431,4 +432,5 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     }
     return rc;
 }
+
 

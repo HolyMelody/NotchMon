@@ -1,4 +1,4 @@
-# NotchMon
+﻿# NotchMon
 
 Windows 顶部刘海形态的单行监控条 + 一键内存优化。不常驻 PowerShell、无驱动、免 UAC 提权流程（走 Highest 计划任务）。
 
@@ -371,4 +371,44 @@ NotchMon-5.7.6-setup.exe     440,832 B  9BFBAE96...B28602DF
 NotchMon-5.7.6-portable.zip  176,116 B  659B688E...8977717
 ```
 
+
+
+## v5.7.7（2026-12-12）状态取数口：`nm status` / `NotchMon.exe /status`
+
+**动机。** 之前任何“看看这台机器现在怎么样”的问题，都只能临时拼命令：CPU 要两次采样间隔、内存要挑口径、温度只有程序自己知道。AI 每次现算一遍，慢，而且算出来的数和条上不是一个口径，对不上就不知道该信谁。
+
+**做法。** 界面进程每秒把已经算好的那份数写进命名共享内存 `Local\NotchMon_Status_v1`；外部工具只读这份快照，亚毫秒返回，也不扰动界面。同一份结构定义与格式化函数放在 `src\nm_status.h`，被 `NotchMon.exe`（GUI 子系统，`/status` 分支）和 `nm.exe`（控制台子系统）共同编译，所以两个入口的输出逐字一致，口径不可能漂。
+
+**两个入口，一个口径**：
+
+```
+nm status            一行人读：CPU / 内存 / 可用 / 温度 / 账本 / 守护 / 占用最高
+nm status --json     机器读：全部字段，键名纯 ASCII
+NotchMon.exe /status         同上（GUI 子系统，先 AttachConsole 再退回 CONOUT$）
+NotchMon.exe /status --json
+```
+
+**读数从哪来**：
+
+| 字段 | 来源 |
+|---|---|
+| `cpu_pct` / `cpu_ema_pct` | 快照（界面每秒两次 `GetSystemTimes` 区间）；界面没跑则 700ms 现采近似 |
+| `mem_*` / `avail_mb` | 快照（`GlobalMemoryStatusEx`），与条上“可用”同源 |
+| `temp_c` / `temp_source` | 优先 HWiNFO 封装（`hwinfo`），否则 Sens 的 MSR 主路（`sens`），都没有就是 `none` 且 `temp_ok=false` |
+| `cores_c` | 只有 HWiNFO 接上才有（每核温度走它的读数表） |
+| `ledger` / `guard` | 快照里带的账本与守护阈值，和 `guard.log` 同源 |
+| `top` | 调用方自己扫（只按工作集排，含 pid），因为界面不算单进程 CPU |
+
+**降级规则。** 界面没在跑 → `source` 变 `self`、`snapshot_age_ms=-1`、`ui_running=false`，CPU 是 700ms 区间近似；`ledger.ok=false`、`guard.on=false`（没有账本就不假装有守护）；温度读不到写 `none`，绝不填 0 冒充。界面在跑但快照超过 5 秒没刷新（卡死或刚退出）也按这套走。
+
+**代价。** 界面进程工作集 16.2 → 17.8 MB（多为共享段的页），CPU 仍是 0.01–0.02% 单核；`nm status` 本身约 10 ms（界面在跑时）、约 750 ms（降级现采，含 700 ms 采样窗）。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   176,640 B  58DD8945...297B15CB
+nm.exe          26,112 B  7E1EA49F...227434AE
+nm_status.h       —        单一结构/格式化源（两个入口各自编译同一份）
+包体积与 sha256 见 ENGINEERING 第 7 节 v5.7.7（README 在包内，写包自身的哈希会自指）
+```
 

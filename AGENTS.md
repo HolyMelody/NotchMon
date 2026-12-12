@@ -1,0 +1,26 @@
+# AGENTS.md
+
+给接手这个仓库的人或 AI 的入口说明。用户手册看 `README.md`，工程事实与坑账本看 `ENGINEERING.md`。
+
+## 每次开工前
+
+1. 读 `ENGINEERING.md` 第 2 节（本机事实）与第 3 节（构建链）。机器换过就重测分辨率、DPI、任务栏位置。
+2. 跑 `powershell -NoProfile -ExecutionPolicy Bypass -File src\backup\restore.ps1 -Check`，确认盘上是哪一套、备份是否完整。
+3. 读 `README.md` 最新一节，确认当前行为，不要凭记忆改。
+
+## 每次收工前
+
+1. 编译：`ENGINEERING.md` 第 3 节的 g++ 命令，界面/传感器/守护各自一条。
+2. 部署：`Stop-Process -Name NotchMon -Force` → 等 3 秒 → 覆盖 exe → `schtasks /run /tn NotchMonUI`。
+3. 指纹同步三处：`src\backup\new\`、`restore.ps1` 的 `[new]` 段、README 的哈希。
+4. 在 `ENGINEERING.md` 第 7 节追加一条变更记录：目标 / 文件 / **新踩的坑** / 验证 / 回滚。
+5. 新坑写进第 5 节（现象 → 根因 → 替代），不要只写在提交信息里。
+6. 提交署名 `HolyMelody <2798425127@qq.com>`，推 Gitee 与 GitHub 两个远端。
+
+## 硬约束
+
+- `.ps1` 必须是 UTF-8 **带 BOM**；C++ 源用 `-finput-charset=UTF-8` 编译。
+- 不装驱动、不常驻 PowerShell、不弹 UAC；权限靠计划任务 `HighestAvailable`。
+- 界面与传感器结构体同版本成对替换，禁止混搭（`SensData` 字段变过）。
+- 别改第三方的配置文件（HWiNFO 的 `Shared Memory` 由使用者自己勾）。
+- 条窗挂进任务栏、合成点击这两条已验证不可行，见 `ENGINEERING.md` 第 5 节，不要重试。

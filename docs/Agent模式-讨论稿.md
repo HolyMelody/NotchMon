@@ -134,6 +134,18 @@ every 10s:
 
 判据：`P95(D) - P95(A)` 与 `P95(C) - P95(A)` 的改善百分比；**不用总 CPU%**。
 
+实验台已就位：`tools\nm_agentlab.ps1`。
+
+```powershell
+.\tools\nm_agentlab.ps1 -Group A -DurationSec 180            # 基线，什么都不动
+.\tools\nm_agentlab.ps1 -Group C -DryRun                     # 先看判进 W 的是谁、会被降级的是谁
+.\tools\nm_agentlab.ps1 -Group C -Apply -DurationSec 180     # 对 W 外闲置客户端上 EcoQoS，结束自动复原
+```
+
+结果落 `diag\agentlab_<组>_<时间>.json`，含 `p50/p95/max`（微秒计，WM_NULL 常在 0.1–2 ms 量级，毫秒整数会全糊成 0）、`timeout_rate`、`mspeng_avg_pct` 与 `mspeng_core_s_est`、队列、W 与候选的 pid 列表。
+
+两个实现细节，后来者别重踩：`MsMpEng` 的 `TotalProcessorTime` 普通权限读出来是空，只能走 `\Process(MsMpEng)\% Processor Time`；闲置判据要连续 `-IdleSec`（默认 30）秒增量都 <0.05 s，单看 3 秒会把刚切走还没落下去的窗口误判成闲置。
+
 ### 8.6 验收与砍掉条件
 
 - C 组相对 A 的前台 P95 改善 **< 5%** ⇒ 删掉"对 W 外上 EcoQoS"整条，只留：自身让路、前台保护、排除清单、并发提示（约 300 行，独立模块 `agent_mode`）。
@@ -144,4 +156,5 @@ every 10s:
 
 - 豆包进程树：22 = 1 main + 1 crashpad + 1 gpu + 6 renderer + 13 utility；CPU 集中在 1 个 renderer（12.5%，2075 MB）+ main 3.5% + jsrt utility 2.6% + gpu 2.0%；9 个进程增量 0；总工作集约 4108 MB。
 - 当前会话**非管理员**；Defender 实时保护开启；篡改防护来源为 UI；已有 1 条排除路径、1 条扩展名排除。
-- 未验证：篡改防护开启时 `Add-MpPreference` 添加路径是否被拦（须提权后本机实测一次，结论落文档）；EcoQoS 在本机实际节流幅度。
+- **EcoQoS 写同用户的 W 外进程不需要管理员**：实测 7 个进程 7/7 成功（`SetProcessInformation(ProcessPowerThrottling)`，`OpenProcess(PROCESS_SET_INFORMATION)` 不拒），20 秒后 7/7 复原。所以 C/D 组随时可跑；只有 B 组的 `Add-MpPreference` 要 UAC。
+- 未验证：篡改防护开启时 `Add-MpPreference` 添加路径是否被拦（须提权后本机实测一次，结论落文档）；EcoQoS 在本机实际节流幅度（等四组数据）。

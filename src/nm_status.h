@@ -16,10 +16,10 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define NM_VER_STR      L"5.7.9"
+#define NM_VER_STR      L"5.8.0"
 #define NM_STATUS_MAP   L"Local\\NotchMon_Status_v1"
 #define NM_STATUS_MAGIC 0x4E4D5331u    // 'NMS1'
-#define NM_STATUS_VER   1u
+#define NM_STATUS_VER   2u             // 2 = 末尾加了 GDI/USER 句柄数（旧快照不认，自动退回现采）
 #define NM_CORES_MAX    16
 #define NM_SENS_MAP     L"Local\\NotchMonSens_v1"
 #define NM_SENS_MAGIC   0x4D4D5331u    // 'MMS1'
@@ -42,6 +42,10 @@ typedef struct NmStatus
     uint32_t ledAgeMs;
     uint64_t cfgAvailMB, cfgStandbyMB, cfgCooldownS;
     int64_t  cfgPagesIn;
+
+    // 资源账：GDI/USER 句柄数（GetGuiResources）。看的是趋势不是瞬时值：
+    // 长跑一小时还在涨，说明某处画完没释放，是最容易“越用越卡”的那类 bug。
+    uint32_t gdiObj, userObj;
 } NmStatus;
 
 typedef struct NmProc { wchar_t name[48]; DWORD wsMB; DWORD pid; } NmProc;
@@ -233,7 +237,12 @@ static void nm_emit(const wchar_t* s)
     if (restore) SetConsoleOutputCP(oldCp);
 }
 
-static const char* nm_source_str(int fresh) { return fresh ? "snapshot" : "self"; }
+// 快照存在且界面在跑，就一律用快照（口径与条上一致）；只是过了 5 秒就标 snapshot_stale
+static const char* nm_source_str(const NmStatus* s, int fresh)
+{
+    if (fresh) return "snapshot";
+    return s->uiRunning ? "snapshot_stale" : "self";
+}
 
 // out 必须由调用方先置空（out[0]=0）
 static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, int np, wchar_t* out, int cap)
@@ -253,6 +262,11 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
                    NM_VER_STR, show, s->elevated ? L"提权" : L"普通权限",
                    (unsigned long)(s->upSec / 60), (unsigned long)(s->upSec % 60),
                    (unsigned long)(s->tick ? (GetTickCount() - s->tick) : 0));
+    else if (s->uiRunning)
+        swprintf_s(head, 256, L"NotchMon %ls · %ls · %ls · 运行 %lu 分 %lu 秒 · 快照 %lu 毫秒前（界面忙，数字是最后一次刷新）\n",
+                   NM_VER_STR, show, s->elevated ? L"提权" : L"普通权限",
+                   (unsigned long)(s->upSec / 60), (unsigned long)(s->upSec % 60),
+                   (unsigned long)(s->tick ? (GetTickCount() - s->tick) : 0));
     else
         wcscpy_s(head, 256, L"NotchMon 未运行（下面是现采值，CPU 为 700ms 区间近似）\n");
 
@@ -263,23 +277,35 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
     wcscat_s(out, cap, head);
     wcscat_s(out, cap, line2);
 
-    if (fresh)
+    if (fresh || s->uiRunning)
     {
         wchar_t line3[320];
+        // 账本时间戳：0xFFFFFFFF 是“还没对过账”的哨兵值，别把它当毫秒打出来
+        wchar_t ledAge[40];
+        if (s->ledAgeMs == 0xFFFFFFFFu) wcscpy_s(ledAge, 40, L"首拍");
+        else swprintf_s(ledAge, 40, L"%lu 毫秒前", (unsigned long)s->ledAgeMs);
         if (s->ledPagesIn >= 0)
-            swprintf_s(line3, 320, L"账本 可用%lluM · 待机%lluM · 空闲%lluM · 非分页%lluM · 分页池%lluM · 硬缺页%lld/s · %lu 毫秒前\n",
+            swprintf_s(line3, 320, L"账本 可用%lluM · 待机%lluM · 空闲%lluM · 非分页%lluM · 分页池%lluM · 硬缺页%lld/s · %ls\n",
                        s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB, s->ledNonpagedMB, s->ledPagedMB,
-                       (long long)s->ledPagesIn, (unsigned long)s->ledAgeMs);
+                       (long long)s->ledPagesIn, ledAge);
         else
             swprintf_s(line3, 320, L"账本 可用%lluM · 待机%lluM · 空闲%lluM · 非分页%lluM · 分页池%lluM · 硬缺页 未知（首拍或采样间隔不足）/s\n",
                        s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB, s->ledNonpagedMB, s->ledPagedMB);
         wcscat_s(out, cap, line3);
 
-        wchar_t line4[256];
-        swprintf_s(line4, 256, L"守护 %ls · 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍 · 待机>%lluM · 冷却 %llu 秒\n",
+        wchar_t line4[320];
+        swprintf_s(line4, 320, L"守护 %ls · 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍 · 待机>%lluM · 冷却 %llu 秒\n",
                    s->guardOn ? L"开" : L"关", s->cfgAvailMB, (long long)s->cfgPagesIn,
                    s->cfgStandbyMB, s->cfgCooldownS);
         wcscat_s(out, cap, line4);
+
+        if (s->gdiObj || s->userObj)
+        {
+            wchar_t line5[96];
+            swprintf_s(line5, 96, L"界面句柄 GDI %lu · USER %lu（长跑看趋势，一直涨就是漏）\n",
+                       (unsigned long)s->gdiObj, (unsigned long)s->userObj);
+            wcscat_s(out, cap, line5);
+        }
     }
 
     if (np > 0)
@@ -302,7 +328,7 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
     double tp = s->tempPkg > 0 ? s->tempPkg : s->tempSens;
     const char* tsrc = s->tempPkg > 0 ? "hwinfo" : (s->tempSens > 0 ? "sens" : "none");
     const wchar_t* bTrue = L"true", *bFalse = L"false";
-    long long age = fresh ? (long long)(GetTickCount() - s->tick) : -1;
+    long long age = (s->uiRunning && s->tick) ? (long long)(GetTickCount() - s->tick) : -1;
 
     wchar_t b[2048];
     swprintf_s(b, 2048,
@@ -312,7 +338,7 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         L"\"mem_total_gb\":%.2f,\"mem_used_gb\":%.2f,\"mem_pct\":%.1f,\"avail_mb\":%.0f,"
         L"\"temp_ok\":%ls,\"temp_c\":%.1f,\"temp_source\":\"%hs\",\"temp_pkg_c\":%.1f,\"temp_sens_c\":%.1f,"
         L"\"cores_c\":[",
-        nm_source_str(fresh), NM_VER_STR, age,
+        nm_source_str(s, fresh), NM_VER_STR, age,
         fresh ? bTrue : bFalse,
         s->showMode == 0 ? L"notch" : (s->showMode == 1 ? L"taskbar" : L"off"),
         s->elevated ? bTrue : bFalse,
@@ -336,13 +362,15 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         L"\"commit_mb\":%llu,\"commit_limit_mb\":%llu,\"nonpaged_mb\":%llu,\"paged_mb\":%llu,"
         L"\"pages_in_per_sec\":%lld,\"age_ms\":%lld},"
         L"\"guard\":{\"on\":%ls,\"avail_below_mb\":%llu,\"pages_in_above\":%lld,\"standby_above_mb\":%llu,\"cooldown_s\":%llu},"
+        L"\"handles\":{\"gdi\":%lu,\"user\":%lu},"
         L"\"top\":[",
         fresh ? bTrue : bFalse,
         s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB,
         s->ledCommitMB, s->ledCommitLimitMB, s->ledNonpagedMB, s->ledPagedMB,
-        (long long)s->ledPagesIn, (long long)s->ledAgeMs,
+        (long long)s->ledPagesIn, (s->ledAgeMs == 0xFFFFFFFFu ? -1LL : (long long)s->ledAgeMs),
         s->guardOn ? bTrue : bFalse, s->cfgAvailMB, (long long)s->cfgPagesIn,
-        s->cfgStandbyMB, s->cfgCooldownS);
+        s->cfgStandbyMB, s->cfgCooldownS,
+        (unsigned long)s->gdiObj, (unsigned long)s->userObj);
     wcscat_s(b, 2048, tail);
 
     for (int i = 0; i < np; i++)
@@ -365,8 +393,9 @@ static int nm_run_cli(const wchar_t* args)
 
     NmStatus s;
     int have = nm_shm_read(&s);
-    int fresh = have && nm_fresh(&s, 5000) && s.uiRunning;
-    if (!fresh) nm_collect_self(&s);
+    int live = have && s.uiRunning;
+    int fresh = live && nm_fresh(&s, 5000);
+    if (!live) nm_collect_self(&s);   // 只有界面真的没在跑才现采，避免同一条命令两种口径
 
     NmProc procs[5];
     int np = nm_top_procs(procs, 5);

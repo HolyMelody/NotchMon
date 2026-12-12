@@ -69,9 +69,6 @@ struct SensData
 
 static int  g_showMode = -1;   // -1=还没定 0=刘海条 1=任务栏 2=都不显示
 static void SetShowMode(int mode, bool save);
-#define ID_M_TB_TASKBAR 1011   // 显示位置：任务栏
-#define ID_M_TB_NOTCH   1012   // 显示位置：刘海条
-#define ID_M_TB_OFF     1013   // 显示位置：都不显示
 
 #define BASE_DPI 144          // 设计基线：150% 缩放。所有 BASE_* 都是这个 DPI 下的像素
 #define MAX_W 1400            // 缓冲区上限（覆盖到 300% 缩放）
@@ -187,6 +184,18 @@ static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 =
 // 按 DPI 缩放（基线 144）
 static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 
+// 卡片画布的句柄组（结果卡 / 放行名单 / 管理页共用）。定义放在最前面，
+// 因为这三个窗口的全局实例在文件里都声明得比绘制函数早。
+struct GfxFrame
+{
+    HDC     dc;
+    HBITMAP bm;
+    void*   bits;
+    int     tw, th;      // 位图尺寸（内容 + 两侧阴影余量）
+    int     w, h;        // 内容尺寸
+    int     m;           // 阴影余量
+};
+
 // ---------------- 路径：一律按 exe 所在目录算 ----------------
 // 安装包会把程序放到 Program Files，绿色版可能被解压到任何盘，所以不能再写死 D:\Wu\NotchMon。
 static wchar_t g_root[260] = L"D:\\Wu\\NotchMon";
@@ -239,6 +248,24 @@ static void UiLog(const char* fmt, ...)
     va_end(ap);
     if (n > 0) { DWORD w = 0; WriteFile(f, buf, (DWORD)n, &w, NULL); }
     CloseHandle(f);
+}
+
+// 未处理异常：只在 ui.log 留一行证据（异常码 / 出错地址 / 读写哪块内存）。
+// 不做分配、不试图恢复，写完照系统默认流程结束 —— 目的只是让“偶尔崩一次”有据可查。
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
+{
+    const EXCEPTION_RECORD* er = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord : NULL;
+    unsigned long code = er ? (unsigned long)er->ExceptionCode : 0ul;
+    unsigned long at = er ? (unsigned long)(uintptr_t)er->ExceptionAddress : 0ul;
+    const char* kind = "?";
+    unsigned long bad = 0;
+    if (er && er->NumberParameters >= 2)
+    {
+        bad = (unsigned long)(uintptr_t)er->ExceptionInformation[1];
+        kind = er->ExceptionInformation[0] == 1 ? "write" : "read";
+    }
+    UiLog("CRASH code=0x%08lX at=0x%08lX kind=%s bad=0x%08lX\n", code, at, kind, bad);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // ---------------- 采样 ----------------
@@ -312,6 +339,15 @@ static void ReadSens(void)
     g_temp   = s.tempC;
     g_fValid = (s.freqMHz >= 300.0 && s.freqMHz <= 6000.0);
     g_freq   = s.freqMHz;
+}
+
+// 温度口径只在这里定义一次：HWiNFO 封装值优先（0.5℃），没有才退回 Sens 的 MSR 值。
+// 以前这条三元表达式在刘海条 / 任务栏条 / 管理页各抄一份，改口径要改三处，是熵增的典型。
+// 返回 0 = 两路都没有（调用方自己决定显示 "--" 还是 "off"）。
+static double TempDisplay(void)
+{
+    if (g_tempPkg > 0.0) return g_tempPkg;
+    return g_tValid ? g_temp : 0.0;
 }
 
 // ---------------- 形状（alpha 掩码，按当前 DPI 尺寸重建） ----------------
@@ -443,39 +479,37 @@ static int TextW(HDC dc, const wchar_t* s)
     return sz.cx;
 }
 
+// 字体只在这里造：pt10 是 0.1pt。以前 5 处各写一遍 CreateFontW，
+// 字号或字重被谁改漂了都查不出来；现在改字号只改调用参数。
+static HFONT MkFont(HFONT* slot, int pt10, int weight, const wchar_t* face)
+{
+    if (*slot) { DeleteObject(*slot); *slot = NULL; }
+    int h = -MulDiv(pt10, g_dpi, 720);
+    if (h > -6) h = -6;                       // 极小 DPI 下别退化成 0 高的字体
+    *slot = CreateFontW(h, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
+                        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face);
+    return *slot;
+}
+
 static void CreateValueFont(int pt10)
 {
-    if (g_fVal) { DeleteObject(g_fVal); g_fVal = NULL; }
-    int h = -MulDiv(pt10, g_dpi, 720);        // pt10/10 pt → 像素
-    if (h > -8) h = -8;
-    g_fVal = CreateFontW(h, 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
+    MkFont(&g_fVal, pt10, FW_BOLD, L"Consolas");
 }
 
 static void CreateSubFont(void)
 {
-    if (g_fSub) { DeleteObject(g_fSub); g_fSub = NULL; }
-    int h = -MulDiv(90, g_dpi, 720);          // 9pt，比主数字矮一档
-    if (h > -6) h = -6;
-    g_fSub = CreateFontW(h, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
+    MkFont(&g_fSub, 90, FW_NORMAL, L"Consolas");       // 9pt，比主数字矮一档
 }
 
 static void CreateLabelFont(int pt10)
 {
-    if (g_fLbl) { DeleteObject(g_fLbl); g_fLbl = NULL; }
-    int h = -MulDiv(pt10, g_dpi, 720);
-    g_fLbl = CreateFontW(h, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
-                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    MkFont(&g_fLbl, pt10, FW_SEMIBOLD, L"Segoe UI");
 }
 
 // 药丸键上的“优化”两字：中文必须用中文字体，Segoe UI 靠字体链接也能显示但位置会跳
 static void CreateButtonFont(void)
 {
-    if (g_fBtn) { DeleteObject(g_fBtn); g_fBtn = NULL; }
-    int h = -MulDiv(95, g_dpi, 720);           // 9.5pt
-    g_fBtn = CreateFontW(h, 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET,
-                         OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    MkFont(&g_fBtn, 95, FW_MEDIUM, L"Microsoft YaHei UI");
 }
 
 static void Layout(void)
@@ -822,7 +856,7 @@ static void Refresh(void)
     swprintf_s(g_sMemSub, 24, L"/%.1fG free", freeG);
     // 温度口径统一：有 HWiNFO 封装值就用它（0.5℃，和任务栏条/面板显示同一个数），
     // 没接才退回 Sens 的 MSR 值 —— 同一条机器两种形态不该给出两个温度。
-    double tp = (g_tempPkg > 0.0) ? g_tempPkg : (g_tValid ? g_temp : 0.0);
+    double tp = TempDisplay();
     if (tp > 0.0)  swprintf_s(g_sTemp, 16, L"%.0f\u00B0C", tp);
     else           wcscpy_s(g_sTemp, 16, g_sensStale ? L"off" : L"--");
 
@@ -1829,11 +1863,9 @@ static int     g_cDeltaKind = 0;
 static int     g_cardMode = 0;   // 0=结果卡 1=进行中 2=跑完但没拿到结果
 
 static HWND    g_card = NULL;
-static HDC     g_cdDc = NULL;
+static GfxFrame g_cdf;
 static HDC     g_cdMeas = NULL;              // 量字宽专用的兼容 DC（画布还没建时也能量)
-static HBITMAP g_cdBm = NULL;
-static void*   g_cdBits = NULL;
-static int     g_cdW = 0, g_cdH = 0, g_cdDpi = 0;
+static int     g_cdDpi = 0;
 static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0}, g_cdPolBtn = {0,0,0,0};
 static int     g_cdLeft = 20;                 // 还剩几秒自动消失
 static bool    g_cdHover = false;
@@ -1858,21 +1890,11 @@ static void CardFonts(void)
 {
     if (g_cdDpi == g_dpi && g_cfBig) return;
     g_cdDpi = g_dpi;
-    if (g_cfTitle) DeleteObject(g_cfTitle);
-    if (g_cfBig)   DeleteObject(g_cfBig);
-    if (g_cfRow)   DeleteObject(g_cfRow);
-    if (g_cfSmall) DeleteObject(g_cfSmall);
-    if (g_cfBtnC)  DeleteObject(g_cfBtnC);
-    g_cfTitle = CreateFontW(-MulDiv(135, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_cfBig   = CreateFontW(-MulDiv(185, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Consolas");
-    g_cfRow   = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_cfSmall = CreateFontW(-MulDiv(100, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_cfBtnC  = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    MkFont(&g_cfTitle, 135, FW_BOLD,   L"Microsoft YaHei UI");
+    MkFont(&g_cfBig,   185, FW_BOLD,   L"Consolas");
+    MkFont(&g_cfRow,   105, FW_NORMAL, L"Microsoft YaHei UI");
+    MkFont(&g_cfSmall, 100, FW_NORMAL, L"Microsoft YaHei UI");
+    MkFont(&g_cfBtnC,  105, FW_MEDIUM, L"Microsoft YaHei UI");
 }
 
 // 只取 UTF-8 文本里的一行行，按竖线切字段；失败返回 false（文件不在/空/老格式）
@@ -1973,36 +1995,21 @@ static double CardSdf(double px, double py, double l, double t, double r, double
     return sqrt(ax * ax + ay * ay) + m - rad;
 }
 
-static void CardPaint(void)
+// ---------------- 共用卡片画布：一个概念只留一处实现 ----------------
+// 结果卡 / 放行名单 / 管理页 曾经各抄一份「建 DIB → 竖向渐变 → SDF 圆角 + 内侧细边 + 外圈淡阴影
+// → 预乘 → 推屏」，三份各自漂移，改一次样式要改三遍。这里收成一份，谁要画卡片谁用这块画布。
+// 约定：渐变铺满整块（含阴影余量），阴影区在 FrameFinish 里重写成纯黑 + 半透明；
+//       内容只能用 f->dc 画在 [m, m+w] × [m, m+h] 里，别碰外圈。
+static unsigned char* FrameBegin(GfxFrame* f, int W, int H, int margin)
 {
-    CardFonts();
-
-    int M = PX(CD_SHADOW);
-    int W = PX(CD_W);
-    int gains = CardGainRows(), drops = CardDropRows();
-
-    // 尾行（没碰多少项）可能很长：一行放不下就折成两行，不许打省略号糊过去
-    int muteH = 0;
-    if (g_cMute[0])
+    int TW = W + 2 * margin, TH = H + 2 * margin;
+    f->w = W; f->h = H; f->m = margin;
+    if (!f->dc || f->tw != TW || f->th != TH)
     {
-        if (!g_cdMeas) g_cdMeas = CreateCompatibleDC(g_dcScreen);
-        SelectObject(g_cdMeas, g_cfSmall);
-        muteH = (TextW(g_cdMeas, g_cMute) > (W - 2 * PX(CD_PAD))) ? PX(46) : PX(26);
-    }
-
-    int bodyH = PX(CD_PAD) + PX(CD_TITLE_H) + PX(CD_HEAD_H) + (g_cSub[0] ? PX(CD_SUB_H) : 0) + PX(6);
-    if (gains > 0) bodyH += PX(CD_SEC_H) + gains * PX(CD_ROW_H) + PX(6);
-    if (drops > 0) bodyH += PX(CD_SEC_H) + drops * PX(CD_ROW_H) + PX(6);
-    if (muteH > 0) bodyH += muteH;
-    bodyH += PX(CD_FOOT_H) + PX(CD_PAD);
-    int H = bodyH;
-    int TW = W + 2 * M, TH = H + 2 * M;
-
-    if (!g_cdDc || g_cdW != TW || g_cdH != TH)
-    {
-        if (g_cdBm) { DeleteObject(g_cdBm); g_cdBm = NULL; }
-        if (g_cdDc) { DeleteDC(g_cdDc); g_cdDc = NULL; }
-        g_cdDc = CreateCompatibleDC(g_dcScreen);
+        if (f->bm) { DeleteObject(f->bm); f->bm = NULL; }
+        if (f->dc) { DeleteDC(f->dc); f->dc = NULL; }
+        f->bits = NULL;
+        f->dc = CreateCompatibleDC(g_dcScreen);
         BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
         bi.bmiHeader.biWidth = TW;
@@ -2010,17 +2017,17 @@ static void CardPaint(void)
         bi.bmiHeader.biPlanes = 1;
         bi.bmiHeader.biBitCount = 32;
         bi.bmiHeader.biCompression = BI_RGB;
-        g_cdBm = CreateDIBSection(g_cdDc, &bi, DIB_RGB_COLORS, &g_cdBits, NULL, 0);
-        if (g_cdBm) SelectObject(g_cdDc, g_cdBm);
-        g_cdW = TW; g_cdH = TH;
+        f->bm = CreateDIBSection(f->dc, &bi, DIB_RGB_COLORS, &f->bits, NULL, 0);
+        if (f->bm) SelectObject(f->dc, f->bm);
+        f->tw = TW; f->th = TH;
     }
-    if (!g_cdDc || !g_cdBits) return;
+    if (!f->dc || !f->bits) return NULL;
 
-    // 底：竖向渐变（和条子同一个色系，看起来是一件东西）
-    unsigned char* bits = (unsigned char*)g_cdBits;
+    // 竖向渐变底：整块铺满，阴影区后面会被重写
+    unsigned char* bits = (unsigned char*)f->bits;
     for (int y = 0; y < TH; y++)
     {
-        double t = (double)(y - M) / (double)(H > 1 ? H - 1 : 1);
+        double t = (double)(y - margin) / (double)(H > 1 ? H - 1 : 1);
         if (t < 0) t = 0; if (t > 1) t = 1;
         int r = (int)(GetRValue(COL_BG_TOP) + (GetRValue(COL_BG_BOT) - GetRValue(COL_BG_TOP)) * t);
         int g = (int)(GetGValue(COL_BG_TOP) + (GetGValue(COL_BG_BOT) - GetGValue(COL_BG_TOP)) * t);
@@ -2031,160 +2038,15 @@ static void CardPaint(void)
             p[0] = (unsigned char)b; p[1] = (unsigned char)g; p[2] = (unsigned char)r; p[3] = 0;
         }
     }
+    return bits;
+}
 
+// 圆角按距离做抗锯齿，外圈一圈淡阴影；颜色按 alpha 预乘（UpdateLayeredWindow 要的格式）
+static void FrameFinish(GfxFrame* f, int rad)
+{
+    int M = f->m, W = f->w, H = f->h, TW = f->tw, TH = f->th;
     int L = M, T = M, R = M + W, B = M + H;
-    int rad = PX(18);
-
-    // 内容坐标系（相对卡片左上）
-    int x0 = L + PX(CD_PAD);
-    int x1 = R - PX(CD_PAD);
-    int y = T + PX(CD_PAD);
-
-    // 标题行：左边“本次优化”，右边时间 + 关闭按钮
-    g_cdClose.left = R - PX(CD_PAD) - PX(20); g_cdClose.top = y - PX(4);
-    g_cdClose.right = g_cdClose.left + PX(20); g_cdClose.bottom = g_cdClose.top + PX(20);
-    CDText(g_cdDc, g_cfSmall, g_cTitleL, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
-           COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    CDText(g_cdDc, g_cfSmall, g_cTitleR, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
-           RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-    // ✕
-    CDText(g_cdDc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
-           RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    y += PX(CD_TITLE_H);
-
-    // 大字结论 + 右侧差值胶囊
-    if (g_cDelta[0])
-    {
-        // 差值画成一颗有色胶囊，一眼能看出涨还是跌
-        COLORREF tc = (g_cDeltaKind == 2) ? COL_DROP : ((g_cDeltaKind == 1) ? COL_MUTED : COL_GAIN);
-        COLORREF bgc = (g_cDeltaKind == 2) ? RGB(46, 34, 26) : ((g_cDeltaKind == 1) ? RGB(36, 40, 46) : RGB(26, 44, 34));
-        SelectObject(g_cdDc, g_cfTitle);
-        int tw = TextW(g_cdDc, g_cDelta) + PX(20);
-        int th = PX(30);
-        int ty = y + (PX(CD_HEAD_H) - th) / 2 - PX(2);
-        HBRUSH br = CreateSolidBrush(bgc);
-        HGDIOBJ ob = SelectObject(g_cdDc, br);
-        HPEN pen = CreatePen(PS_SOLID, 1, MixCol(bgc, tc, 0.45f));
-        HGDIOBJ op = SelectObject(g_cdDc, pen);
-        RoundRect(g_cdDc, x1 - tw, ty, x1, ty + th, th, th);
-        SelectObject(g_cdDc, op); SelectObject(g_cdDc, ob);
-        DeleteObject(pen); DeleteObject(br);
-        CDText(g_cdDc, g_cfTitle, g_cDelta, x1 - tw, ty, tw, th, tc,
-               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_cdDc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD) - tw - PX(14), PX(CD_HEAD_H),
-               COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-    else
-    {
-        CDText(g_cdDc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD), PX(CD_HEAD_H),
-               COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
-    y += PX(CD_HEAD_H);
-
-    if (g_cSub[0])
-    {
-        CDText(g_cdDc, g_cfSmall, g_cSub, x0, y, W - 2 * PX(CD_PAD), PX(CD_SUB_H),
-               RGB(132, 142, 158), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        y += PX(CD_SUB_H);
-    }
-
-    // 分隔线
-    {
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(46, 52, 64));
-        HGDIOBJ op = SelectObject(g_cdDc, pen);
-        MoveToEx(g_cdDc, x0, y + PX(4), NULL);
-        LineTo(g_cdDc, x1, y + PX(4));
-        SelectObject(g_cdDc, op);
-        DeleteObject(pen);
-    }
-    y += PX(10);
-
-    // 收益段
-    if (gains > 0)
-    {
-        y += PX(2);
-        CDText(g_cdDc, g_cfSmall, L"收益", x0, y, PX(120), PX(CD_SEC_H), COL_GAIN,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_cdDc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
-               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        y += PX(CD_SEC_H);
-        for (int i = 0; i < g_cRowsN; i++)
-        {
-            if (g_cRows[i].kind == CK_DROP) continue;
-            COLORREF vc = (g_cRows[i].kind == CK_GAIN) ? COL_GAIN : RGB(150, 160, 176);
-            CDText(g_cdDc, g_cfRow, g_cRows[i].label, x0, y, W - 2 * PX(CD_PAD) - PX(88) - PX(12), PX(CD_ROW_H),
-                   RGB(214, 222, 234), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            CDText(g_cdDc, g_cfRow, g_cRows[i].val, x1 - PX(88), y, PX(88), PX(CD_ROW_H),
-                   vc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            y += PX(CD_ROW_H);
-        }
-        y += PX(4);
-    }
-
-    // 回落段
-    if (drops > 0)
-    {
-        y += PX(2);
-        CDText(g_cdDc, g_cfSmall, L"回落", x0, y, PX(120), PX(CD_SEC_H), COL_DROP,
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_cdDc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
-               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        y += PX(CD_SEC_H);
-        for (int i = 0; i < g_cRowsN; i++)
-        {
-            if (g_cRows[i].kind != CK_DROP) continue;
-            CDText(g_cdDc, g_cfRow, g_cRows[i].label, x0, y, W - 2 * PX(CD_PAD) - PX(88) - PX(12), PX(CD_ROW_H),
-                   RGB(206, 212, 224), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            CDText(g_cdDc, g_cfRow, g_cRows[i].val, x1 - PX(88), y, PX(88), PX(CD_ROW_H),
-                   COL_DROP, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            y += PX(CD_ROW_H);
-        }
-        y += PX(4);
-    }
-
-    if (g_cMute[0])
-    {
-        if (muteH > PX(30))
-        {
-            // 折两行：允许在两行内换行，不用省略号
-            CDText(g_cdDc, g_cfSmall, g_cMute, x0, y + PX(2), W - 2 * PX(CD_PAD), muteH,
-                   RGB(120, 128, 144), DT_LEFT | DT_TOP | DT_WORDBREAK);
-        }
-        else
-        {
-            CDText(g_cdDc, g_cfSmall, g_cMute, x0, y, W - 2 * PX(CD_PAD), muteH,
-                   RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        }
-        y += muteH;
-    }
-
-    // 底部三个按钮（右对齐）：看日志 / 放行名单 / 知道了
-    int bw = PX(92), bh = PX(32), bgap = PX(10);
-    int by = B - PX(CD_PAD) - bh + PX(6);
-    g_cdOkBtn.right = x1; g_cdOkBtn.left = x1 - bw; g_cdOkBtn.top = by; g_cdOkBtn.bottom = by + bh;
-    g_cdPolBtn.right = g_cdOkBtn.left - bgap; g_cdPolBtn.left = g_cdPolBtn.right - bw;
-    g_cdPolBtn.top = by; g_cdPolBtn.bottom = by + bh;
-    g_cdLogBtn.right = g_cdPolBtn.left - bgap; g_cdLogBtn.left = g_cdLogBtn.right - bw;
-    g_cdLogBtn.top = by; g_cdLogBtn.bottom = by + bh;
-
-    struct { RECT* rc; const wchar_t* txt; bool primary; } btn[3] = {
-        { &g_cdLogBtn, L"看日志", false }, { &g_cdPolBtn, L"放行名单", false }, { &g_cdOkBtn, L"知道了", true }
-    };
-    for (int i = 0; i < 3; i++)
-    {
-        RECT* r = btn[i].rc;
-        HBRUSH br = CreateSolidBrush(btn[i].primary ? RGB(38, 44, 54) : RGB(28, 32, 39));
-        HGDIOBJ ob = SelectObject(g_cdDc, br);
-        HPEN pen = CreatePen(PS_SOLID, 1, btn[i].primary ? RGB(96, 108, 128) : RGB(58, 64, 78));
-        HGDIOBJ op = SelectObject(g_cdDc, pen);
-        RoundRect(g_cdDc, r->left, r->top, r->right, r->bottom, PX(10), PX(10));
-        SelectObject(g_cdDc, op); SelectObject(g_cdDc, ob);
-        DeleteObject(pen); DeleteObject(br);
-        CDText(g_cdDc, g_cfBtnC, btn[i].txt, r->left, r->top, r->right - r->left, r->bottom - r->top,
-               btn[i].primary ? COL_CPU : RGB(176, 186, 200), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-
-    // 透明通道：圆角按距离做抗锯齿，外面一圈淡阴影；颜色按 alpha 预乘
+    unsigned char* bits = (unsigned char*)f->bits;
     for (int py = 0; py < TH; py++)
     {
         for (int px = 0; px < TW; px++)
@@ -2215,7 +2077,7 @@ static void CardPaint(void)
                 double k = 1.0 - sd / (double)M;
                 if (k < 0) k = 0;
                 // 影子只在贴边 12 px 内轻轻压暗；贴近位图边缘时淡出，
-                // 否则 12 px 的余量会把影子的圆角裁成直角，看着像“第二张卡”叠在后头
+                // 否则余量会把影子的圆角裁成直角，看着像“第二张卡”叠在后头
                 double edge = px < py ? px : py;
                 double e2 = TW - 1 - px; if (e2 < edge) edge = e2;
                 e2 = TH - 1 - py;        if (e2 < edge) edge = e2;
@@ -2227,17 +2089,213 @@ static void CardPaint(void)
             }
         }
     }
+}
 
-    // 推到屏幕
-    POINT pt = { 0, 0 }, src = { 0, 0 };
-    SIZE sz = { TW, TH };
+static void FrameBlit(HWND hw, GfxFrame* f, int x, int y)
+{
+    if (!hw) return;
+    POINT pt = { x, y }, src = { 0, 0 };
+    SIZE sz = { f->tw, f->th };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    UpdateLayeredWindow(hw, g_dcScreen, &pt, &sz, f->dc, &src, 0, &bf, ULW_ALPHA);
+    SetWindowPos(hw, NULL, x, y, f->tw, f->th, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void FrameFree(GfxFrame* f)
+{
+    if (f->bm) { DeleteObject(f->bm); f->bm = NULL; }
+    if (f->dc) { DeleteDC(f->dc); f->dc = NULL; }
+    f->bits = NULL; f->tw = f->th = 0; f->w = f->h = 0;
+}
+
+static void CardPaint(void)
+{
+    CardFonts();
+
+    int M = PX(CD_SHADOW);
+    int W = PX(CD_W);
+    int gains = CardGainRows(), drops = CardDropRows();
+
+    // 尾行（没碰多少项）可能很长：一行放不下就折成两行，不许打省略号糊过去
+    int muteH = 0;
+    if (g_cMute[0])
+    {
+        if (!g_cdMeas) g_cdMeas = CreateCompatibleDC(g_dcScreen);
+        SelectObject(g_cdMeas, g_cfSmall);
+        muteH = (TextW(g_cdMeas, g_cMute) > (W - 2 * PX(CD_PAD))) ? PX(46) : PX(26);
+    }
+
+    int bodyH = PX(CD_PAD) + PX(CD_TITLE_H) + PX(CD_HEAD_H) + (g_cSub[0] ? PX(CD_SUB_H) : 0) + PX(6);
+    if (gains > 0) bodyH += PX(CD_SEC_H) + gains * PX(CD_ROW_H) + PX(6);
+    if (drops > 0) bodyH += PX(CD_SEC_H) + drops * PX(CD_ROW_H) + PX(6);
+    if (muteH > 0) bodyH += muteH;
+    bodyH += PX(CD_FOOT_H) + PX(CD_PAD);
+    int H = bodyH;
+    int TW = W + 2 * M, TH = H + 2 * M;
+
+    unsigned char* bits = FrameBegin(&g_cdf, W, H, M);
+    if (!bits) return;
+    int L = M, T = M, R = M + W, B = M + H;
+    int rad = PX(18);
+
+    // 内容坐标系（相对卡片左上）
+    int x0 = L + PX(CD_PAD);
+    int x1 = R - PX(CD_PAD);
+    int y = T + PX(CD_PAD);
+
+    // 标题行：左边“本次优化”，右边时间 + 关闭按钮
+    g_cdClose.left = R - PX(CD_PAD) - PX(20); g_cdClose.top = y - PX(4);
+    g_cdClose.right = g_cdClose.left + PX(20); g_cdClose.bottom = g_cdClose.top + PX(20);
+    CDText(g_cdf.dc, g_cfSmall, g_cTitleL, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
+           COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    CDText(g_cdf.dc, g_cfSmall, g_cTitleR, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
+           RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    // ✕
+    CDText(g_cdf.dc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
+           RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    y += PX(CD_TITLE_H);
+
+    // 大字结论 + 右侧差值胶囊
+    if (g_cDelta[0])
+    {
+        // 差值画成一颗有色胶囊，一眼能看出涨还是跌
+        COLORREF tc = (g_cDeltaKind == 2) ? COL_DROP : ((g_cDeltaKind == 1) ? COL_MUTED : COL_GAIN);
+        COLORREF bgc = (g_cDeltaKind == 2) ? RGB(46, 34, 26) : ((g_cDeltaKind == 1) ? RGB(36, 40, 46) : RGB(26, 44, 34));
+        SelectObject(g_cdf.dc, g_cfTitle);
+        int tw = TextW(g_cdf.dc, g_cDelta) + PX(20);
+        int th = PX(30);
+        int ty = y + (PX(CD_HEAD_H) - th) / 2 - PX(2);
+        HBRUSH br = CreateSolidBrush(bgc);
+        HGDIOBJ ob = SelectObject(g_cdf.dc, br);
+        HPEN pen = CreatePen(PS_SOLID, 1, MixCol(bgc, tc, 0.45f));
+        HGDIOBJ op = SelectObject(g_cdf.dc, pen);
+        RoundRect(g_cdf.dc, x1 - tw, ty, x1, ty + th, th, th);
+        SelectObject(g_cdf.dc, op); SelectObject(g_cdf.dc, ob);
+        DeleteObject(pen); DeleteObject(br);
+        CDText(g_cdf.dc, g_cfTitle, g_cDelta, x1 - tw, ty, tw, th, tc,
+               DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        CDText(g_cdf.dc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD) - tw - PX(14), PX(CD_HEAD_H),
+               COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    else
+    {
+        CDText(g_cdf.dc, g_cfBig, g_cHead, x0, y, W - 2 * PX(CD_PAD), PX(CD_HEAD_H),
+               COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    y += PX(CD_HEAD_H);
+
+    if (g_cSub[0])
+    {
+        CDText(g_cdf.dc, g_cfSmall, g_cSub, x0, y, W - 2 * PX(CD_PAD), PX(CD_SUB_H),
+               RGB(132, 142, 158), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += PX(CD_SUB_H);
+    }
+
+    // 分隔线
+    {
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(46, 52, 64));
+        HGDIOBJ op = SelectObject(g_cdf.dc, pen);
+        MoveToEx(g_cdf.dc, x0, y + PX(4), NULL);
+        LineTo(g_cdf.dc, x1, y + PX(4));
+        SelectObject(g_cdf.dc, op);
+        DeleteObject(pen);
+    }
+    y += PX(10);
+
+    // 收益段
+    if (gains > 0)
+    {
+        y += PX(2);
+        CDText(g_cdf.dc, g_cfSmall, L"收益", x0, y, PX(120), PX(CD_SEC_H), COL_GAIN,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        CDText(g_cdf.dc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        y += PX(CD_SEC_H);
+        for (int i = 0; i < g_cRowsN; i++)
+        {
+            if (g_cRows[i].kind == CK_DROP) continue;
+            COLORREF vc = (g_cRows[i].kind == CK_GAIN) ? COL_GAIN : RGB(150, 160, 176);
+            CDText(g_cdf.dc, g_cfRow, g_cRows[i].label, x0, y, W - 2 * PX(CD_PAD) - PX(88) - PX(12), PX(CD_ROW_H),
+                   RGB(214, 222, 234), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            CDText(g_cdf.dc, g_cfRow, g_cRows[i].val, x1 - PX(88), y, PX(88), PX(CD_ROW_H),
+                   vc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            y += PX(CD_ROW_H);
+        }
+        y += PX(4);
+    }
+
+    // 回落段
+    if (drops > 0)
+    {
+        y += PX(2);
+        CDText(g_cdf.dc, g_cfSmall, L"回落", x0, y, PX(120), PX(CD_SEC_H), COL_DROP,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        CDText(g_cdf.dc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
+               DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        y += PX(CD_SEC_H);
+        for (int i = 0; i < g_cRowsN; i++)
+        {
+            if (g_cRows[i].kind != CK_DROP) continue;
+            CDText(g_cdf.dc, g_cfRow, g_cRows[i].label, x0, y, W - 2 * PX(CD_PAD) - PX(88) - PX(12), PX(CD_ROW_H),
+                   RGB(206, 212, 224), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            CDText(g_cdf.dc, g_cfRow, g_cRows[i].val, x1 - PX(88), y, PX(88), PX(CD_ROW_H),
+                   COL_DROP, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            y += PX(CD_ROW_H);
+        }
+        y += PX(4);
+    }
+
+    if (g_cMute[0])
+    {
+        if (muteH > PX(30))
+        {
+            // 折两行：允许在两行内换行，不用省略号
+            CDText(g_cdf.dc, g_cfSmall, g_cMute, x0, y + PX(2), W - 2 * PX(CD_PAD), muteH,
+                   RGB(120, 128, 144), DT_LEFT | DT_TOP | DT_WORDBREAK);
+        }
+        else
+        {
+            CDText(g_cdf.dc, g_cfSmall, g_cMute, x0, y, W - 2 * PX(CD_PAD), muteH,
+                   RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
+        y += muteH;
+    }
+
+    // 底部三个按钮（右对齐）：看日志 / 放行名单 / 知道了
+    int bw = PX(92), bh = PX(32), bgap = PX(10);
+    int by = B - PX(CD_PAD) - bh + PX(6);
+    g_cdOkBtn.right = x1; g_cdOkBtn.left = x1 - bw; g_cdOkBtn.top = by; g_cdOkBtn.bottom = by + bh;
+    g_cdPolBtn.right = g_cdOkBtn.left - bgap; g_cdPolBtn.left = g_cdPolBtn.right - bw;
+    g_cdPolBtn.top = by; g_cdPolBtn.bottom = by + bh;
+    g_cdLogBtn.right = g_cdPolBtn.left - bgap; g_cdLogBtn.left = g_cdLogBtn.right - bw;
+    g_cdLogBtn.top = by; g_cdLogBtn.bottom = by + bh;
+
+    struct { RECT* rc; const wchar_t* txt; bool primary; } btn[3] = {
+        { &g_cdLogBtn, L"看日志", false }, { &g_cdPolBtn, L"放行名单", false }, { &g_cdOkBtn, L"知道了", true }
+    };
+    for (int i = 0; i < 3; i++)
+    {
+        RECT* r = btn[i].rc;
+        HBRUSH br = CreateSolidBrush(btn[i].primary ? RGB(38, 44, 54) : RGB(28, 32, 39));
+        HGDIOBJ ob = SelectObject(g_cdf.dc, br);
+        HPEN pen = CreatePen(PS_SOLID, 1, btn[i].primary ? RGB(96, 108, 128) : RGB(58, 64, 78));
+        HGDIOBJ op = SelectObject(g_cdf.dc, pen);
+        RoundRect(g_cdf.dc, r->left, r->top, r->right, r->bottom, PX(10), PX(10));
+        SelectObject(g_cdf.dc, op); SelectObject(g_cdf.dc, ob);
+        DeleteObject(pen); DeleteObject(br);
+        CDText(g_cdf.dc, g_cfBtnC, btn[i].txt, r->left, r->top, r->right - r->left, r->bottom - r->top,
+               btn[i].primary ? COL_CPU : RGB(176, 186, 200), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    FrameFinish(&g_cdf, rad);
+
+    // 推到屏幕（右下角，避开任务栏）
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    pt.x = wa.right - TW - PX(18);
-    pt.y = wa.bottom - TH - PX(18);
-    if (pt.x < wa.left) pt.x = wa.left;
-    BOOL ok = UpdateLayeredWindow(g_card, g_dcScreen, &pt, &sz, g_cdDc, &src, 0, &bf, ULW_ALPHA);
-    UiLog("card paint: %dx%d at %d,%d ok=%d err=%lu\n", TW, TH, pt.x, pt.y, (int)ok, (unsigned long)GetLastError());
+    int px0 = wa.right - TW - PX(18);
+    int py0 = wa.bottom - TH - PX(18);
+    if (px0 < wa.left) px0 = wa.left;
+    FrameBlit(g_card, &g_cdf, px0, py0);
+    UiLog("card paint: %dx%d at %d,%d\n", TW, TH, px0, py0);
 }
 
 static void CardEnsure(void)
@@ -2840,11 +2898,9 @@ static int     g_pcN = 0;
 static wchar_t g_polNote[200] = L"";
 
 static HWND    g_pol = NULL;
-static HDC     g_polDc = NULL, g_polMeas = NULL;
-static HBITMAP g_polBm = NULL;
-static void*   g_polBits = NULL;
+static HDC     g_polMeas = NULL;
+static GfxFrame g_polf;
 static int     g_polW = 0, g_polH = 0, g_polTW = 0, g_polTH = 0, g_polDpi = 0;
-static int     g_polDibW = 0, g_polDibH = 0;
 static HFONT   g_pfTitle = NULL, g_pfRow = NULL, g_pfSmall = NULL, g_pfBtn = NULL;
 static RECT    g_polCloseRc = {0,0,0,0};
 static int     g_polTop = 0;                 // 名单滚动起点（超过 10 条时用滚轮翻）
@@ -3067,18 +3123,10 @@ static void PolFonts(void)
 {
     if (g_polDpi == g_dpi && g_pfTitle) return;
     g_polDpi = g_dpi;
-    if (g_pfTitle) DeleteObject(g_pfTitle);
-    if (g_pfRow)   DeleteObject(g_pfRow);
-    if (g_pfSmall) DeleteObject(g_pfSmall);
-    if (g_pfBtn)   DeleteObject(g_pfBtn);
-    g_pfTitle = CreateFontW(-MulDiv(125, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_pfRow   = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_pfSmall = CreateFontW(-MulDiv(95, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_pfBtn   = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    MkFont(&g_pfTitle, 125, FW_BOLD,   L"Microsoft YaHei UI");
+    MkFont(&g_pfRow,   105, FW_NORMAL, L"Microsoft YaHei UI");
+    MkFont(&g_pfSmall,  95, FW_NORMAL, L"Microsoft YaHei UI");
+    MkFont(&g_pfBtn,   105, FW_MEDIUM, L"Microsoft YaHei UI");
 }
 
 static void PolBtn(HDC dc, RECT* r, const wchar_t* txt, bool primary, HFONT f)
@@ -3114,39 +3162,8 @@ static void PolPaint(void)
     g_polW = W; g_polH = H;
     g_polTW = TW; g_polTH = TH;
 
-    if (!g_polDc || g_polDibW != TW || g_polDibH != TH)
-    {
-        if (g_polBm) { DeleteObject(g_polBm); g_polBm = NULL; }
-        if (g_polDc) { DeleteDC(g_polDc); g_polDc = NULL; }
-        g_polDc = CreateCompatibleDC(g_dcScreen);
-        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
-        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = TW;
-        bi.bmiHeader.biHeight = -TH;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        g_polBm = CreateDIBSection(g_polDc, &bi, DIB_RGB_COLORS, &g_polBits, NULL, 0);
-        if (g_polBm) SelectObject(g_polDc, g_polBm);
-        g_polDibW = TW; g_polDibH = TH;
-    }
-    if (!g_polDc || !g_polBits) return;
-
-    unsigned char* bits = (unsigned char*)g_polBits;
-    for (int yy = 0; yy < TH; yy++)
-    {
-        double t = (double)(yy - M) / (double)(H > 1 ? H - 1 : 1);
-        if (t < 0) t = 0; if (t > 1) t = 1;
-        int r = (int)(GetRValue(COL_BG_TOP) + (GetRValue(COL_BG_BOT) - GetRValue(COL_BG_TOP)) * t);
-        int g = (int)(GetGValue(COL_BG_TOP) + (GetGValue(COL_BG_BOT) - GetGValue(COL_BG_TOP)) * t);
-        int b = (int)(GetBValue(COL_BG_TOP) + (GetBValue(COL_BG_BOT) - GetBValue(COL_BG_TOP)) * t);
-        for (int xx = 0; xx < TW; xx++)
-        {
-            unsigned char* p = bits + ((size_t)yy * TW + xx) * 4;
-            p[0] = (unsigned char)b; p[1] = (unsigned char)g; p[2] = (unsigned char)r; p[3] = 0;
-        }
-    }
-
+    unsigned char* bits = FrameBegin(&g_polf, W, H, M);
+    if (!bits) return;
     int L = M, T = M, R = M + W, B = M + H;
     int x0 = L + PAD, x1 = R - PAD;
     int y = T + PAD;
@@ -3154,20 +3171,20 @@ static void PolPaint(void)
 
     g_polCloseRc.left = R - PAD - PX(18); g_polCloseRc.top = y - PX(2);
     g_polCloseRc.right = g_polCloseRc.left + PX(20); g_polCloseRc.bottom = g_polCloseRc.top + PX(22);
-    CDText(g_polDc, g_pfTitle, L"放行名单", x0, y, W - 2 * PAD - PX(40), PX(28),
+    CDText(g_polf.dc, g_pfTitle, L"放行名单", x0, y, W - 2 * PAD - PX(40), PX(28),
            RGB(230, 236, 246), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    CDText(g_polDc, g_pfRow, L"\u2715", g_polCloseRc.left, g_polCloseRc.top, PX(20), PX(22),
+    CDText(g_polf.dc, g_pfRow, L"\u2715", g_polCloseRc.left, g_polCloseRc.top, PX(20), PX(22),
            RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     { PolHit& hh = g_phits[g_phitN++]; hh.rc = g_polCloseRc; hh.type = PH_CLOSE; hh.idx = 0; }
     y += PX(28);
 
-    CDText(g_polDc, g_pfSmall, L"放行 30 天到期；过期那行点「启用」就是再放 30 天",
+    CDText(g_polf.dc, g_pfSmall, L"放行 30 天到期；过期那行点「启用」就是再放 30 天",
            x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     y += PX(22);
 
     if (g_polNote[0])
     {
-        CDText(g_polDc, g_pfSmall, g_polNote, x0, y, W - 2 * PAD, PX(22),
+        CDText(g_polf.dc, g_pfSmall, g_polNote, x0, y, W - 2 * PAD, PX(22),
                COL_TEMP, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     }
     y += PX(8);
@@ -3176,12 +3193,12 @@ static void PolPaint(void)
     {
         wchar_t hd[160];
         swprintf_s(hd, 160, L"本轮关掉的 %d 个（点「放行」= 以后别再关它）", g_pcN);
-        CDText(g_polDc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
+        CDText(g_polf.dc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += PX(28);
         if (candShown == 0)
         {
-            CDText(g_polDc, g_pfSmall, L"本轮没有关掉任何进程", x0 + PX(2), y, W - 2 * PAD, PX(28),
+            CDText(g_polf.dc, g_pfSmall, L"本轮没有关掉任何进程", x0 + PX(2), y, W - 2 * PAD, PX(28),
                    RGB(110, 118, 132), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
             y += PX(28);
         }
@@ -3193,18 +3210,18 @@ static void PolPaint(void)
                 for (int k = 0; k < g_prN; k++)
                     if (g_pr[k].on && ((g_pc[i].exe[0] && _wcsicmp(g_pr[k].exe, g_pc[i].exe) == 0) ||
                                        _wcsicmp(g_pr[k].name, g_pc[i].label) == 0)) already = true;
-                CDText(g_polDc, g_pfRow, g_pc[i].label, x0 + PX(2), y, W - 2 * PAD - PX(76), PX(34),
+                CDText(g_polf.dc, g_pfRow, g_pc[i].label, x0 + PX(2), y, W - 2 * PAD - PX(76), PX(34),
                        already ? RGB(130, 170, 150) : RGB(206, 212, 224),
                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 if (already)
                 {
-                    CDText(g_polDc, g_pfSmall, L"已放行", x1 - PX(60), y, PX(60), PX(34),
+                    CDText(g_polf.dc, g_pfSmall, L"已放行", x1 - PX(60), y, PX(60), PX(34),
                            RGB(110, 160, 138), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
                 else
                 {
                     RECT rb = { x1 - PX(60), y + PX(5), x1, y + PX(5) + PX(24) };
-                    PolBtn(g_polDc, &rb, L"放行", false, g_pfBtn);
+                    PolBtn(g_polf.dc, &rb, L"放行", false, g_pfBtn);
                     PolHit& hh = g_phits[g_phitN++]; hh.rc = rb; hh.type = PH_ALLOW; hh.idx = i;
                 }
                 y += PX(34);
@@ -3216,9 +3233,9 @@ static void PolPaint(void)
     // 分隔线
     {
         HPEN pen = CreatePen(PS_SOLID, 1, RGB(46, 52, 64));
-        HGDIOBJ op = SelectObject(g_polDc, pen);
-        MoveToEx(g_polDc, x0, y, NULL); LineTo(g_polDc, x1, y);
-        SelectObject(g_polDc, op); DeleteObject(pen);
+        HGDIOBJ op = SelectObject(g_polf.dc, pen);
+        MoveToEx(g_polf.dc, x0, y, NULL); LineTo(g_polf.dc, x1, y);
+        SelectObject(g_polf.dc, op); DeleteObject(pen);
         y += PX(6);
     }
 
@@ -3232,12 +3249,12 @@ static void PolPaint(void)
             swprintf_s(hd, 80, L"现有放行 %d 条 · 看 %d–%d（滚轮翻）", g_prN, g_polTop + 1, g_polTop + listShown);
         else
             swprintf_s(hd, 80, L"现有放行 %d 条", g_prN);
-        CDText(g_polDc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
+        CDText(g_polf.dc, g_pfSmall, hd, x0, y, W - 2 * PAD, PX(28), RGB(150, 160, 176),
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += PX(28);
         if (listShown == 0)
         {
-            CDText(g_polDc, g_pfSmall, L"还没有条目：上面点「放行」，也可以直接改文件",
+            CDText(g_polf.dc, g_pfSmall, L"还没有条目：上面点「放行」，也可以直接改文件",
                    x0 + PX(2), y, W - 2 * PAD, PX(28), RGB(110, 118, 132),
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += PX(28);
@@ -3256,7 +3273,7 @@ static void PolPaint(void)
             int zr = rbTog.left - PX(10);              // 文字区右边界：别钻到按钮底下
 
             // 上行：名称（左）+ 有效期（右）
-            CDText(g_polDc, g_pfRow, g_pr[i].name, x0 + PX(2), dy + PX(2), zr - PX(104) - (x0 + PX(2)), PX(20),
+            CDText(g_polf.dc, g_pfRow, g_pr[i].name, x0 + PX(2), dy + PX(2), zr - PX(104) - (x0 + PX(2)), PX(20),
                    eff ? RGB(206, 212, 224) : RGB(120, 128, 144),
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             wchar_t etxt[40];
@@ -3264,12 +3281,12 @@ static void PolPaint(void)
             else if (left < 0) swprintf_s(etxt, 40, L"已过期 %d 天", -left);
             else if (left == 0) wcsncpy_s(etxt, 40, L"今天到期", _TRUNCATE);
             else swprintf_s(etxt, 40, L"剩 %d 天", left);
-            CDText(g_polDc, g_pfSmall, etxt, zr - PX(104), dy + PX(2), PX(104), PX(20),
+            CDText(g_polf.dc, g_pfSmall, etxt, zr - PX(104), dy + PX(2), PX(104), PX(20),
                    left < 0 ? RGB(200, 136, 110) : (left <= 3 ? RGB(206, 172, 110) : RGB(110, 158, 128)),
                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             // 下行：路径（左）+ 加进名单的日期（右）
-            CDText(g_polDc, g_pfSmall, g_pr[i].exe[0] ? g_pr[i].exe : L"按进程名（不看路径）",
+            CDText(g_polf.dc, g_pfSmall, g_pr[i].exe[0] ? g_pr[i].exe : L"按进程名（不看路径）",
                    x0 + PX(2), dy + PX(20), zr - PX(104) - (x0 + PX(2)), PX(18),
                    RGB(104, 112, 126), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             wchar_t adline[40] = L"";
@@ -3280,11 +3297,11 @@ static void PolPaint(void)
                 if (wcslen(s) >= 10) { wcsncpy_s(ad2, 16, s + 5, 5); }   // "2026-12-02 09:11" → "12-02"
                 swprintf_s(adline, 40, L"加入 %ls", ad2);
             }
-            CDText(g_polDc, g_pfSmall, adline, zr - PX(104), dy + PX(20), PX(104), PX(18),
+            CDText(g_polf.dc, g_pfSmall, adline, zr - PX(104), dy + PX(20), PX(104), PX(18),
                    RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
-            PolBtn(g_polDc, &rbTog, eff ? L"停用" : L"启用", false, g_pfBtn);
-            PolBtn(g_polDc, &rbDel, L"删掉", false, g_pfBtn);
+            PolBtn(g_polf.dc, &rbTog, eff ? L"停用" : L"启用", false, g_pfBtn);
+            PolBtn(g_polf.dc, &rbDel, L"删掉", false, g_pfBtn);
             { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbTog; hh.type = PH_TOGGLE; hh.idx = i; }
             { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbDel; hh.type = PH_DEL; hh.idx = i; }
             y += PX(44);
@@ -3296,20 +3313,20 @@ static void PolPaint(void)
             int tx = x1 - PX(2);
             RECT track = { tx, g_polListY, tx + PX(3), g_polListY + g_polListH };
             HBRUSH tb = CreateSolidBrush(RGB(30, 34, 41));
-            FillRect(g_polDc, &track, tb);
+            FillRect(g_polf.dc, &track, tb);
             DeleteObject(tb);
             int th = (int)((double)g_polListH * listShown / g_prN);
             int ty = g_polListY + (int)((double)(g_polListH - th) * g_polTop / (g_prN - listShown));
             RECT thumb = { tx, ty, tx + PX(3), ty + (th < PX(16) ? PX(16) : th) };
             HBRUSH bb = CreateSolidBrush(RGB(92, 102, 118));
-            FillRect(g_polDc, &thumb, bb);
+            FillRect(g_polf.dc, &thumb, bb);
             DeleteObject(bb);
         }
         if (g_prN > POL_LIST_SHOW)
         {
             wchar_t more[80];
             swprintf_s(more, 80, L"共 %d 条，滚轮可翻；改完直接生效，不用重启", g_prN);
-            CDText(g_polDc, g_pfSmall, more, x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144),
+            CDText(g_polf.dc, g_pfSmall, more, x0, y, W - 2 * PAD, PX(22), RGB(120, 128, 144),
                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             y += PX(22);
         }
@@ -3320,76 +3337,28 @@ static void PolPaint(void)
         int by = B - PAD - PX(36) + PX(4);
         RECT rbClose = { x1 - PX(76), by, x1, by + PX(36) };
         RECT rbOpen  = { rbClose.left - PX(10) - PX(96), by, rbClose.left - PX(10), by + PX(36) };
-        PolBtn(g_polDc, &rbOpen, L"打开文件", false, g_pfBtn);
-        PolBtn(g_polDc, &rbClose, L"关闭", true, g_pfBtn);
+        PolBtn(g_polf.dc, &rbOpen, L"打开文件", false, g_pfBtn);
+        PolBtn(g_polf.dc, &rbClose, L"关闭", true, g_pfBtn);
         { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbOpen; hh.type = PH_OPENF; hh.idx = 0; }
         { PolHit& hh = g_phits[g_phitN++]; hh.rc = rbClose; hh.type = PH_DISMISS; hh.idx = 0; }
     }
 
-    // 透明通道：圆角抗锯齿 + 外圈淡阴影（与卡片同一套算法）
+    // 圆角 + 外圈淡阴影：共用一份实现（见 FrameFinish）
     int rad = PX(18);
-    for (int py = 0; py < TH; py++)
-    {
-        for (int px = 0; px < TW; px++)
-        {
-            double sd = CardSdf(px + 0.5, py + 0.5, L, T, R, B, rad);
-            unsigned char* p = bits + ((size_t)py * TW + px) * 4;
-            if (sd <= 0)
-            {
-                double cov = 0.5 - sd;
-                if (cov < 0) cov = 0; if (cov > 1) cov = 1;
-                int a = (int)(cov * 255.0 + 0.5);
-                int r0 = p[2], g0 = p[1], b0 = p[0];
-                if (sd > -1.3)                         // 内侧 1.3 px 一条细边：浅底上也有轮廓
-                {
-                    double w = (1.3 + sd) / 1.3;
-                    if (w > 1) w = 1;
-                    r0 = (int)(r0 * (1 - w) + 64 * w);
-                    g0 = (int)(g0 * (1 - w) + 70 * w);
-                    b0 = (int)(b0 * (1 - w) + 84 * w);
-                }
-                p[0] = (unsigned char)((b0 * a + 127) / 255);
-                p[1] = (unsigned char)((g0 * a + 127) / 255);
-                p[2] = (unsigned char)((r0 * a + 127) / 255);
-                p[3] = (unsigned char)a;
-            }
-            else
-            {
-                double k = 1.0 - sd / (double)M;
-                if (k < 0) k = 0;
-                // 影子只在贴边 12 px 内轻轻压暗；贴近位图边缘时淡出，
-                // 否则 12 px 的余量会把影子的圆角裁成直角，看着像“第二张卡”叠在后头
-                double edge = px < py ? px : py;
-                double e2 = TW - 1 - px; if (e2 < edge) edge = e2;
-                e2 = TH - 1 - py;        if (e2 < edge) edge = e2;
-                double taper = edge / 4.0; if (taper > 1) taper = 1; if (taper < 0) taper = 0;
-                double sa = 0.14 * pow(k, 2.2) * taper;
-                int a = (int)(sa * 255.0 + 0.5);
-                p[0] = p[1] = p[2] = 0;
-                p[3] = (unsigned char)a;
-            }
-        }
-    }
+    FrameFinish(&g_polf, rad);
 
-    POINT pt = { 0, 0 }, src = { 0, 0 };
-    SIZE sz = { TW, TH };
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    POINT pt = { 0, 0 };
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     pt.x = (wa.right - wa.left - TW) / 2 + wa.left;
     pt.y = (wa.bottom - wa.top - TH) / 2 + wa.top;
-    UpdateLayeredWindow(g_pol, g_dcScreen, &pt, &sz, g_polDc, &src, 0, &bf, ULW_ALPHA);
-    if (g_pol)
-        SetWindowPos(g_pol, NULL, pt.x, pt.y, TW, TH, SWP_NOZORDER | SWP_NOACTIVATE);
+    FrameBlit(g_pol, &g_polf, pt.x, pt.y);
 }
 
 static void PolFreeCanvas(void)
 {
-    if (g_polBm) { DeleteObject(g_polBm); g_polBm = NULL; }
-    if (g_polDc) { DeleteDC(g_polDc); g_polDc = NULL; }
+    FrameFree(&g_polf);
     if (g_polMeas) { DeleteDC(g_polMeas); g_polMeas = NULL; }
-    g_polBits = NULL;
     g_polW = g_polH = g_polTW = g_polTH = 0;
-    g_polDibW = g_polDibH = 0;
 }
 
 static void PolCloseWindow(const char* why)
@@ -3486,10 +3455,8 @@ static void PolOpen(void)
 #define PANEL_CLS L"NotchMonPanel"
 
 static HWND    g_pan = NULL;
-static HDC     g_panDc = NULL;
-static HBITMAP g_panBm = NULL;
-static void*   g_panBits = NULL;
-static int     g_panTW = 0, g_panTH = 0, g_panDibW = 0, g_panDibH = 0;
+static GfxFrame g_panf;
+static int     g_panTW = 0, g_panTH = 0;
 static HFONT   g_qfTitle = NULL, g_qfSmall = NULL, g_qfBtn = NULL;
 static int     g_qfDpi = 0;
 
@@ -3524,15 +3491,9 @@ static void PanFonts(void)
 {
     if (g_qfDpi == g_dpi && g_qfTitle) return;
     g_qfDpi = g_dpi;
-    if (g_qfTitle) DeleteObject(g_qfTitle);
-    if (g_qfSmall) DeleteObject(g_qfSmall);
-    if (g_qfBtn)   DeleteObject(g_qfBtn);
-    g_qfTitle = CreateFontW(-MulDiv(138, g_dpi, 720), 0, 0, 0, FW_BOLD, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_qfSmall = CreateFontW(-MulDiv(105, g_dpi, 720), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-    g_qfBtn   = CreateFontW(-MulDiv(108, g_dpi, 720), 0, 0, 0, FW_MEDIUM, 0, 0, 0, DEFAULT_CHARSET,
-                            OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+    MkFont(&g_qfTitle, 138, FW_BOLD,   L"Microsoft YaHei UI");
+    MkFont(&g_qfSmall, 105, FW_NORMAL, L"Microsoft YaHei UI");
+    MkFont(&g_qfBtn,   108, FW_MEDIUM, L"Microsoft YaHei UI");
 }
 
 // 传感器个数：数进程名，够用就行，不引第三方库
@@ -3676,12 +3637,20 @@ static int CfgEmbed(void)
 
 static void LoadGuardCfg(void)
 {
-    g_cfgAvailMB   = (unsigned long long)IniGet(L"guard", L"avail_mb", 800);
-    g_cfgPagesIn   = (long long)IniGet(L"guard", L"pages_in", 2000);
-    g_cfgStandbyMB = (unsigned long long)IniGet(L"guard", L"standby_mb", 250);
+    // 一律钳位：ini 是给人手改的，写错一个数不该让守护变成常驻清内存的怪兽
+    int avail = IniGet(L"guard", L"avail_mb", 800);
+    if (avail < 200) avail = 200; if (avail > 8000) avail = 8000;
+    int pages = IniGet(L"guard", L"pages_in", 2000);
+    if (pages < 100) pages = 100; if (pages > 100000) pages = 100000;
+    int stdb = IniGet(L"guard", L"standby_mb", 250);
+    if (stdb < 50) stdb = 50; if (stdb > 8000) stdb = 8000;
     int cd = IniGet(L"guard", L"cooldown_s", 240);
-    if (cd < 60) cd = 60;
-    g_cfgCooldown = (DWORD)cd * 1000;
+    if (cd < 60) cd = 60; if (cd > 3600) cd = 3600;
+
+    g_cfgAvailMB   = (unsigned long long)avail;
+    g_cfgPagesIn   = (long long)pages;
+    g_cfgStandbyMB = (unsigned long long)stdb;
+    g_cfgCooldown  = (DWORD)cd * 1000;
     GuardLog(L"配置 | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
              g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
 }
@@ -4088,48 +4057,17 @@ static void PanPaint(void)
     int H = PAD + PX(30) + PX(6) + 7 * ROW + PX(10) + 3 * (BW + BGAP) + PX(22) + PAD;
     int TW = W + 2 * M, TH = H + 2 * M;
 
-    if (!g_panDc || g_panDibW != TW || g_panDibH != TH)
-    {
-        if (g_panBm) { DeleteObject(g_panBm); g_panBm = NULL; }
-        if (g_panDc) { DeleteDC(g_panDc); g_panDc = NULL; }
-        g_panDc = CreateCompatibleDC(g_dcScreen);
-        BITMAPINFO bi; ZeroMemory(&bi, sizeof(bi));
-        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bi.bmiHeader.biWidth = TW;
-        bi.bmiHeader.biHeight = -TH;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = BI_RGB;
-        g_panBm = CreateDIBSection(g_panDc, &bi, DIB_RGB_COLORS, &g_panBits, NULL, 0);
-        if (g_panBm) SelectObject(g_panDc, g_panBm);
-        g_panDibW = TW; g_panDibH = TH;
-    }
-    if (!g_panDc || !g_panBits) return;
-
-    unsigned char* bits = (unsigned char*)g_panBits;
-    for (int yy = 0; yy < TH; yy++)
-    {
-        double t = (double)(yy - M) / (double)(H > 1 ? H - 1 : 1);
-        if (t < 0) t = 0; if (t > 1) t = 1;
-        int r = (int)(GetRValue(COL_BG_TOP) + (GetRValue(COL_BG_BOT) - GetRValue(COL_BG_TOP)) * t);
-        int g = (int)(GetGValue(COL_BG_TOP) + (GetGValue(COL_BG_BOT) - GetGValue(COL_BG_TOP)) * t);
-        int b = (int)(GetBValue(COL_BG_TOP) + (GetBValue(COL_BG_BOT) - GetBValue(COL_BG_TOP)) * t);
-        for (int xx = 0; xx < TW; xx++)
-        {
-            unsigned char* p = bits + ((size_t)yy * TW + xx) * 4;
-            p[0] = (unsigned char)b; p[1] = (unsigned char)g; p[2] = (unsigned char)r; p[3] = 0;
-        }
-    }
-
+    unsigned char* bits = FrameBegin(&g_panf, W, H, M);
+    if (!bits) return;
     int L = M, T = M, R = M + W, B = M + H;
     int x0 = L + PAD, x1 = R - PAD;
     int y = T + PAD;
     g_phN = 0;
 
     RECT rcClose = { x1 - PX(20), y - PX(2), x1, y + PX(22) };
-    CDText(g_panDc, g_qfTitle, L"NotchMon 管理", x0, y, W - 2 * PAD - PX(40), PX(30),
+    CDText(g_panf.dc, g_qfTitle, L"NotchMon 管理", x0, y, W - 2 * PAD - PX(40), PX(30),
            RGB(232, 238, 248), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    CDText(g_panDc, g_qfSmall, L"✕", rcClose.left, rcClose.top, PX(20), PX(24),
+    CDText(g_panf.dc, g_qfSmall, L"✕", rcClose.left, rcClose.top, PX(20), PX(24),
            RGB(122, 130, 144), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     { PanHit& hh = g_ph[g_phN++]; hh.rc = rcClose; hh.type = PN_CLOSE; }
     y += PX(30) + PX(6);
@@ -4187,7 +4125,7 @@ static void PanPaint(void)
     {
         wcsncpy_s(rows[6].k, 16, L"温度", _TRUNCATE);
         double cores[16]; int nc = HwReadCores(cores, 16);
-        double pkg = (g_tempPkg > 0) ? g_tempPkg : (g_tValid ? g_temp : 0.0);
+        double pkg = TempDisplay();
         if (pkg > 0)
         {
             wchar_t tail[120] = L"";
@@ -4213,9 +4151,9 @@ static void PanPaint(void)
 
     for (int i = 0; i < 7; i++)
     {
-        CDText(g_panDc, g_qfSmall, rows[i].k, x0, y, PX(110), ROW,
+        CDText(g_panf.dc, g_qfSmall, rows[i].k, x0, y, PX(110), ROW,
                RGB(126, 134, 148), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_panDc, g_qfSmall, rows[i].v, x0 + PX(110), y, W - 2 * PAD - PX(110), ROW,
+        CDText(g_panf.dc, g_qfSmall, rows[i].v, x0 + PX(110), y, W - 2 * PAD - PX(110), ROW,
                rows[i].c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += ROW;
     }
@@ -4235,7 +4173,7 @@ static void PanPaint(void)
         for (int cI = 0; cI < 2; cI++)
         {
             RECT rb = { x0 + cI * (colW + PX(12)), y, x0 + cI * (colW + PX(12)) + colW, y + BW };
-            PolBtn(g_panDc, &rb, btns[rI][cI],
+            PolBtn(g_panf.dc, &rb, btns[rI][cI],
                    (rI == 0 && cI == 0) || (g_panPress && types[rI][cI] == g_panPress &&
                                             GetTickCount() - g_panPressAt < 400), g_qfBtn);
             { PanHit& hh = g_ph[g_phN++]; hh.rc = rb; hh.type = types[rI][cI]; }
@@ -4249,63 +4187,20 @@ static void PanPaint(void)
         bool fresh = (g_panMsgAt && now - g_panMsgAt < 4000);
         if (fresh) wcsncpy_s(note, 200, g_panMsg, _TRUNCATE);
         else       swprintf_s(note, 200, L"不关进程；关进程走深度扫描");
-        CDText(g_panDc, g_qfSmall, note, x0, B - PAD - PX(20), W - 2 * PAD, PX(20),
+        CDText(g_panf.dc, g_qfSmall, note, x0, B - PAD - PX(20), W - 2 * PAD, PX(20),
                fresh ? RGB(150, 210, 255) : RGB(104, 112, 126),
                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     }
 
-    // 圆角 + 阴影（与卡片同一套）
-    int rad = PX(18);
-    for (int py = 0; py < TH; py++)
-    {
-        for (int px = 0; px < TW; px++)
-        {
-            double sd = CardSdf(px + 0.5, py + 0.5, L, T, R, B, rad);
-            unsigned char* p = bits + ((size_t)py * TW + px) * 4;
-            if (sd <= 0)
-            {
-                double cov = 0.5 - sd;
-                if (cov < 0) cov = 0; if (cov > 1) cov = 1;
-                int a = (int)(cov * 255.0 + 0.5);
-                int r0 = p[2], g0 = p[1], b0 = p[0];
-                if (sd > -1.3)
-                {
-                    double w = (1.3 + sd) / 1.3;
-                    if (w > 1) w = 1;
-                    r0 = (int)(r0 * (1 - w) + 64 * w);
-                    g0 = (int)(g0 * (1 - w) + 70 * w);
-                    b0 = (int)(b0 * (1 - w) + 84 * w);
-                }
-                p[0] = (unsigned char)((b0 * a + 127) / 255);
-                p[1] = (unsigned char)((g0 * a + 127) / 255);
-                p[2] = (unsigned char)((r0 * a + 127) / 255);
-                p[3] = (unsigned char)a;
-            }
-            else
-            {
-                double k = 1.0 - sd / (double)M;
-                if (k < 0) k = 0;
-                double edge = px < py ? px : py;
-                double e2 = TW - 1 - px; if (e2 < edge) edge = e2;
-                e2 = TH - 1 - py;        if (e2 < edge) edge = e2;
-                double taper = edge / 4.0; if (taper > 1) taper = 1; if (taper < 0) taper = 0;
-                double sa = 0.14 * pow(k, 2.2) * taper;
-                int a = (int)(sa * 255.0 + 0.5);
-                p[0] = p[1] = p[2] = 0;
-                p[3] = (unsigned char)a;
-            }
-        }
-    }
+    // 圆角 + 阴影：共用一份实现
+    FrameFinish(&g_panf, PX(18));
 
     g_panTW = TW; g_panTH = TH;
-    POINT pt = { 0, 0 }, src = { 0, 0 };
-    SIZE sz = { TW, TH };
-    BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+    POINT pt = { 0, 0 };
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     pt.x = (wa.right - wa.left - TW) / 2 + wa.left;
     pt.y = (wa.bottom - wa.top - TH) / 2 + wa.top;
-    UpdateLayeredWindow(g_pan, g_dcScreen, &pt, &sz, g_panDc, &src, 0, &bf, ULW_ALPHA);
-    if (g_pan) SetWindowPos(g_pan, NULL, pt.x, pt.y, TW, TH, SWP_NOZORDER | SWP_NOACTIVATE);
+    FrameBlit(g_pan, &g_panf, pt.x, pt.y);
     (void)freeMB;
 }
 
@@ -4631,6 +4526,17 @@ static void NmSnapPush(void)
     s->cfgPagesIn = g_cfgPagesIn;
     s->cfgStandbyMB = g_cfgStandbyMB;
     s->cfgCooldownS = g_cfgCooldown / 1000;
+
+    // 句柄账：每秒读两次计数是白送的开销，10 秒取一次就够看出趋势
+    {
+        static DWORD at = 0;
+        if (!at || now - at >= 10000)
+        {
+            at = now;
+            s->gdiObj  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            s->userObj = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        }
+    }
 }
 
 // ================= 任务栏条（两段数字） =================
@@ -4668,7 +4574,7 @@ static void TbText(wchar_t* out, int cap)
     double availG = g_memTotal - g_memUsed;
     if (availG < 0) availG = 0;
     double memPct = (g_memTotal > 0) ? (g_memUsed / g_memTotal * 100.0) : 0.0;
-    double tp = (g_tempPkg > 0) ? g_tempPkg : (g_tValid ? g_temp : 0.0);
+    double tp = TempDisplay();
     wchar_t tps[16];
     if (tp > 0) swprintf_s(tps, 16, L"%.0f℃", tp);
     else wcscpy_s(tps, 16, L"—℃");
@@ -4678,11 +4584,7 @@ static void TbText(wchar_t* out, int cap)
 
 static void TbFontMake(void)
 {
-    if (g_tbFont) DeleteObject(g_tbFont);
-    int h = -MulDiv(9, g_dpi, 72);                 // 9pt，144 DPI 下 18 px，任务栏 48 px 放得下
-    g_tbFont = CreateFontW(h, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH, L"Segoe UI");
+    MkFont(&g_tbFont, 90, FW_NORMAL, L"Segoe UI");   // 9pt，144 DPI 下 18 px，任务栏 48 px 放得下
 }
 
 static int g_tbPillW = 0;      // 右端"优化"药丸宽度，TbMeasure 里定
@@ -5073,6 +4975,15 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             {
                 HwEnsure(); HwPoll();          // 刘海形态也得每秒读一次 HWiNFO，温度口径才跟任务栏条一致
                 Refresh();
+
+                // 自愈：该显示却不显示（被外部 SW_HIDE、被系统收走、被全屏判定误杀），一拍内拉回来并记账。
+                // 任务栏条早就有这条；刘海条以前没有，于是“条没了”只能靠重开程序。
+                if (!IsWindowVisible(h))
+                {
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                    UiLog("note: bar was hidden, re-show\n");
+                }
+
                 static int n = 0;
                 if (++n % 10 == 0)               // 每 10 秒重申置顶，防止被别的置顶窗口压住
                     SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
@@ -5291,6 +5202,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     }
 
     UiLogReset();
+    SetUnhandledExceptionFilter(CrashFilter);   // 崩了先在 ui.log 留一行证据，再按系统默认流程结束
 
     // 守护默认开；设 NOTCHMON_GUARD=0 可关（临时排查用）
     {
@@ -5461,3 +5373,5 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_map) CloseHandle(g_map);
     return 0;
 }
+
+

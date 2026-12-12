@@ -85,6 +85,10 @@ schtasks /run /tn NotchMonUI
 | 任务栏条常驻不自隐 | 进制栏条只在自己那条规则下隐藏：任务栏本身不可见（自动隐藏）。不再判“前台全屏” | 合成全屏期间查 `NotchMonTaskBar` 仍是 `VISIBLE` | 少一套判断、少一个失败模式 |
 | 条“该在而不在”自愈 | 每秒查 `IsWindowVisible`，不在就 `TbShow()` 并写 `taskbar: bar was hidden, re-show`；每 10 秒重申置顶 | 外部隐藏/Explorer 重启后条自动回来 | 每秒一次 `IsWindowVisible`，可忽略 |
 | 自己拉起 HWiNFO（opt-in） | `[hw] wake=1` 时，映射打不开且进程不在且 exe 存在 → `ShellExecute` 拉起，每次开机最多一次 | 实测拉起成功（`ret=42`），但 HWiNFO 停在主窗口、无 Sensors 模式，映射仍 `err=2` | 只在用户明确打开开关时发生；默认关 |
+| 三窗画布收口（v5.8.0） | 三块画布统一走 `GfxFrame`：`FrameBegin` 建/复用 DIB 并铺竖向渐变，`FrameFinish` 做 SDF 圆角 + 内侧细边 + 外圈淡阴影 + 预乘，`FrameBlit` 只负责 `UpdateLayeredWindow` | 管理页 `diag\pan_580.png`、放行名单 `diag\pol_580.png` 与收口前一致 | 行数 −86、exe −5 KB；三处逐字相同的数学只剩一份 |
+| 不点鼠标验收面板/名单 | 停提权实例 → 以**普通权限**前台起一份 `NotchMon.exe` → `SendMessageTimeout(WM_COMMAND, 1010 或 1004)` → 按 `GetWindowRect` 截该窗 | `ui.log` 出现 `panel: 584x488` / `policy window: … 544x298`，截图内容完整 | 仅验收期；验完 `Stop-Process` 再 `schtasks /run /tn NotchMonUI` 回到提权实例 |
+| 崩溃现场留痕 | `SetUnhandledExceptionFilter(CrashFilter)`：只往 `diag\ui.log` 写 `CRASH code=… at=… kind=read/write bad=…`，再 `EXCEPTION_CONTINUE_SEARCH` | `ui.log` 里搜不到 `CRASH` 就说明本轮没有未处理异常 | 不做分配、不恢复、不弹窗，避免异常上下文里再崩一次 |
+| 句柄趋势（GDI/USER） | `NmSnapPush` 每 10 秒取一次 `GetGuiResources(GR_GDIOBJECTS/USEROBJECTS)` 写进快照 | `nm status` 的"界面句柄"行；`--json` 的 `handles` | 两个整数；长期单调涨就是漏 GDI/USER |
 
 ## 5. 不可行的路径（试过、死了、别再试）
 
@@ -110,6 +114,10 @@ schtasks /run /tn NotchMonUI
 | 任务栏条也套“全屏就藏” | 条整条消失，过一会儿或切窗口才回来，`ui.log` 无任何记录 | 任务栏条长在任务栏里，真全屏时任务栏自己就被系统收了；这层判断只会误判（无边框播放器、F11 都能触发），且是 `SW_HIDE` 静默执行 | 删掉该判断，只保留“任务栏本身不可见才藏”（v5.7.9） |
 | 布局函数在空间不够时 `return false` | 托盘图标一多，整条消失 | 上层把 `return false` 直接当成“隐藏”，没有降级 | 贴住任务栏左缘，永不返回 false（v5.7.9） |
 | 拉 HWiNFO 进程就以为能拿到共享内存 | 进程起来了（53 MB）、窗口在主界面，`Global\HWiNFO_SENS_SM2` 还是 `err=2` | 映射只在 HWiNFO 的 Sensors 窗口里创建；`SensorsOnly=1/OpenSensors=1` 写在它自己的 INI 里也没让它进 Sensors 模式 | 不把“拉起”当“有数”，开关保持 opt-in，缺数照旧回落到 Sens |
+| 低完整性会话给提权实例发 `WM_COMMAND` | `SendMessageTimeout` 返回 0、`GetLastError()=5`，窗口毫无反应 | 目标进程是 `HighestAvailable` 提权态，UIPI 拦掉低完整性消息（`Stop-Process` 能杀是因为终止权限走的是另一套） | 程序化验收先临时起普通权限实例（第 4 节）；真实点击交给人工 |
+| `FindWindow(类名, NULL)` 找自家窗口 | 返回 0，可 `EnumWindows` 明明能枚举出 `NotchMonMsg/Bar/TaskBar` | 未定位到确证（同会话、同类名可见），疑似窗口站/桌面枚举差异 | 一律 `EnumWindows` + `GetClassName` 比对类名，不用 `FindWindow` |
+| 多段文本 splice 脚本，锚点在多个函数里重复出现 | `NotchMon.cpp` 从 5,100 行涨到 10,205 行，`CardPaint` 出现两次 | `IndexOf` 没带"从哪往后找"，第二次 splice 命中起点之前的同名行，`head+new+tail` 把中段整体复制一遍 | 锚点必须唯一：`IdxOf $pat $from` + 断言命中数 = 1；改前先确认 git 干净可回滚 |
+| 备份与改写脚本放在同一条命令里 | 备份文件与源文件一起变成 10,205 行的坏文件，等于没有备份 | 复制发生在本次脚本执行之后（或同一管道内），源文件那时已被改写 | 备份单独一条命令先落盘；真正的干净回滚点是 git HEAD |
 
 ## 6. 关键接口与数据
 
@@ -142,6 +150,8 @@ schtasks /run /tn NotchMonUI
 | 非提权会话读快照 | 已验证本机（`nm status` 在普通 pwsh 里读出提权进程的快照） | — | 换一个普通用户账户再跑一次 |
 | 界面退出瞬间的快照窗口 | 已验证（`tick=0` 后立即走 `self`） | — | 停进程后 1 秒内跑 `nm status`，应显示 `source=self` |
 | 32 位调用方读快照 | **未验证** | 本机只有 64 位；结构体含 `uint64/double`，32 位下对齐可能不同 | 若真要在 32 位工具里读，改成按字段名逐项读，别整块 memcpy |
+| 管理页 / 放行名单渲染（v5.8.0 收口后） | 已验证（普通权限实例 + 消息触发 + 截窗，2026-12-12） | — | 见第 4 节"不点鼠标验收面板/名单" |
+| 结果卡（v5.8.0 收口后） | **未单独验证** | 卡片只在真跑一轮优化时出现 | 点一次药丸跑一键优化，截右下角卡片，对照 `diag\card.txt` 里的旧数学 |
 
 ## 6.6 出包前验收清单（逐条过，缺一条不出包）
 
@@ -149,9 +159,9 @@ schtasks /run /tn NotchMonUI
 2. `powershell -File src\backup\restore.ps1 -Check` `[new]` 段五项全绿，盘上就是本套。
 3. 条截图：四段数字齐全、温度有值、药丸在右端、未压托盘图标（`diag\tb_overlay.png`）。
 4. 面板截图：七行不溢出、`温度` 行有封装值（`diag\panel_shot.png`）。
-5. `diag\ui.log` 无 `card show skipped`、无重复 `start:`。
+5. `diag\ui.log` 无 `card show skipped`、无重复 `start:`、无 `CRASH`。
 6. `diag\guard.log` 的 `账本 |` 行：硬缺页不是离谱值，阈值与 ini 一致。
-7. 取数口：`nm status --json` 与 `NotchMon.exe /status --json` 都出数，`source=snapshot`、`snapshot_age_ms < 1000`、`temp_source` 与实际一致（没有 HWiNFO 时应为 `sens` 或 `none`）。
+7. 取数口：`nm status --json` 与 `NotchMon.exe /status --json` 都出数，`source=snapshot`、`snapshot_age_ms < 1000`、`temp_source` 与实际一致（没有 HWiNFO 时应为 `sens` 或 `none`）、`handles.gdi/user` 出数。
 8. 进程开销：`WS ≤ 18 MB`、10 秒采样 `CPU ≤ 0.3%`。
 9. 出包后核对 setup / zip 的体积与 sha256，写进 README 与验收报告。
 10. 文档三件同步：`README.md` 版本节、`ENGINEERING.md` 第 7 节、验收报告对应小节。
@@ -269,6 +279,24 @@ schtasks /run /tn NotchMonUI
 - **回滚**：`git revert` 本提交；`restore.ps1 -To new/-To old` 同前。
 - **本版指纹**：`NotchMon.exe` 178,176 B `46C692D5…D4D4AACAD1`；`nm.exe` 26,112 B `7138AA7F…24CF51E1`；`dist\NotchMon-5.7.9-setup.exe` 488,448 B `7CCD3B83…5C4EDCC0`；`dist\NotchMon-5.7.9-portable.zip` 196,462 B `3F033B4D…40E42E9`。
 - **代码体量（精简基线）**：`NotchMon.cpp` 4,957 行 / 约 249 个函数 / exe 178 KB。五个可选子系统（管理页、结果卡、放行策略、账本守护、空闲采样）约 1,560 行（≈32%）；要“砍一半”必然砍掉其中两三个功能。下一刀优先：五个自绘函数抽公共图元（预计 −150~200 行）+ 空闲采样 10 s→30 s（CPU 约 0.39% → 0.2%）。
+### 2026-12-12 · v5.8.0 · 稳定性加固 + 三窗画布收口 + 熵增门禁
+
+- **目标**：不加功能，只降熵。把稳定性从"散落的补丁"变成结构，把三块画布抄了三遍的实现收成一份，把预算与落点写成文档，让下一个 AI 改得更快。
+- **决定**：单文件不拆模块（`ARCHITECTURE.md` ADR-1）；传感器层不建 `nm_sensor.cpp`，只保留 `TempDisplay()` 一个口径入口；三窗共用 `GfxFrame`（ADR-2）；新增 `ARCHITECTURE.md` 作为熵增门禁，此后每次加能力先查"唯一落点表"。
+- **文件**：`src\NotchMon.cpp`（5,463 → 5,377 行）、`src\nm_status.h`（`NM_STATUS_VER 1→2`、`gdiObj/userObj`、账本哨兵值显示修正）、`ARCHITECTURE.md`（新）、`AGENTS.md`、`README.md`、`installer\Installer.cpp`、`tools\build-release.ps1`。
+- **做了什么**
+  1. 删重复 `#define` 块（`ID_M_TB_*` 定义两遍）。
+  2. 温度口径收成 `TempDisplay()`（HWiNFO 优先 → Sens → 0），三处调用点改调它。
+  3. 字体收成 `MkFont()`，8 套字体各一行，句柄自删、尺寸钳位。
+  4. 三窗画布收进 `GfxFrame`：`FrameBegin` 建/复用 DIB + 铺渐变，`FrameFinish` 做圆角/细边/阴影/预乘，`FrameBlit` 推屏。原数学逐字保留（`M=PX(12)`、`rad=PX(18)`、边色 64/70/84、taper 4px、`pow(k,2.2)`）。
+  5. `CrashFilter` 装到 `wWinMain`：未处理异常只在 `ui.log` 留一行，不弹窗、不尝试恢复。
+  6. 刘海条自愈：每秒 `IsWindowVisible`，被外部藏掉就 `SW_SHOWNOACTIVATE` 并写 `note: bar was hidden, re-show`（与任务栏条同一套路）。
+  7. 守护配置全部钳位：`avail_mb 200–8000`、`pages_in 100–100000`、`standby_mb 50–8000`、`cooldown_s 60–3600`，手改 ini 写错不会把守护变成"每 4 秒清一次"。
+  8. 快照加句柄趋势；账本时间戳 `0xFFFFFFFF` 不再打成 `4294967295 毫秒前`，文本显示"首拍"，JSON 用 `-1`。
+- **新踩的坑**：见第 5 节三条（提权窗口收不到低完整性 `WM_COMMAND`、`FindWindow` 返回 0、多段 splice 锚点重复导致 `NotchMon.cpp` 翻倍到 10,205 行），以及备份与脚本同命令执行导致备份同样被写坏。
+- **验证**：编译三条通过；新 exe 173,056 B 部署启动（`start: v4 dpi=144 posX=770 size=700x48`、`taskbar: down at 360,27`）；管理页 584×488、放行名单 544×298 截图与收口前一致；`nm status` 出 `NotchMon 5.8.0`、账本行 `… 3750 毫秒前`、`界面句柄 GDI 21 · USER 9`，`--json` 有 `handles`；`ui.log` 无 `CRASH`；60 秒稳态 `CPU 0.13% 单核 / WS 16.8 MB / 私有 9.1 MB / 4 线程`（含启动的 209 秒均摊 0.87%）。
+- **回滚**：`git checkout -- src\NotchMon.cpp src\nm_status.h` 回到 `40cbb78`；只回滚第二阶段的画布可用 `diag\NotchMon.preFrame.cpp`；`diag\NotchMon.pre580.cpp` 已污染不可用。
+
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

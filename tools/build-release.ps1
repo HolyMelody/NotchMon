@@ -6,7 +6,7 @@
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Ver  = '5.7.9'
+$Ver  = '5.8.0'
 $Dist = Join-Path $Root 'dist'
 $Pl   = Join-Path $Dist 'payload'
 

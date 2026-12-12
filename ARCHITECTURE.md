@@ -1,0 +1,84 @@
+﻿# 架构与熵增控制（ARCHITECTURE）
+
+这份文件只回答三件事：代码怎么分层、新能力该落在哪一处、什么时候算「熵又开始涨」。
+
+改代码前读第 3 节（唯一落点表）与第 4 节（预算），改完按第 6 节记账。工程事实、构建命令、踩过的坑在 `ENGINEERING.md`；入口约束在 `AGENTS.md`。
+
+## 1. 优先级（冲突时按序号取）
+
+1. **稳定**：任何新能力都不许引入第二套可见性判断、第二套状态口径、第二个常驻线程。
+2. **轻**：常驻只有一个 UI 进程（工作集 5–15 MB）+ 两个按需侧车（Sens / Guard）。不为一个数字加线程、加驱动、加轮询。
+3. **可定制**：下一个 AI 应该只改一个函数或一张表就能加指标、改样式、换位置。
+4. **可读**：单文件、自上而下分区、函数名前缀声明归属。可读性服务于前三项，不是目的本身。
+
+## 2. 分层与依赖方向
+
+| 层 | 内容 | 代表符号 |
+|---|---|---|
+| L0 入口与生命周期 | 进程入口、路径、配置自愈、计划任务、命令行旁路 | `wWinMain`、`InitPaths`、`LoadCfg` |
+| L1 窗口与消息 | 六个窗口的消息过程、托盘、热键、可见性闸门 | `NoteProc`、`TbProc`、`MsgProc`、`NoteApply`、`ToggleVisible` |
+| L2 显示与绘制 | 三块画布、文本工具、命中区表 | `GfxFrame`、`FrameBegin/Finish/Blit/Free`、`MkFont`、`TextW`、`g_hits/g_phits/g_thits` |
+| L3 数据与口径 | 温度口径、轮询、采样、守护、快照、配置读写 | `TempDisplay`、`CardPoll`、`IdleSample`、`GuardStep`、`NmSnapPush`、`IniGet` |
+| L4 硬件与系统 | 传感器读取、HWiNFO 映射、任务栏位置 | `SensLoad`、`HwEnsure`、`HwPoll`、`HwCores` |
+| L5 侧车与脚本 | 独立进程与外部脚本 | `NotchMonSens.cpp`、`NotchMonGuard.cpp`、`nm.cpp`、`nm_status.h`、`Optimize.ps1`、`IdleScan.ps1` |
+
+依赖规则：
+
+- 依赖只能由小号指向大号。L2 不许调 L1，L3 不许调 L2 的绘制。
+- 需要"画完再算"时，用返回值或让下一次 `WM_TIMER` 去算，不许互相直调。
+- `g_` 全局变量只允许在 L3/L4 里被写，L2 只读。
+- 唯一例外：`NoteApply()` / `ToggleVisible()` 是 L1 的可见性闸门，允许被 L3 调用——这是有意留的单一入口。
+
+## 3. 唯一落点表（One Thing, One Place）
+
+| 能力 | 唯一落点 | 禁止 |
+|---|---|---|
+| 刘海条可见性 | `NoteApply()` | 别处出现 `ShowWindow(g_note, …)` / `SetTimer(g_note, 1, …)` |
+| 三窗画布（渐变/圆角/细边/阴影/预乘/推屏） | `GfxFrame` + `FrameBegin / FrameFinish / FrameBlit / FrameFree` | 第二个 `CreateDIBSection` + SDF + `UpdateLayeredWindow` 组合 |
+| 温度取值口径 | `TempDisplay()`（HWiNFO → Sens → 0） | 再写 `(g_tempPkg>0)?g_tempPkg:(…)` |
+| 字体 | `MkFont()`（8 个槽位是缓存，不是工厂） | 散落的 `CreateFontW` |
+| 状态文本 / JSON | `src\nm_status.h` 的 `nm_format_text/json` | UI 自己拼第二套字符串 |
+| 配置读取 | `IniGet/IniStr`、`LoadGuardCfg`（含钳位） | `GetPrivateProfileIntW`（非数字值一律回 0） |
+| 日志 | `UiLog()`（带节流） | 事件回调里无节流刷盘 |
+| 命中区 | `g_hits / g_phits / g_thits` 表驱动 | 在 `WM_LBUTTONUP` 里写字面坐标 |
+| 进程/内存采样 | `IdleSample()`（单次约 30 ms，10 s 一拍） | 另起线程轮询 |
+| 对外取数 | `nm.exe status` / `NotchMon.exe /status` 读 `Local\NotchMon_Status_v1` | 外部工具自己现采当"实时数" |
+
+## 4. 熵增预算（硬门禁）
+
+- **只准一个主 .cpp**：`src\NotchMon.cpp`。新能力一律进这个文件。只有"必须是独立进程"或"独立子系统超过 1500 行"才允许新 .cpp，并在本节登记。
+- **总行数预算 5,500**。当前 5,377（v5.7.9 基线 5,463）。加功能要么在预算内，要么同一次提交先删等量代码。
+- **单次改动 ≤ 150 行新增**。超了说明没有复用已有落点，先找落点。
+- **复制粘贴超过 40 行算事故**。必须收口成函数或表，并把原位置补进第 3 节。
+- 分区注释每文件一份，不再新增"第 N 部分"标题；新函数放进所属层，不追加到文件末尾。
+
+## 5. 「熵在涨」的四个信号
+
+1. 同一个判断条件出现第三次（例如 `g_showMode==0`）。
+2. 同一个魔法数出现第三次（边色 64/70/84、`PX(12)`、`PX(18)`）——收进常量区。
+3. 新增一个 `g_` 布尔来"记住"某个窗口状态——通常说明缺一个闸门函数。
+4. 同一个 bug 要在两处各加一行 `if`。
+
+出现任一条，先停手重构，再继续加功能。
+
+## 6. 改动流程（三步，不许跳）
+
+1. **查表**：要加的能力是否已有落点？没有就先设计落点函数，再写调用方。
+2. **验收**：`ENGINEERING.md` 6.6 逐条过 + 本节预算复核（行数、重复块）。三窗视觉改动必须截 `diag\pan_580.png` / `diag\pol_580.png` 级别的对照图。
+3. **记账**：`ENGINEERING.md` §7 一条；新坑进 §5；未验证进 6.5。
+
+## 7. 已做的架构决定（ADR）
+
+**ADR-1 单文件不拆模块。** 拆 .cpp 会让单条 g++ 命令变成多文件链路，静态函数要 extern、全局状态要导出，收益只是"文件变小"，成本是链接与可见性复杂度。结论：用分区注释 + 前缀命名代替物理拆分。传感器层同理，只保留 `TempDisplay()` 一个口径入口，不建 `nm_sensor.cpp`。
+
+**ADR-2 三窗共用一个画布（v5.8.0）。** 结果卡 / 放行名单 / 管理页各自抄了一份约 110 行的"建 DIB → 竖向渐变 → SDF 圆角 + 内侧细边 + 外圈淡阴影 → alpha 预乘 → 推屏"，数学逐行相同。收进 `GfxFrame` 后总行数 −86、exe 从 178,176 B 降到 173,056 B，视觉逐像素不变（管理页 / 放行名单已截图核对）。
+
+**ADR-3 用状态快照，不现采。** 界面每秒把算好的值写进 `Local\NotchMon_Status_v1`；`nm.exe` 与 `NotchMon.exe /status` 只读快照，口径必然与条上一致。结构体与格式化只有一个实现点 `src\nm_status.h`。
+
+**ADR-4 HWiNFO 只读、opt-in。** 不改别人的配置文件、不默认拉起第三方常驻；映射打不开就回落 Sens 的 1℃。
+
+**ADR-5 不嵌任务栏。** 跨进程父子窗口会被 DPI 二次换算，实测整块空白。用独立 popup 贴窗（`bar=overlay`）。
+
+## 8. 体量基线（v5.8.0，改完更新这一行）
+
+`src\NotchMon.cpp` 5,377 行 / 约 132 个顶层函数；`src\nm_status.h` 约 350 行；`nm.cpp`、`NotchMonSens.cpp`、`NotchMonGuard.cpp`、`installer\Installer.cpp` 各自独立编译。常驻开销：UI 工作集 5–15 MB、CPU 约 0.3–0.4% 单核（大头是每 10 秒一次的 129 进程采样）。安装包 exe 173,056 B。

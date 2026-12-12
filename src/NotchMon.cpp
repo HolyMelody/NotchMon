@@ -1166,6 +1166,19 @@ static void TrayAdd(void)
 // 托盘图标注册是成功的（tray add=1、GetRect 也拿得到矩形），但任务栏那块被别的
 // 监控小挂件（CPU/RAM 胶囊）盖住，肉眼经常认不出来。所以启动时弹一次气泡，把三个入口写清楚。
 // 嫌烦的话删掉 WinMain 里那一行 TrayHintOnce() 即可。
+// 托盘气泡只有一个入口：启动提示与 agent 模式并发提示共用，避免两处各拼一套 NIF_INFO。
+static BOOL TrayHintText(const wchar_t* title, const wchar_t* msg)
+{
+    g_nid.uFlags |= NIF_INFO;
+    g_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+    wcsncpy_s(g_nid.szInfoTitle, 64, title, _TRUNCATE);
+    wcsncpy_s(g_nid.szInfo, 256, msg, _TRUNCATE);
+    BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    UiLog("tray hint=%d\n", (int)ok);
+    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    return ok;
+}
+
 static void TrayHintOnce(void)
 {
     NOTIFYICONIDENTIFIER ni;
@@ -1178,13 +1191,8 @@ static void TrayHintOnce(void)
     UiLog("tray rect hr=0x%08X %d,%d %dx%d\n", (unsigned)hr, (int)r.left, (int)r.top,
           (int)(r.right - r.left), (int)(r.bottom - r.top));
 
-    g_nid.uFlags |= NIF_INFO;
-    g_nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
-    wcscpy_s(g_nid.szInfoTitle, L"NotchMon 已启动");
-    wcscpy_s(g_nid.szInfo, L"条子右端那颗长药丸：双击就跑优化（鼠标移上去会浮出“优化”两字）。找不到就按 Win+Alt+O。");
-    BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &g_nid);
-    UiLog("tray hint=%d\n", (int)ok);
-    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    TrayHintText(L"NotchMon 已启动",
+                 L"条子右端那颗长药丸：双击就跑优化（鼠标移上去会浮出“优化”两字）。找不到就按 Win+Alt+O。");
 }
 
 // 卡片模块在前面定义、这里先声明：点优化要立刻把“进行中”卡片亮出来
@@ -1505,6 +1513,7 @@ struct IdleEnt
     int wins, minim;
     bool seen;
     unsigned long long cpuPrev, ioPrev, cpuSum, ioSum;
+    unsigned long long lastCpu;    // 最近一档的 CPU 增量（100ns），并发提示用；不参与落盘格式
 };
 
 static IdleEnt g_idle[600];
@@ -1544,6 +1553,7 @@ static void IdleFeed(DWORD pid, const wchar_t* leaf, int wsMB,
         if (g_idleResync && !g_idle[idx].seen)
         {
             g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;   // 只对齐基线，别把重启前那段算成“这一档动过”
+            g_idle[idx].lastCpu = 0;
         }
         else
         {
@@ -1552,6 +1562,7 @@ static void IdleFeed(DWORD pid, const wchar_t* leaf, int wsMB,
             int moved = (dCpu > 200000ULL || dIo > 204800ULL) ? 1 : 0;   // 0.02 秒 CPU 或 200 KB IO 算“动过”
             g_idle[idx].actMask = (unsigned short)(((g_idle[idx].actMask << 1) | moved) & 0x0FFF);
             g_idle[idx].cpuSum += dCpu; g_idle[idx].ioSum += dIo;
+            g_idle[idx].lastCpu = dCpu;
             g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
             if (g_idle[idx].ticksSeen < IDLE_KEEP) g_idle[idx].ticksSeen++;
         }
@@ -1622,6 +1633,7 @@ static void IdleLoadHist(void)
                 e.actMask = act > 0 ? (unsigned short)((1u << act) - 1) : (unsigned short)0;
                 int tk = e.ticksSeen;
                 e.cpuSum = (unsigned long long)atoi(fld[6]) * 10000ULL * (unsigned long long)tk;
+                e.lastCpu = (unsigned long long)atoi(fld[6]) * 10000ULL;   // 历史里只有均值：当上一档增量用，够判“在算”
                 e.ioSum  = (unsigned long long)atoi(fld[7]) * 1024ULL * (unsigned long long)tk;
                 e.seen = false;                 // 交给第一档采样去确认这进程还在
                 g_idleN++;
@@ -3593,6 +3605,7 @@ struct MemLedger
 static MemLedger g_led = { 0 };
 static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
+static PDH_HCOUNTER g_hCpuQ = NULL;        // \System\Processor Queue Length：agent 模式判“机器在压着”用
 static bool g_pdhOk = false, g_pdhInited = false;
 static DWORD g_pdhPrevAt = 0;             // 上一次 PDH 采样的时刻，用来判断速率值是否可信
 static bool g_guardOn = true;
@@ -3724,6 +3737,7 @@ static void PdhInit(void)
     PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Standby Cache Reserve Bytes", 0, &g_hStbR);
     PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Free & Zero Page List Bytes", 0, &g_hFreeZ);
     PdhAddEnglishCounterW(g_pdhQ, L"\\Memory\\Pages Input/sec", 0, &g_hPagesIn);
+    PdhAddEnglishCounterW(g_pdhQ, L"\\System\\Processor Queue Length", 0, &g_hCpuQ);
     g_pdhOk = (PdhCollectQueryData(g_pdhQ) == ERROR_SUCCESS);
 }
 
@@ -3741,6 +3755,71 @@ static double PdhD(PDH_HCOUNTER h)
     PDH_FMT_COUNTERVALUE v; ZeroMemory(&v, sizeof(v));
     if (PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, NULL, &v) != ERROR_SUCCESS) return 0;
     return v.doubleValue;
+}
+
+// ================= agent 模式：自身让路 + 并发提示 =================
+// 讨论稿 §8 四项里真正能落地、且实测有账的两项（对外上 EcoQoS 已按 A/C 实测收益 0 砍掉）。
+// 判据只用两个量：CPU 队列长度（PDH）与“近一档真在算”的进程数（IdleSample 的 lastCpu）。
+// 不做的：不写别人的策略、不关进程、不静默改 Defender 排除。
+static int   g_agentQueue = 0;      // 上一拍的队列长度
+static int   g_agentStreams = 0;    // 近一档 CPU ≥1% 核且 WS ≥80 MB 的进程数
+static int   g_agentBusy = 0;       // 1 = 队列 > 核数 且 至少两条在算 → 本拍让路
+static DWORD g_agentHintAt = 0;     // 上次气泡时刻；1 小时最多一次
+
+static int AgentQueue(void)
+{
+    PdhInit();
+    if (!g_pdhQ || !g_hCpuQ) return 0;
+    if (PdhCollectQueryData(g_pdhQ) != ERROR_SUCCESS) return 0;
+    return (int)PdhLL(g_hCpuQ);
+}
+
+static int AgentStreams(void)
+{
+    int n = 0;
+    for (int i = 0; i < g_idleN; i++)
+    {
+        const IdleEnt& e = g_idle[i];
+        if (e.seen && e.wsMB >= 80 && e.lastCpu >= 1000000ULL) n++;   // 0.1 秒/10 秒 = 1% 单核
+    }
+    return n;
+}
+
+static void AgentTick(void)
+{
+    int cores = 8;
+    ParamInt("logical_cores", &cores);
+    if (cores < 1) cores = 1;
+    if (cores > 64) cores = 64;
+
+    g_agentQueue = AgentQueue();
+    g_agentStreams = AgentStreams();
+    g_agentBusy = (g_agentQueue > cores && g_agentStreams >= 2) ? 1 : 0;
+
+    static int firstTick = 1;
+    if (firstTick)
+    {
+        firstTick = 0;
+        GuardLog(L"agent | 首拍：队列=%d 核=%d 在算=%d → %s", g_agentQueue, cores, g_agentStreams,
+                 g_agentBusy ? L"并发（只提示，不加工）" : L"清闲");
+    }
+    if (!g_agentBusy) return;
+
+    static int said = 0;
+    if (!said)
+    {
+        said = 1;
+        GuardLog(L"agent | 队列>%d 核、%d 条在算：并发提示已亮，采样仍 10 秒一档（已最低优先级）",
+                 cores, g_agentStreams);
+    }
+    if (!g_agentHintAt || GetTickCount() - g_agentHintAt > 3600000)
+    {
+        g_agentHintAt = GetTickCount();
+        wchar_t msg[256];
+        wsprintfW(msg, L"队列 %d（%d 核）、%d 个进程在算。我把采样压到最低优先级，"
+                       L"但档位不改：判闲要 10 秒一档的历史。", g_agentQueue, cores, g_agentStreams);
+        TrayHintText(L"机器在并发干活", msg);
+    }
 }
 
 static void LedgerRefresh(void)
@@ -5104,7 +5183,17 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         else if (w == 2) AnimStep();
         else if (w == 3) AnimHover();
-        else if (w == 4) IdleSample();       // 每 10 秒采一档，供“优化”判闲用
+        else if (w == 4)
+        {
+            // agent 模式（自身让路）：10 秒这一档照旧采，但整段采样用最低优先级跑完再还回去。
+            // 不因为忙就把档位拉长：判闲窗口按“一档 10 秒”算（idle_hist 的 interval=10、ticksSeen×10 秒），
+            // 拉长档位省下的只有 30 ms/10 s，代价是历史语义错位，不划算。
+            int prio = GetThreadPriority(GetCurrentThread());
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            IdleSample();
+            SetThreadPriority(GetCurrentThread(), prio);
+            AgentTick();
+        }
         return 0;
     case WM_DISPLAYCHANGE:
         g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;

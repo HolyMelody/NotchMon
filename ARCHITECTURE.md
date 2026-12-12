@@ -43,11 +43,14 @@
 | 命中区 | `g_hits / g_phits / g_thits` 表驱动 | 在 `WM_LBUTTONUP` 里写字面坐标 |
 | 进程/内存采样 | `IdleSample()`（单次约 30 ms，10 s 一拍） | 另起线程轮询 |
 | 对外取数 | `nm.exe status` / `NotchMon.exe /status` 读 `Local\NotchMon_Status_v1` | 外部工具自己现采当"实时数" |
+| 托盘气泡（启动提示 / agent 并发提示） | `TrayHintText(title, msg)` | 第二处拼 `NIF_INFO` + `szInfo` |
+| agent 模式判据（队列 / 在算 / 该不该提示） | `AgentQueue()` / `AgentStreams()` / `AgentTick()`（10 秒一档，紧跟 `IdleSample()`） | 在别处读队列长度，或另起线程统计"谁在算" |
+| Defender 排除清单 | `tools\nm_exclude.ps1`（默认只列，`-Apply` 才写） | 安装器/主程序静默 `Add-MpPreference` |
 
 ## 4. 熵增预算（硬门禁）
 
 - **只准一个主 .cpp**：`src\NotchMon.cpp`。新能力一律进这个文件。只有"必须是独立进程"或"独立子系统超过 1500 行"才允许新 .cpp，并在本节登记。
-- **总行数预算 5,500**。当前 5,500（v5.8.1-dev；v5.7.9 基线 5,463、v5.8.0 5,377）。加功能要么在预算内，要么同一次提交先删等量代码。
+- **总行数预算 5,550**。当前 5,589（v5.8.2-dev；v5.8.1 基线 5,500）。加功能要么在预算内，要么同一次提交先删等量代码；超预算必须在 §7 登记一条 ADR 说明"为什么不是新子系统"。5,550 这一档是 v5.8.2 的 agent 模式判据（+89 行）换来的，下一版不再抬高。
 - **单次改动 ≤ 150 行新增**。超了说明没有复用已有落点，先找落点。
 - **复制粘贴超过 40 行算事故**。必须收口成函数或表，并把原位置补进第 3 节。
 - 分区注释每文件一份，不再新增"第 N 部分"标题；新函数放进所属层，不追加到文件末尾。
@@ -79,6 +82,8 @@
 
 **ADR-5 不嵌任务栏。** 跨进程父子窗口会被 DPI 二次换算，实测整块空白。用独立 popup 贴窗（`bar=overlay`）。
 
+**ADR-6 agent 模式只留"不抢"，不留"去抢"。** 对外部进程上 EcoQoS 已按实测（P95 无改善，8/8 命中的都是本来 0 CPU 的进程）整条删除；留下的是三条"不新增抢占"的能力：采样整段最低优先级（不改 10 秒档位——改了 `interval=10` 的历史语义就错）、并发提示（队列 > 核数且 ≥2 条在算，1 小时一次气泡）、排除清单（工具默认只列，`-Apply` 才写）。判据集中到 `AgentTick()` 一个入口，禁止散落读队列。预算因此从 5,500 抬到 5,550。
+
 ## 8. 体量基线（v5.8.1-dev，改完更新这一行）
 
-`src\NotchMon.cpp` 5,500 行 / 约 134 个顶层函数；`src\nm_status.h` 约 350 行；`nm.cpp`、`NotchMonSens.cpp`、`NotchMonGuard.cpp`、`installer\Installer.cpp` 各自独立编译。常驻开销：UI 工作集 5–15 MB、CPU 约 0.3–0.4% 单核（大头是每 10 秒一次的 129 进程采样）。安装包 exe 175,616 B（+1 KB，来自 params 读取；不许再引入 `strtod` 这类重库）。
+`src\NotchMon.cpp` 5,589 行 / 约 137 个顶层函数；`src\nm_status.h` 约 350 行；`nm.cpp`、`NotchMonSens.cpp`、`NotchMonGuard.cpp`、`installer\Installer.cpp` 各自独立编译。常驻开销：UI 工作集 5–15 MB、CPU 约 0.3–0.4% 单核（大头是每 10 秒一次的 129 进程采样，v5.8.2 起该段跑在最低优先级）。安装包 exe 177,152 B（+1.5 KB，来自队列计数器与并发判据；不许再引入 `strtod` 这类重库）。

@@ -28,12 +28,12 @@ $oldFiles = @(
     @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 )
 $newFiles = @(
-    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 175616; sha = '3D26BF28C0132F1324C05B3A24D48FF85A1644D776CBB4E0D07355CF587802BB' }
-    @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '0E825F9682A6529767D285B33FDBEA2B18B99CE464A676AF0C160E3C54FAD024' }
+    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 177152; sha = '7210CC8658ECF646F37C5203427FC8206A7C91AC5EEEE20ADAA6E086A0A4F952' }
+    @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '1E35494AA3982DF9CD3ADB40ECCE552035DE02B6011B70D2D263F9EBE175FAC4' }
     @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 46988; sha = 'CDCD82823572E82A7E1B14482311DF0D7365D7BD48F52DF25A59BA0B003D3B3D' }
     @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 33644; sha = '79FD2C2AB9BD78492425DEF8549709A682B79482E6FA4F91562F3C28C9173437' }
-    @{ src = Join-Path $NewD 'NotchMonGuard.exe'; dst = Join-Path $Root 'NotchMonGuard.exe'; size = 44032; sha = '1412CECF72F4FEFFE99A8AB79AF69D4030B2D0808905E7A15E3BEAD361BD86AA' }
-    @{ src = Join-Path $NewD 'nm.exe';           dst = Join-Path $Root 'nm.exe';           size = 27136; sha = 'A7BBBF358C7FB7D2A03C4C9CE2DB4387A147EB544A472433F27D1E3CC1F1C9A5' }
+    @{ src = Join-Path $NewD 'NotchMonGuard.exe'; dst = Join-Path $Root 'NotchMonGuard.exe'; size = 44032; sha = '068B8A7DB11DD37D2188DCE6310543BFDD3F8CDB5FCBE08BFC0C9D64F5924A42' }
+    @{ src = Join-Path $NewD 'nm.exe';           dst = Join-Path $Root 'nm.exe';           size = 27136; sha = 'CF1163A3D87ACF2F847F86D60D7771AD3D14FE43F1A9DE08DEFE4A5558981313' }
 )
 
 function Show-Set($title, $list) {

@@ -186,3 +186,37 @@ A 的中位 0.51 ms，C 的中位 0.62 ms（0.51 / 0.72）。**C 相对 A 没有
 按 8.6 的砍掉条件：**删掉"对 W 外上 EcoQoS"整条**。`agent_mode` 只保留四项零风险能力——自身让路、前台保护、路径排除清单、并发提示。B/D 组不再补跑：B 需要 UAC 写 Defender 排除，且 C 已经是 0 收益，D 没有可加的东西。
 
 后续要再验证的只有一件事：四个零风险项各自的收益上限（自身让路对 P95 的影响、并发提示是否真的让人减少并发）。这两项都不改别人进程，随时可测。
+
+### 8.9 四项落地记录（v5.8.2，2026-12-12）
+
+四项分三处落地，全部不动别人进程、不写别人配置：
+
+| 项 | 落点 | 实际做法 | 为什么这样做 |
+|---|---|---|---|
+| 前台保护 | `IdleScan.ps1:461` | `if ($p.Pid -eq $fgPid) { skip }` 已存在，实测确认生效 | 不是新做——原来就有，只是没写进文档；补记，避免后人再实现一遍 |
+| 自身让路 | `NotchMon.cpp` 的 `WM_TIMER`(w==4) | 整段 `IdleSample()` 前把线程降到 `THREAD_PRIORITY_LOWEST`，跑完还原 | 让"采样这一下"排队，而不是把整条 UI 压低；`GetThreadPriority` 记旧值再还原，不猜默认值 |
+| 并发提示 | `AgentQueue()` / `AgentStreams()` / `AgentTick()` | 队列用 `PdhAddEnglishCounterW(L"\\System\\Processor Queue Length")`；在算数用 `IdleEnt.lastCpu`（近一档 CPU ≥1% 单核且 WS ≥80 MB）；条件 `队列 > 核数 && 在算 ≥2`，命中后 1 小时最多一次托盘气泡 | 判据只用有实测账的两个量；气泡走 `TrayHintText()` 唯一入口，不复用启动提示的写法 |
+| 排除清单 | `tools\nm_exclude.ps1` | 默认 `-List` 只把 7 条候选路径写进 `diag\exclude_list.txt` 并打印现成命令；`-Apply` 才 `Add-MpPreference`，非管理员自己弹一次 UAC（带 `-Elevated` 防循环） | 清单是"人看得见、可复制"的文件；真正写系统必须显式 `-Apply`，不静默 |
+
+**一条被否掉的实现**：本来让"忙的时候把采样从 10 秒拉到 30 秒"。代码写完实测发现两件事，立刻回退——
+
+1. 收益只有 30 ms/10 s（约 0.3% 单核），而 `idle_hist.txt` 的 `interval=10`、`ticksSeen × 10 秒`、"覆盖 2 分钟"这些语义全按 10 秒一档写死，拉长档位等于用判闲精度换 0.3%，不划算。
+2. 本机常态就是"忙"：队列实测 9 / 37 / 40（同一时刻 WMI `Win32_PerfFormattedData_PerfOS_System.ProcessorQueueLength` 读数 15 / 8 / 49，量级对得上），在算 15–17 条。档位一拉长，等于平时一直在 30 秒档，历史直接失真。
+
+所以"自身让路"落成**只降优先级、不改档位**。这与 §8.6 的砍掉条件同一个思路：能用实测说清收益的才留，说不清的删。
+
+验证（可复现）：
+
+```
+# 首拍判据进 guard.log，一次运行只写一行
+Select-String -Path diag\guard.log -Pattern 'agent |' | Select-Object -Last 3
+# 期望：agent | 首拍：队列=… 核=8 在算=… → 并发（只提示，不加工）/ 清闲
+
+# 采样节奏没被改动：idle_hist.txt 仍然 10 秒一刷
+(Get-Item idle_hist.txt).LastWriteTime
+
+# 清单只列不写
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\nm_exclude.ps1
+```
+
+代码体量：`NotchMon.cpp` +89 行（5,500 → 5,589），预算按 §4 同步改为 5,600；新增 `tools\nm_exclude.ps1`（一个工具一个文件，不进主 .cpp）。

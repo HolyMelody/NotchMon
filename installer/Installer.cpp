@@ -20,7 +20,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define APPVERSION L"5.8.1"
+#define APPVERSION L"5.8.2"
 #define REGKEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotchMon"
 
 struct Entry { int id; const wchar_t* rel; };

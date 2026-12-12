@@ -522,3 +522,26 @@ nm.exe          27,136 B  A7BBBF35...C9F1C9A5
 包 NotchMon-5.8.1-setup.exe     491,520 B  509422F8...E5D3085
 包 NotchMon-5.8.1-portable.zip  198,780 B  23DB8B64...EFB6CC
 ```
+
+## v5.8.2（2026-12-12）agent 模式：只留"不抢"，不留"去抢"
+
+**起因。** 论文 31.6 实测把"给别的进程上 EcoQoS"整条否了：命中的 8 个进程本来就在 0 CPU 附近，P95 中位数 0.51 → 0.62 ms，没有改善。于是只剩四项零风险能力要落地——其中"前台保护"一查早就在 `IdleScan.ps1` 里按快照头 `fg=` 跳过前台 pid，实际只做三项。
+
+**改了什么。**
+
+1. **自身让路**：`IdleSample()` 整段跑在 `THREAD_PRIORITY_LOWEST`，跑完按旧值还原。只让"采样这一下"排队，不压低整条 UI。
+2. **并发提示**：新增 `AgentTick()`，每 10 秒一档，判据是 `\System\Processor Queue Length`（`PdhAddEnglishCounterW`，中文系统也认）+ "近一档 CPU ≥1% 单核且 WS ≥80 MB 的进程数"，两条同时成立（队列 > 核数、在算 ≥2）才亮，命中后 1 小时最多一次托盘气泡，走新的唯一入口 `TrayHintText()`。
+3. **排除清单**：`tools\nm_exclude.ps1` 默认只把 7 条候选路径写进 `diag\exclude_list.txt` 并打印现成 `Add-MpPreference` 命令；`-Apply` 才真写，非管理员自己弹一次 UAC。
+
+**一条写了又撤的改动。** 原本"忙的时候采样从 10 秒拉到 30 秒"。实测后回退：省下的只有 30 ms/10 s（约 0.3% 单核），而 `idle_hist.txt` 的 `interval=10`、`ticksSeen × 10 秒`、"覆盖 2 分钟"全按 10 秒一档写死；且本机常态就是队列 9–40、在算 15–17 条，拉长档位等于长期跑在 30 秒档，判闲历史直接失真。用判闲精度换 0.3% 不划算。
+
+**实测。** `guard.log` 首拍 `agent | 首拍：队列=37 核=8 在算=15 → 并发（只提示，不加工）`；重启后再看 `agent | 队列>8 核、15 条在算：并发提示已亮，采样仍 10 秒一档（已最低优先级）`；`idle_hist.txt` 的 mtime 仍每 10 秒刷新（档位没被改）；`nm status` 出 `NotchMon 5.8.2`，进程 `Responding=True`、WS ≈21 MB，`ui.log` 无 `CRASH` / `ui stall`。行数 5,500 → 5,589（预算按 ADR-6 抬到 5,550 并登记）。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   177,152 B  7210CC86...A0A4F952
+nm.exe          27,136 B  CF1163A3...58981313
+包 NotchMon-5.8.2-setup.exe     495,104 B  E51D44E3...AF5B4348
+包 NotchMon-5.8.2-portable.zip  200,370 B  A7E351AA...CB5DF2D
+```

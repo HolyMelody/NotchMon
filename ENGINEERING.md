@@ -120,6 +120,9 @@ schtasks /run /tn NotchMonUI
 | 备份与改写脚本放在同一条命令里 | 备份文件与源文件一起变成 10,205 行的坏文件，等于没有备份 | 复制发生在本次脚本执行之后（或同一管道内），源文件那时已被改写 | 备份单独一条命令先落盘；真正的干净回滚点是 git HEAD |
 | 用 `strtod` 解析 `params.json` 里的 `0.08` | 编译通过、功能正确，但 exe 从 174,592 B 涨到 189,952 B（+15 KB） | mingw 的 `strtod` 会拖进整张十进制转换表（软浮点/大数分支），而项目全程只读 4 个整数阈值 | 只认整数键；比例键由 `nm_probe.ps1` 预先换算成 MB（`standby_purge_mb`），C++ 侧用 `atoi` |
 | 想用 `WritePrivateProfileStringW` 顺手改 ini 的注释 | 键值能改，那行 `; 守护：…800M…250M` 原样留着，和渲染出的 647/1293 自相矛盾 | Win32 Profile API 只能写"节 + 键 + 值"，没有写注释的能力 | 注释只在模板里写一次，且不写具体数值；装机的旧注释一次性正则为"由 params.json 渲染，手改会被覆盖" |
+| 用"队列长度 > 核数"判机器忙 | 本机（4C8T、Defender 常驻 200–315%）清闲时队列就有 9，判据恒真 | 队列长度是瞬时就绪线程数，杀软与 Electron 多进程会长期抬高它；它反映的是"有人在抢"，不是"用户在等" | 叠加第二条判据：近一档 CPU ≥1% 单核且 WS ≥80 MB 的进程数 ≥2；两条同时成立才算并发 |
+| `Get-Counter "\System\Processor Queue Length"` 取队列 | 中文系统上按英文名报"找不到计数器" | 性能计数器名随系统语言本地化，`Get-Counter` 不做翻译 | 程序内用 `PdhAddEnglishCounterW`（内部按索引映射）；外部核对用 WMI `Win32_PerfFormattedData_PerfOS_System.ProcessorQueueLength`（MOF 名不本地化） |
+| 把测试副本 `NotchMon_test.exe` 放进 `diag\` 运行 | 看着"进程起来了但什么都没写"，日志跑到 `diag\diag\ui.log`，第二次启动直接 `second instance blocked, exiting` | root 由 exe 所在目录决定（`PathUnder`），副本换目录就等于换一套数据/日志路径；单实例互斥按进程名+互斥名生效 | 测行为一律用根目录的 `NotchMon.exe`；副本只用来验证"能不能编出来" |
 
 ## 6. 关键接口与数据
 
@@ -315,6 +318,19 @@ schtasks /run /tn NotchMonUI
 - **为什么改**：旧实现是 `if 回弹 elseif 真救`，而"动作前 600、动作后 660"同时满足两边（660 正好 +10%，又已 ≥647），会重复归类，回弹率虚高。改后同一份样本从"回弹 2 / 真救 1"变成"回弹 1 / 真救 2"。
 - **验证**：`tools\nm_replay.ps1 -Csv tools\fixtures\sample_pressure.csv -WindowSec 30` → `内存环 触发 3 / 回弹 1 (0.333) / 真救 2 (0.667)`、`CPU 环 触发 4 / 改善 0 / 撤销 0`；87 条样本、时间跨 14 分 20 秒。
 - **回滚**：`git revert` 本提交（两份脚本都是纯读取，回滚不影响运行中的程序）。
+
+### 2026-12-12 · v5.8.2-dev · agent 模式三项落地（自身让路 / 并发提示 / 排除清单）
+
+- **目标**：把《内存优化分析》31.6 砍掉"抑制其他软件"之后剩下的零风险项落成代码。前台保护经查早已在 `IdleScan.ps1` 里（按快照头 `fg=` 跳过前台 pid），只补文档、不重复实现。
+- **文件**：`src\NotchMon.cpp`（`IdleEnt` 加 `lastCpu`；`TrayHintOnce` 拆出唯一入口 `TrayHintText`；`PdhInit` 加 `\System\Processor Queue Length`；新增 `AgentQueue/AgentStreams/AgentTick`；`WM_TIMER` w==4 采样包在最低优先级里）、`tools\nm_exclude.ps1`（新）、`ARCHITECTURE.md`（落点表 + ADR-6 + 预算 5,500→5,550）、`docs\Agent模式-讨论稿.md`（8.9）、`docs\内存优化分析.md`（31.7）。
+- **一条写了又撤的改动**：原本"忙时采样从 10 秒改 30 秒"。实测后回退——收益只有 30 ms/10 s，而 `idle_hist` 的 `interval=10`、`ticksSeen × 10 秒`、"覆盖 2 分钟"全按 10 秒写死；本机常态队列 9–40、在算 15–17 条，等于长期跑在 30 秒档。最终只降优先级、不改档位。
+- **新踩的坑**：
+  1. 判"忙"不能只看队列。本机（4C8T，Defender 常驻 200–315%）队列常态就是 9–40，单靠 `队列 > 核数` 会把清闲也判成忙；必须叠加"在算 ≥2"。
+  2. 队列计数器必须用 `PdhAddEnglishCounterW` 加英文名 `\System\Processor Queue Length`；中文系统上 `Get-Counter` 按英文名取不到（计数器名被本地化）。对表用 WMI 的 `Win32_PerfFormattedData_PerfOS_System.ProcessorQueueLength`（MOF 名不本地化）。
+  3. 排查"采样没写文件"时先看 `ui.log` 的 `idle sample: N pids written`。`idle_hist.txt` 落在 **exe 同级的根目录**（`P_IDLE_HIST` 由 `PathUnder` 拼），`diag\idle_hist.txt` 是旧路径遗留；拿它看 mtime 会误判成"采样停了"。
+  4. 测试副本不要放 `diag\`：root 跟着 exe 路径走，日志与状态会写到 `diag\diag\`，而且单实例互斥会让第二份直接 `second instance blocked, exiting`。要测就用根目录的 `NotchMon.exe` 本身。
+- **验证**：`g++ -Wall` 编译 exit 0、新增区段零告警；`guard.log` 首拍 `agent | 首拍：队列=37 核=8 在算=15 → 并发（只提示，不加工）`；`idle_hist.txt` mtime 仍每 10 秒刷新（档位没被改动）；`tools\nm_exclude.ps1` 列出 7 条并打印现成 `Add-MpPreference` 命令；进程 `Responding=True`、WS ≈21 MB、`ui.log` 无 `CRASH`/`ui stall`。行数 5,500 → **5,589**；exe 175,616 → **177,152 B**。
+- **回滚**：`git revert` 本提交；`tools\nm_exclude.ps1` 是纯新增，删掉即可。
 
 ## 8. 下一个 AI 的开工顺序
 

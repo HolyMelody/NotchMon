@@ -1,4 +1,4 @@
-﻿// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
+// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
 // 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
@@ -181,6 +181,12 @@ static DWORD  g_doneStart = 0;              // 结束对勾的起点（0 = 不�
 static HANDLE g_proc = NULL;                // 优化脚本进程句柄，只用来挡重复双击 + 记退出码
 static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 = 忙）
 
+// 界面线程心跳：每处理一条消息 +1。看门狗线程靠它抓"窗口未响应"的现场，
+// 省得下次再卡只能靠猜（历史上这条只能看到"某个动作之后弹了未响应框"）。
+static volatile LONG g_uiBeat = 0;
+static volatile LONG g_uiMsg = 0;           // 正在处理的最后一条消息
+static volatile LONG g_uiInPaint = 0;       // 1 = 正卡在绘制里
+
 // 按 DPI 缩放（基线 144）
 static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 
@@ -251,7 +257,7 @@ static void UiLog(const char* fmt, ...)
 }
 
 // 未处理异常：只在 ui.log 留一行证据（异常码 / 出错地址 / 读写哪块内存）。
-// 不做分配、不试图恢复，写完照系统默认流程结束 —— 目的只是让“偶尔崩一次”有据可查。
+// 不做分配、不试图恢复，写完照系统默认流程结束 —— 目的只是让"偶尔崩一次"有据可查。
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 {
     const EXCEPTION_RECORD* er = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord : NULL;
@@ -266,6 +272,39 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
     }
     UiLog("CRASH code=0x%08lX at=0x%08lX kind=%s bad=0x%08lX\n", code, at, kind, bad);
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+// ---------------- 界面心跳看门狗 ----------------
+// 窗口被判"未响应"的门槛是 5 秒不取消息。这里 500 ms 看一次心跳：
+// 停 2 秒就记一行（最后处理的消息 + 是否正卡在绘制），恢复后再记一行历时。
+// 只写日志，不动界面、不杀进程 —— 取证用的，不是自愈用的。
+static DWORD WINAPI UiWatchThread(LPVOID)
+{
+    LONG seen = 0;
+    DWORD since = 0;
+    bool said = false;
+    for (;;)
+    {
+        Sleep(500);
+        LONG now = g_uiBeat;
+        DWORD t = GetTickCount();
+        if (t == 0) t = 1;
+        if (now != seen)
+        {
+            if (said) UiLog("ui: recovered after %d ms (last msg 0x%04X)\n",
+                            (int)(t - since), (unsigned)(LONG)g_uiMsg);
+            seen = now; since = t; said = false;
+            continue;
+        }
+        if (!since) { since = t; continue; }
+        if (!said && (DWORD)(t - since) > 2000)
+        {
+            said = true;
+            UiLog("ui stall: %d ms, last msg 0x%04X, painting=%d\n",
+                  (int)(t - since), (unsigned)(LONG)g_uiMsg, (int)g_uiInPaint);
+        }
+    }
+    return 0;
 }
 
 // ---------------- 采样 ----------------
@@ -4047,7 +4086,10 @@ static DWORD WINAPI LedgerThread(LPVOID)
     return 0;
 }
 
-static void PanPaint(void)
+// 真正画一帧。只在面板可见、或调用方明确要求（打开前先备好位图）时才走。
+// 每拍都要碰整块 DIB（约 1.1 MB），内存吃紧时这些页正是被 trim 的首选，
+// 隐藏状态下再画一次就是白白制造一轮硬缺页。
+static void PanPaintReal(void)
 {
     PanFonts();
     HwEnsure(); HwPoll();     // 面板开着时温度跟着走；任务栏模式下这条也够用
@@ -4075,10 +4117,24 @@ static void PanPaint(void)
     MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
     GlobalMemoryStatusEx(&ms);
     int freeMB = OptFreeMB();
-    bool elev = OptElevated();
-    unsigned long sens = PanSensCount();
-    wchar_t lt[24], lh[120];
-    PanLastRun(lt, 24, lh, 120);
+    // 权限 / 传感器进程数 / 最近一轮结果这三样每次都要枚举进程、开令牌、读文件，
+    // 数字本身 10 秒才可能变一次；缓存 10 秒，别让 2 秒一拍的绘制替它们反复付账。
+    static bool  cElev = false;
+    static unsigned long cSens = 0;
+    static wchar_t cLt[24] = L"—", cLh[120] = L"还没有结果";
+    static DWORD cAt = 0;
+    DWORD cNow = GetTickCount();
+    if (!cAt || (DWORD)(cNow - cAt) > 10000)
+    {
+        cAt = cNow ? cNow : 1;
+        cElev = OptElevated();
+        cSens = PanSensCount();
+        PanLastRun(cLt, 24, cLh, 120);
+    }
+    bool elev = cElev;
+    unsigned long sens = cSens;
+    const wchar_t* lt = cLt;
+    const wchar_t* lh = cLh;
 
     struct PanRow { wchar_t k[16]; wchar_t v[160]; COLORREF c; };
     PanRow rows[7];
@@ -4204,13 +4260,26 @@ static void PanPaint(void)
     (void)freeMB;
 }
 
+// 统一入口：隐藏状态下直接不动（除非 force，用来在 ShowWindow 之前先把位图备好）。
+// 顺手把耗时记进 ui.log：>150 ms 说明这一拍被换页或 CPU 抢占了，下次卡死能对上时间。
+static void PanPaint(bool force)
+{
+    if (g_pan && !IsWindowVisible(g_pan) && !force) return;
+    DWORD t0 = GetTickCount();
+    g_uiInPaint = 1;
+    PanPaintReal();
+    g_uiInPaint = 0;
+    DWORD dt = GetTickCount() - t0;
+    if (dt > 150) UiLog("panel paint %d ms\n", (int)dt);
+}
+
 static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
     case WM_TIMER:
-        if (w == 7) { PanPaint(); return 0; }
-        if (w == 9) { KillTimer(h, 9); g_panPress = 0; PanPaint(); return 0; }
+        if (w == 7) { PanPaint(false); return 0; }
+        if (w == 9) { KillTimer(h, 9); g_panPress = 0; PanPaint(false); return 0; }
         return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;        // 不抢焦点：第一下点就得算数，不能被"激活"吃掉
@@ -4230,7 +4299,10 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
             {
             case PN_CLOSE:
                 KillTimer(h, 7);
+                KillTimer(h, 9);
+                g_panPress = 0;
                 ShowWindow(h, SW_HIDE);
+                FrameFree(&g_panf);      // 关掉就把那 1.1 MB 位图还回去，别让它常驻着被反复 trim
                 return 0;
             case PN_OPT:
                 DoOptimize();
@@ -4259,7 +4331,7 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL);
                 break;
             }
-            PanPaint();                      // 动作之后数字要立刻跟着变
+            PanPaint(false);                 // 动作之后数字要立刻跟着变
             return 0;
         }
         UiLog("panel click %d,%d -> no hit (rects=%d)\n", (int)pt.x, (int)pt.y, g_phN);
@@ -4267,7 +4339,10 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
     }
     case WM_RBUTTONUP:
         KillTimer(h, 7);
+        KillTimer(h, 9);
+        g_panPress = 0;
         ShowWindow(h, SW_HIDE);
+        FrameFree(&g_panf);
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -4285,7 +4360,7 @@ static void PanOpen(void)
                                 0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
         if (!g_pan) { UiLog("panel create failed\n"); return; }
     }
-    PanPaint();
+    PanPaint(true);                  // 先把位图备好再亮出来：隐藏状态下的普通调用会被守卫跳过
     ShowWindow(g_pan, SW_SHOWNOACTIVATE);
     SetWindowPos(g_pan, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetTimer(g_pan, 7, 2000, NULL);          // 开着的时候每 2 秒刷一遍数字
@@ -4552,6 +4627,11 @@ static int   g_tbEmbed = 1;          // 1=嵌进任务栏 0=独立贴窗
 static bool  g_tbFellBack = false;
 static UINT  g_tbTaskbarMsg = 0;
 static COLORREF g_tbBg = RGB(31, 31, 31), g_tbFg = RGB(238, 238, 238);
+// 上一次真正落到窗口上的布局。1 秒一拍里绝大多数时候位置/尺寸没变，
+// 无条件 SetWindowPos(HWND_TOPMOST) 等于每秒叫醒一次外壳与 DWM，纯属自己给自己添堵。
+static bool  g_tbLaid = false;
+static RECT  g_tbLast = { 0, 0, 0, 0 };
+static HWND  g_tbLastParent = NULL;
 
 static HWND SysTaskbar(void) { return FindWindowW(L"Shell_TrayWnd", NULL); }
 
@@ -4677,7 +4757,12 @@ static bool TbLayout(void)
     {
         POINT pt = { x, rcBar.top };
         ScreenToClient(tk, &pt);
-        SetWindowPos(g_tb, HWND_TOP, pt.x, pt.y, g_tbW, g_tbH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        RECT want = { pt.x, pt.y, pt.x + g_tbW, pt.y + g_tbH };
+        if (!g_tbLaid || g_tbLastParent != tk || !EqualRect(&want, &g_tbLast) || !IsWindowVisible(g_tb))
+        {
+            SetWindowPos(g_tb, HWND_TOP, pt.x, pt.y, g_tbW, g_tbH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            g_tbLast = want; g_tbLastParent = tk; g_tbLaid = true;
+        }
     }
     else
     {
@@ -4705,8 +4790,13 @@ static bool TbLayout(void)
             if (py <= rcBar.top) py = rcBar.top + PX(2);
             pw = rcBar.right - rcBar.left;
         }
-        SetWindowPos(g_tb, HWND_TOPMOST, px, py, pw, ph,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        RECT want = { px, py, px + pw, py + ph };
+        if (!g_tbLaid || g_tbLastParent != NULL || !EqualRect(&want, &g_tbLast) || !IsWindowVisible(g_tb))
+        {
+            SetWindowPos(g_tb, HWND_TOPMOST, px, py, pw, ph,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            g_tbLast = want; g_tbLastParent = NULL; g_tbLaid = true;
+        }
     }
     return true;
 }
@@ -5138,7 +5228,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         RegisterClassW(&wq);
         PanOpen();
         MSG mq;
-        while (GetMessageW(&mq, NULL, 0, 0)) { TranslateMessage(&mq); DispatchMessageW(&mq); }
+        while (GetMessageW(&mq, NULL, 0, 0))
+        {
+            g_uiMsg = (LONG)mq.message; InterlockedIncrement(&g_uiBeat);
+            TranslateMessage(&mq); DispatchMessageW(&mq);
+        }
         return 0;
     }
 
@@ -5345,9 +5439,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         if (th) CloseHandle(th);
         else UiLog("ledger thread: create failed\n");
     }
+    // 界面看门狗：只记日志。"未响应"再来一次时，ui.log 里就会有停摆时长与最后那条消息
+    {
+        HANDLE th = CreateThread(NULL, 0, UiWatchThread, NULL, 0, NULL);
+        if (th) CloseHandle(th);
+        else UiLog("ui watch thread: create failed\n");
+    }
 
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+    {
+        g_uiMsg = (LONG)msg.message; InterlockedIncrement(&g_uiBeat);
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
 
     // 退出清理
     // 先把快照标成“界面不在”，否则外部工具在 5 秒窗口内还会把旧数当实时

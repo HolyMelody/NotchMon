@@ -132,6 +132,10 @@ static int   g_w = BASE_W, g_h = BASE_H;
 
 // 数据
 static double g_cpu = 0, g_cpuEma = 0, g_memUsed = 0, g_memTotal = 0;
+static double g_tempPkg = 0;          // HWiNFO 共享内存读到的封装温度，0 = 不可用
+static void HwEnsure(void);
+static void HwPoll(void);
+static int  HwReadCores(double* out, int cap);
 static double g_temp = 0, g_freq = 0;
 static bool   g_tValid = false, g_fValid = false;
 static ULONG64 g_pIdle = 0, g_pKern = 0, g_pUser = 0;
@@ -4013,10 +4017,11 @@ static DWORD WINAPI LedgerThread(LPVOID)
 static void PanPaint(void)
 {
     PanFonts();
+    HwEnsure(); HwPoll();     // 面板开着时温度跟着走；任务栏模式下这条也够用
 
     const int M = PX(12), W = PX(560), PAD = PX(24), ROW = PX(30);
     const int BW = PX(38), BGAP = PX(8);
-    int H = PAD + PX(30) + PX(6) + 6 * ROW + PX(10) + 3 * (BW + BGAP) + PX(22) + PAD;
+    int H = PAD + PX(30) + PX(6) + 7 * ROW + PX(10) + 3 * (BW + BGAP) + PX(22) + PAD;
     int TW = W + 2 * M, TH = H + 2 * M;
 
     if (!g_panDc || g_panDibW != TW || g_panDibH != TH)
@@ -4074,7 +4079,7 @@ static void PanPaint(void)
     PanLastRun(lt, 24, lh, 120);
 
     struct PanRow { wchar_t k[16]; wchar_t v[160]; COLORREF c; };
-    PanRow rows[6];
+    PanRow rows[7];
     wcsncpy_s(rows[0].k, 16, L"权限", _TRUNCATE);
     swprintf_s(rows[0].v, 160, elev ? L"管理员（待机列表能清）" : L"普通（待机列表清不了）");
     rows[0].c = elev ? RGB(126, 226, 168) : RGB(216, 176, 110);
@@ -4114,7 +4119,35 @@ static void PanPaint(void)
     // 空闲页偏少就标黄，让人一眼看出“该清了”
     rows[5].c = (g_led.freeZeroMB < 300) ? RGB(226, 168, 120) : RGB(150, 200, 226);
 
-    for (int i = 0; i < 6; i++)
+    // 第 7 行：温度（HWiNFO 共享内存；没开就明说，不摆假数字）
+    {
+        wcsncpy_s(rows[6].k, 16, L"温度", _TRUNCATE);
+        double cores[16]; int nc = HwReadCores(cores, 16);
+        double pkg = (g_tempPkg > 0) ? g_tempPkg : (g_tValid ? g_temp : 0.0);
+        if (pkg > 0)
+        {
+            wchar_t tail[120] = L"";
+            if (nc > 0)
+            {
+                wcscat_s(tail, 120, L" · 核");
+                for (int ci = 0; ci < nc; ci++)
+                {
+                    wchar_t one[16];
+                    swprintf_s(one, 16, L" %.0f", cores[ci]);
+                    wcscat_s(tail, 120, one);
+                }
+            }
+            swprintf_s(rows[6].v, 160, L"封装 %.0f℃%ls", g_tempPkg, tail);
+            rows[6].c = (g_tempPkg >= 90) ? RGB(226, 150, 120) : RGB(150, 200, 226);
+        }
+        else
+        {
+            wcsncpy_s(rows[6].v, 160, L"不可用（HWiNFO 未开 Shared Memory）", _TRUNCATE);
+            rows[6].c = RGB(150, 158, 172);
+        }
+    }
+
+    for (int i = 0; i < 7; i++)
     {
         CDText(g_panDc, g_qfSmall, rows[i].k, x0, y, PX(110), ROW,
                RGB(126, 134, 148), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -4281,6 +4314,9 @@ static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
     return DefWindowProcW(h, m, w, l);
 }
 
+static void HwEnsure(void);
+static void HwPoll(void);
+
 static void PanOpen(void)
 {
     if (!g_pan)
@@ -4295,6 +4331,126 @@ static void PanOpen(void)
     SetWindowPos(g_pan, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetTimer(g_pan, 7, 2000, NULL);          // 开着的时候每 2 秒刷一遍数字
     UiLog("panel: %dx%d\n", g_panTW, g_panTH);
+}
+
+// ================= 温度：读 HWiNFO 共享内存（只读，零驱动） =================
+// HWiNFO 勾上 Shared Memory Support 后会把传感器放进 \Global\HWiNFO_SENS_SM2。
+// 代价控制：整个生命周期只 OpenFileMapping 一次，扫描一次记住"CPU Package"与每核的
+// 字节偏移，之后每拍只读一个 double；HWiNFO 没开时每 15 秒才试一次，失败即静默。
+// 注意：HWiNFO 自己的配置一个字都不改，只读。
+#define HW_SIG 0x53695748u          // "HWiS" 小端
+static HANDLE g_hwMap = NULL;
+static BYTE*  g_hwBase = NULL;
+static size_t g_hwPkgOff = 0;
+static size_t g_hwCoreOff[16] = { 0 };
+static int    g_hwNCore = 0;
+static DWORD  g_hwTryAt = 0;
+
+static DWORD HwU32(size_t off) { DWORD v; memcpy(&v, g_hwBase + off, 4); return v; }
+static double HwF64(size_t off) { double v; memcpy(&v, g_hwBase + off, 8); return v; }
+static const char* HwStr(size_t off) { return (const char*)(g_hwBase + off); }
+
+static void HwClose(void)
+{
+    if (g_hwBase) { UnmapViewOfFile(g_hwBase); g_hwBase = NULL; }
+    if (g_hwMap) { CloseHandle(g_hwMap); g_hwMap = NULL; }
+    g_hwPkgOff = 0; g_hwNCore = 0;
+    g_tempPkg = 0;
+}
+
+// 扫一遍：只认名称含 CPU 的那个传感器；温度单位必须是 °C。
+static bool HwScan(void)
+{
+    if (!g_hwBase) return false;
+    if (HwU32(0) != HW_SIG) return false;
+    DWORD offS = HwU32(24), szS = HwU32(28), nS = HwU32(32);
+    DWORD offR = HwU32(36), szR = HwU32(40), nR = HwU32(44);
+    if (szS < 64 || szR < 160 || szS > 4096 || szR > 4096) return false;
+    if (nS == 0 || nS > 4096 || nR == 0 || nR > 65536) return false;
+    if (offS < 48 || offR < 48) return false;
+    if ((size_t)offS + (size_t)szS * nS > 64u * 1024 * 1024) return false;
+    if ((size_t)offR + (size_t)szR * nR > 64u * 1024 * 1024) return false;
+
+    DWORD cpuSensor = 0xFFFFFFFFu;
+    for (DWORD i = 0; i < nS; i++)
+    {
+        size_t b = (size_t)offS + (size_t)i * szS;
+        const char* nm = HwStr(b + 8);
+        if (nm[0] == 0) continue;
+        if (strstr(nm, "CPU") && !strstr(nm, "GPU") && !strstr(nm, "SSD"))
+        {
+            cpuSensor = HwU32(b);
+            break;
+        }
+    }
+    if (cpuSensor == 0xFFFFFFFFu) return false;
+
+    g_hwPkgOff = 0; g_hwNCore = 0;
+    int dbg = 0;
+    for (DWORD i = 0; i < nR; i++)
+    {
+        size_t b = (size_t)offR + (size_t)i * szR;
+        if (HwU32(b) != cpuSensor) continue;
+        const char* lb = HwStr(b + 8);
+        const char* un = HwStr(b + 136);
+        if (dbg < 6) { UiLog("hwinfo: 样本[%d] \"%s\" 单位 \"%s\"\n", dbg, lb, un); dbg++; }
+        if (!strstr(un, "C")) continue;
+        size_t voff = b + szR - 32;             // 末尾四连 double：Value/Min/Max/Avg
+        if (!_stricmp(lb, "CPU Package") || !strstr(lb, "Package") || !_stricmp(lb, "CPU (Tctl/Tdie)"))
+        {
+            if (!g_hwPkgOff) g_hwPkgOff = voff;
+        }
+        else if (!_strnicmp(lb, "Core ", 5) && lb[5] >= '0' && lb[5] <= '9' && g_hwNCore < 16)
+            g_hwCoreOff[g_hwNCore++] = voff;
+    }
+    UiLog("hwinfo: 表 %u 传感器/%u 读数 元素 %u/%u 字节，封装偏移=%llu，核心 %d 个\n",
+          nS, nR, szS, szR, (unsigned long long)g_hwPkgOff, g_hwNCore);
+    return g_hwPkgOff != 0;
+}
+
+// 没开就隔 15 秒试一次；开了以后每拍只读一个值。
+static void HwEnsure(void)
+{
+    if (g_hwMap) return;
+    DWORD now = GetTickCount();
+    if (g_hwTryAt && now - g_hwTryAt < 15000) return;
+    g_hwTryAt = now;
+    HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Global\\HWiNFO_SENS_SM2");
+    if (!h) return;
+    BYTE* p = (BYTE*)MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0);
+    if (!p) { CloseHandle(h); return; }
+    g_hwMap = h; g_hwBase = p;
+    if (HwScan())
+    {
+        double v = HwF64(g_hwPkgOff);
+        UiLog("hwinfo: 共享内存接上，封装 %.1f℃，%d 个核心温度可用\n", v, g_hwNCore);
+    }
+    else
+    {
+        UiLog("hwinfo: 映射在但没有 CPU 温度项（Shared Memory 未勾选？）\n");
+        HwClose();
+    }
+}
+
+static void HwPoll(void)
+{
+    if (!g_hwMap || !g_hwPkgOff) return;
+    double v = HwF64(g_hwPkgOff);
+    if (v > 0.0 && v < 150.0) g_tempPkg = v;
+    else { g_tempPkg = 0; HwClose(); }          // 数据坏了就当断开，下一拍重连
+}
+
+// 面板要每核：只在面板可见时调，平时不多读
+static int HwReadCores(double* out, int cap)
+{
+    if (!g_hwMap) return 0;
+    int n = 0;
+    for (int i = 0; i < g_hwNCore && n < cap; i++)
+    {
+        double v = HwF64(g_hwCoreOff[i]);
+        if (v > 0.0 && v < 150.0) out[n++] = v;
+    }
+    return n;
 }
 
 // ================= 任务栏条（两段数字） =================
@@ -4331,7 +4487,13 @@ static void TbText(wchar_t* out, int cap)
 {
     double availG = g_memTotal - g_memUsed;
     if (availG < 0) availG = 0;
-    swprintf_s(out, cap, L"CPU %.0f%% · 可用 %.1fG", g_cpuEma, availG);
+    double memPct = (g_memTotal > 0) ? (g_memUsed / g_memTotal * 100.0) : 0.0;
+    double tp = (g_tempPkg > 0) ? g_tempPkg : (g_tValid ? g_temp : 0.0);
+    wchar_t tps[16];
+    if (tp > 0) swprintf_s(tps, 16, L"%.0f℃", tp);
+    else wcscpy_s(tps, 16, L"—℃");
+    swprintf_s(out, cap, L"CPU %.0f%% · 内存 %.0f%% · %ls · 可用 %.1fG",
+               g_cpuEma, memPct, tps, availG);
 }
 
 static void TbFontMake(void)
@@ -4343,6 +4505,8 @@ static void TbFontMake(void)
                            DEFAULT_PITCH, L"Segoe UI");
 }
 
+static int g_tbPillW = 0;      // 右端"优化"药丸宽度，TbMeasure 里定
+
 static void TbMeasure(void)
 {
     if (!g_tbFont) TbFontMake();
@@ -4353,8 +4517,9 @@ static void TbMeasure(void)
     GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz);
     SelectObject(dc, old);
     ReleaseDC(NULL, dc);
-    g_tbW = sz.cx + PX(18);
-    if (g_tbW < PX(130)) g_tbW = PX(130);
+    g_tbPillW = PX(48);
+    g_tbW = sz.cx + PX(20) + g_tbPillW;
+    if (g_tbW < PX(150)) g_tbW = PX(150);
 }
 
 static void TbPaint(void)
@@ -4365,11 +4530,25 @@ static void TbPaint(void)
     HBRUSH br = CreateSolidBrush(g_tbBg);
     FillRect(dc, &rc, br);
     DeleteObject(br);
+
     wchar_t t[80]; TbText(t, 80);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, g_tbFg);
     HGDIOBJ old = SelectObject(dc, g_tbFont ? g_tbFont : GetStockObject(DEFAULT_GUI_FONT));
-    DrawTextW(dc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT rcT = rc; rcT.right -= g_tbPillW;
+    DrawTextW(dc, t, -1, &rcT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // 右端药丸：点它直接跑优化，点左边开管理页
+    RECT rp = { rc.right - g_tbPillW + PX(2), rc.top + PX(5), rc.right - PX(4), rc.bottom - PX(5) };
+    bool light = (GetRValue(g_tbBg) > 128);
+    HBRUSH pb = CreateSolidBrush(light ? RGB(226, 232, 242) : RGB(56, 62, 72));
+    HGDIOBJ ob = SelectObject(dc, pb);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rp.left, rp.top, rp.right, rp.bottom, PX(8), PX(8));
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(pb);
+    SetTextColor(dc, light ? RGB(40, 84, 160) : RGB(150, 196, 255));
+    DrawTextW(dc, L"优化", -1, &rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, old);
     EndPaint(g_tb, &ps);
 }
@@ -4498,6 +4677,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (w == 11)
         {
             SampleCpu(); SampleMem();
+            HwPoll();                 // 已接上就只读一个 double；没接上这里是空转
             // 全屏程序（游戏/播放器/PPT）时让位；任务栏自动隐藏时跟着藏；
             // 其余时间每秒对一次位置，任务栏换边、缩放变化不会留孤儿。
             if (g_showMode == 1)
@@ -4511,6 +4691,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
             if (wcscmp(t, last))
             {
                 wcscpy_s(last, 80, t);
+                TbMeasure(); TbLayout();
                 InvalidateRect(h, NULL, FALSE);
             }
             return 0;
@@ -4518,7 +4699,22 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_PAINT: TbPaint(); return 0;
     case WM_ERASEBKGND: return 1;
-    case WM_LBUTTONUP: PanOpen(); return 0;
+    case WM_LBUTTONDOWN:
+        UiLog("taskbar: down at %d,%d\n", (int)(short)LOWORD(l), (int)(short)HIWORD(l));
+        return 0;
+    case WM_LBUTTONUP:
+        {
+            POINT pt; pt.x = (int)(short)LOWORD(l); pt.y = (int)(short)HIWORD(l);
+            RECT rc; GetClientRect(h, &rc);
+            if (pt.x >= rc.right - g_tbPillW)
+            {
+                UiLog("taskbar: 药丸按下，跑一键优化\n");
+                DoOptimize();
+                return 0;
+            }
+            PanOpen();
+            return 0;
+        }
     case WM_RBUTTONUP: ShowTrayMenu(); return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_DPICHANGED:
@@ -4965,6 +5161,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     // 显示位置：默认按 ini 来（新装默认任务栏），失败自动降级成 overlay，仍失败就回刘海条
     g_tbEmbed = CfgEmbed();
     LoadGuardCfg();
+    HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
     {
         int mode = CfgShowMode();
         if (mode != 0 && mode != 2) mode = 1;

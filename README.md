@@ -281,3 +281,27 @@ Optimize.ps1         46,988 B  CDCD8282...03D3B3D
 NotchMon-5.7.4-setup.exe     429,056 B  0944BE01...3483083
 NotchMon-5.7.4-portable.zip  169,955 B  36A3691F...C93B3A7
 ```
+## v5.7.5（2026-12-12）条上四段数字 + 温度 + 一键优化药丸
+
+**条上改成四段：`CPU 95% · 内存 85% · 46℃ · 可用 3.4G`，右端多一个「优化」药丸。** 条宽仍按最小 150 DIP 起算，右对齐通知区左侧 6 px；药丸占最右 48 DIP，点它直接跑快车道一键优化，点左边照旧开管理页。
+
+**温度其实早就有了，不靠 HWiNFO。** 机器上 `NotchMonSens.exe` 一直在读 `PawnIO + IntelMSR.bin`（Intel 签名的只读驱动）：`0x1A2` 取 Tjmax、`0x19C` 读每核 DTS，条上那个 42–46℃ 就是真实封装温度，1℃ 粒度，零新增驱动、零新增进程。
+
+**同时挂了一条 HWiNFO64 共享内存的可选通道**（只读，不碰对方的配置）。对方不开 Shared Memory 时，每 15 秒试一次 `OpenFileMappingW("Global\HWiNFO_SENS_SM2")`，失败静默返回，一个字节都不多占；开了就接上，条上温度换成 HWiNFO 的 0.5℃ 值，管理页第 7 行能列每核。解析按显式偏移读头（sig/offS/szS/nS/offR/szR/nR），读数取每条末尾四个 double 的第一个（Value），不猜结构体对齐；传感器按名字挑含 `CPU` 且不含 GPU/SSD 的那一条，接受 `CPU Package` / `Package` / `CPU (Tctl/Tdie)`，核心取 `Core N`。
+
+**管理页加了第 7 行「温度」**：`封装 46℃ · 核 44 43 45 46`，≥90℃ 标橙；没有每核数据时写「不可用（HWiNFO 未开 Shared Memory）」。面板高度随行数从 458 长到 503。
+
+**开销**：进程 WS 18.0 MB（比两段版 +1.2 MB，主要是双缓冲位图）、私有 9.8 MB、7 线程、10 秒采样 CPU 0.02%。HWiNFO 没开时这条通道的常驻成本是每 15 秒一次失败的系统调用。
+
+**这一版指纹与包**：
+
+```
+NotchMon.exe        164,352 B  815BECFC...C53F6F0D
+NotchMonGuard.exe    44,032 B  1412CECF...BD86AA
+NotchMonSens.exe     43,008 B  0E825F96...C54FAD024
+Optimize.ps1         46,988 B  CDCD8282...03D3B3D
+IdleScan.ps1         33,644 B  79FD2C2A...9173437
+NotchMon-5.7.5-setup.exe     434,688 B  2DEABF72...C954705B
+NotchMon-5.7.5-portable.zip  173,183 B  C78DEADF...B594EFD6
+```
+

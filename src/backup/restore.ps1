@@ -28,7 +28,7 @@ $oldFiles = @(
     @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 )
 $newFiles = @(
-    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 160768; sha = '036DDB758022B8EA39981B60775E6E9035988529B1F4BE94C7EE9FE83B8D4F07' }
+    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 164352; sha = '815BECFC1F96F1314C7420288143605397CFC642A9FE9F66CE827187C53F6F0D' }
     @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '0E825F9682A6529767D285B33FDBEA2B18B99CE464A676AF0C160E3C54FAD024' }
     @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 46988; sha = 'CDCD82823572E82A7E1B14482311DF0D7365D7BD48F52DF25A59BA0B003D3B3D' }
     @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 33644; sha = '79FD2C2AB9BD78492425DEF8549709A682B79482E6FA4F91562F3C28C9173437' }
@@ -102,3 +102,4 @@ $ui   = @(Get-Process -Name NotchMon -ErrorAction SilentlyContinue)
 $sens = @(Get-Process -Name NotchMonSens -ErrorAction SilentlyContinue)
 Write-Host ("  完成：UI " + $ui.Count + " 个进程 (PM " + [math]::Round(($ui | ForEach-Object { $_.PM } | Measure-Object -Sum).Sum / 1MB, 2) + " MB)，reader " + $sens.Count + " 个进程 (PM " + [math]::Round(($sens | ForEach-Object { $_.PM } | Measure-Object -Sum).Sum / 1MB, 2) + " MB)")
 Write-Host ("  当前版本：" + $(if ($To -eq 'old') { '旧版（四行卡片 393x196，可拖动，右键菜单）' } else { '新版（700x48 单行三项 CPU/MEM/TEMP，鼠标穿透，托盘+热键）' }))
+

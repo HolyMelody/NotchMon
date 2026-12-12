@@ -38,6 +38,22 @@ struct NmPanelInput
     int      gdiHandles, userHandles;
     int      sampleAgeSec;
 
+    // 账本三行（-1 = 这一项还不知道，面板写「—」，不拿旧数凑）
+    int      poolPagedMB, poolNonpagedMB, privMB;
+
+    // 进程判定：按 WS 降序前 5；tag 0=在算·W 1=可降速 2=un-touchable 3=有声会话
+    int      procN;                 // 0..5
+    int      wSetCount;             // W 集合个数（WS ≥ 80 MB）
+    wchar_t  procNm[5][32];
+    int      procCpuCs[5];          // 10 秒窗口内的 CPU 秒数 ×100
+    int      procWsMB[5];
+    int      procTag[5];
+
+    // 近 6 小时趋势：内存内环形，每 10 s 记一档；不足 2 档面板写「未记录」
+    int      trendN;
+    int      trendAvailMB[24];
+    int      trendStandbyMB[24];
+
     // 台账 / 提交量
     int      commitMB, commitLimitMB;
     int      recycledMB;

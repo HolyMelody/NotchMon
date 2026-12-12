@@ -4545,9 +4545,76 @@ static void Panel2Pull(NmPanelInput* in)
     in->zeroProc = 0;
     in->failProc = 0;
     in->streamsActive = g_agentStreams;
+    // ——— P1b：账本三行 / 进程判定 / 趋势，全部取现成口径 ———
+    in->poolPagedMB    = (g_led.pagedMB > 0) ? (int)g_led.pagedMB : -1;
+    in->poolNonpagedMB = (g_led.nonpagedMB > 0) ? (int)g_led.nonpagedMB : -1;
+    in->privMB         = -1;          // 私有合计要逐进程累加，和台账一起在 P3 落
+
+    // 进程判定：正常跑的时候 IdleSample 每 10 s 就填一次 g_idle；--panel2 调试口不跑主定时器，
+    // 这里按同一节拍自己补拍（10 s 最多一次），口径与主循环完全一致，不另写一套枚举。
+    {
+        static DWORD snapAt = 0;
+        DWORD nowS = GetTickCount();
+        if (g_idleN <= 0 || !snapAt || nowS - snapAt >= 10000) {
+            snapAt = nowS;
+            IdleSample();
+        }
+    }
+
+    // 进程判定：直接用 IdleSample 的现成枚举（g_idle），按 WS 降序取前 5，不再重扫一遍
+    {
+        int wset = 0;
+        int top[5] = { -1, -1, -1, -1, -1 };
+        int n = (g_idleN < 600) ? g_idleN : 600;
+        for (int i = 0; i < n; ++i) {
+            if (g_idle[i].wsMB >= 80) wset++;
+            for (int k = 0; k < 5; ++k) {
+                if (top[k] < 0 || g_idle[i].wsMB > g_idle[top[k]].wsMB) {
+                    for (int m = 4; m > k; --m) top[m] = top[m - 1];
+                    top[k] = i;
+                    break;
+                }
+            }
+        }
+        in->wSetCount = wset;
+        for (int k = 0; k < 5; ++k) {
+            if (top[k] < 0) break;
+            const IdleEnt& e = g_idle[top[k]];
+            lstrcpynW(in->procNm[k], e.name, 32);
+            int cs = (int)(e.lastCpu / 100000ULL);   // 100ns → 10 s 窗口的 CPU 秒 ×100
+            in->procCpuCs[k] = (cs > 99999) ? 99999 : cs;
+            in->procWsMB[k]  = e.wsMB;
+            in->procTag[k]   = (cs >= 10 && e.wsMB >= 80) ? 0 : 1;  // ≥1% 单核 → 在算·W
+            in->procN = k + 1;
+        }
+    }
+
+    // 趋势：内存内环形，每 10 s 落一档（最多 24 档 = 4 分钟）。真档数照实报，不假装 6 小时
+    {
+        static int trAv[24], trSb[24], trN = 0, trHead = 0;
+        static DWORD trAt = 0;
+        DWORD nowT = GetTickCount();
+        if (!trAt || nowT - trAt >= 10000) {
+            if (trAt) {                                  // 第一拍只建基线，不算一档
+                trAv[trHead] = (int)g_led.availMB;
+                trSb[trHead] = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
+                trHead = (trHead + 1) % 24;
+                if (trN < 24) trN++;
+            }
+            trAt = nowT;
+        }
+        in->trendN = trN;
+        for (int i = 0; i < trN; ++i) {
+            int p = (trHead - trN + i + 24) % 24;        // 头部最旧档
+            in->trendAvailMB[i]   = trAv[p];
+            in->trendStandbyMB[i] = trSb[p];
+        }
+    }
+
     in->switchesLive = 0;                     // P2 才 gate 真实路径；没接就如实写"未接线"
     in->stale = (in->sampleAgeSec > 10 || in->sampleAgeSec < 0) ? 1 : 0;
     if (in->stale && in->sampleAgeSec < 0) in->sampleAgeSec = 0;
+    if (in->procN <= 0) in->zeroProc = 1;
 }
 
 // 新版两态面板（ADR-7）：只在 --panel2 调试口与后续 P2 开门，旧管理页仍是默认入口，

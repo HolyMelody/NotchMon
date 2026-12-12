@@ -204,6 +204,14 @@ struct Scen {
     std::wstring recycled, ratio;
     std::wstring ver = L"5.8.1";   // 接入版由 in.ver 覆盖（原型工具版仍是示例串）
     int  ageS = 0;                 // 采样年龄（接入版真值；原型写 0，由 grid 里按 stale 写死）
+
+    // P1b 真值（live 才填；工具版继续走原型示例，保证 23 张基准图可复现）
+    std::wstring lPool, lStb, lPriv;      // 账本三行
+    int  procN = 0, wSetN = 0;
+    std::wstring pNm[5], pCpu[5], pWs[5], pJd[5];
+    COLORREF pJc[5] = { CL::SOFT, CL::SOFT, CL::SOFT, CL::SOFT, CL::SOFT };
+    int  trendN = 0;
+    int  tvA[24] = { 0 }, tvS[24] = { 0 };
 };
 
 static HWND     g_hwnd   = nullptr;
@@ -484,9 +492,18 @@ static std::wstring Dp(int x10) { return Fix((double)x10 / 10.0, 1); }
 // ---- 接入版：真值入口（原型没有这一段） ----
 static NmPanelPullFn g_pull   = nullptr;   // 主程序交进来的取值回调
 static NmPanelInput  g_in;                 // 本拍真值（BuildLive 填，BuildRules 读）
-static bool          g_swLive = false;     // 开关是否已接真实路径（P2 前 false）
+static bool          g_swLive = true;      // 开关是否已接真实路径；工具版按可点走（自检要能翻），
+                                           // 接入版每拍由 in.switchesLive 覆盖（P2 前恒 0 → 画“未接线”）
 
 static std::wstring Mm(int mb) { if (mb < 0) return L"—"; return Num(mb); }
+// MB → "1.31 GB"，只取两位小数，不受 locale 小数点影响
+static std::wstring Gb(int mb)
+{
+    if (mb < 0) return L"—";
+    wchar_t b[32];
+    swprintf(b, 32, L"%d.%02d GB", mb / 1024, (mb % 1024) * 100 / 1024);
+    return std::wstring(b);
+}
 static std::wstring Clock(int sec)
 {
     if (sec <= 0) return L"0 s";
@@ -600,6 +617,37 @@ static void BuildLive()
         swprintf(b, 64, L"真救 %d / 回弹 %d", in.trueSave, in.rebound);
         s.ratio = b;
     }
+    // ——— P1b：账本三行 / 进程判定 / 趋势，一律照抄入参，面板不二次推导 ———
+    s.lPool = (in.poolPagedMB < 0 || in.poolNonpagedMB < 0)
+                  ? L"—" : (Gb(in.poolPagedMB) + L" / " + Gb(in.poolNonpagedMB));
+    s.lStb  = Gb(in.standbyMB) + L" / " + Gb(in.freeMB);
+    s.lPriv = (in.privMB < 0) ? L"—（待 P3 落账）" : Gb(in.privMB);
+
+    s.procN = (in.procN <= 0) ? 0 : (in.procN > 5 ? 5 : in.procN);
+    s.wSetN = in.wSetCount;
+    for (int i = 0; i < s.procN; ++i) {
+        s.pNm[i] = in.procNm[i];
+        wchar_t b[32];
+        int cs = (in.procCpuCs[i] < 0) ? -1 : in.procCpuCs[i];
+        if (cs < 0) swprintf(b, 32, L"—");
+        else        swprintf(b, 32, L"%d.%02d s", cs / 100, cs % 100);
+        s.pCpu[i] = b;
+        s.pWs[i]  = Mm(in.procWsMB[i]) + L" MB";
+        switch (in.procTag[i]) {
+        case 0: s.pJd[i] = L"在算 · W";       s.pJc[i] = CL::ACC;  break;
+        case 2: s.pJd[i] = L"un-touchable";  s.pJc[i] = CL::BAD;  break;
+        case 3: s.pJd[i] = L"有声会话";       s.pJc[i] = CL::SOFT; break;
+        default:s.pJd[i] = L"可降速";         s.pJc[i] = CL::HINT; break;
+        }
+    }
+    if (s.procN == 0) s.zeroProc = true;
+
+    s.trendN = (in.trendN <= 0) ? 0 : (in.trendN > 24 ? 24 : in.trendN);
+    for (int i = 0; i < s.trendN; ++i) {
+        s.tvA[i] = in.trendAvailMB[i];
+        s.tvS[i] = in.trendStandbyMB[i];
+    }
+
     if (in.progText) s.progText = in.progText;
     g_scen = s;
 }
@@ -1064,11 +1112,12 @@ static void DrawLedger(HDC dc, int x, int y, int w, int h)
     int fillW = pw * s.commitPct / 100;
     FillL(dc, px, barY, fillW, 3, CL::ACC);
 
-    g[0] = { L"2.8 / 1.0 GB", CL::TXT, false };
+    // 下面三行：接入版取 g_led 的真值（Gb 只两位小数）；工具版保留原型示例数，基准图可复现
+    g[0] = { g_pull ? s.lPool.c_str() : L"2.8 / 1.0 GB", CL::TXT, false };
     KVLine(dc, px, ry + 28, pw, rh, L"池 / 非分页", g, 1);
-    g[0] = { L"1.31 / 0.25 GB", CL::TXT, false };
+    g[0] = { g_pull ? s.lStb.c_str() : L"1.31 / 0.25 GB", CL::TXT, false };
     KVLine(dc, px, ry + 52, pw, rh, L"待机 / 空闲", g, 1);
-    g[0] = { L"9.1 GB", CL::TXT, false };
+    g[0] = { g_pull ? s.lPriv.c_str() : L"9.1 GB", CL::TXT, false };
     KVLine(dc, px, ry + 76, pw, rh, L"私有合计", g, 1);
     g[0] = { s.recycled.c_str(), CL::OK, true };
     g[1] = { L" ", CL::OK, false };
@@ -1080,29 +1129,51 @@ static void DrawTrend(HDC dc, int x, int y, int w, int h)
 {
     RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
     int px = x + SZ::P_CARD_PAD_L, pw = w - SZ::P_CARD_PAD_L * 2;
-    CardTitle(dc, px, y + 10, pw, L"近 6 小时", L"每 10 s 一档", 0);
+
+    // 档数：接入版 = 内存内环形已经攒到的真档数（每 10 s 一档）；工具版 = 原型 24 档示例
+    int N = 24;
+    double av[24], sb[24], vmax = 3.2;
+    if (g_pull) {
+        N = g_scen.trendN;
+        wchar_t t[40];
+        swprintf(t, 40, L"近 %d 分钟", (N * 10 + 59) / 60);
+        CardTitle(dc, px, y + 10, pw, t, L"每 10 s 一档 · 内存内", 0);
+        if (N < 2) {
+            TxtL(dc, L"还没攒够两档 —— 每 10 s 落一档，够了就画", px, y + 44, pw, 40,
+                 FS::CELL, false, CL::DIM, DT_CENTER);
+            return;
+        }
+        vmax = 0.1;
+        for (int i = 0; i < N; ++i) {
+            av[i] = g_scen.tvA[i] / 1024.0;
+            sb[i] = g_scen.tvS[i] / 1024.0;
+            if (av[i] > vmax) vmax = av[i];
+            if (sb[i] > vmax) vmax = sb[i];
+        }
+        vmax *= 1.15;                      // 留 15% 顶空，别让线贴边
+    } else {
+        CardTitle(dc, px, y + 10, pw, L"近 6 小时", L"每 10 s 一档", 0);
+        static const double sAv[24] = { 1.90,1.96,1.82,1.74,1.68,1.71,1.86,1.95,2.05,1.98,
+                                        1.88,1.79,1.70,1.66,1.72,1.84,1.92,2.01,1.94,1.86,
+                                        1.79,1.83,1.90,1.94 };
+        static const double sSb[24] = { 1.31,1.28,1.33,1.40,1.45,1.42,1.36,1.30,1.24,1.28,
+                                        1.35,1.42,1.48,1.52,1.46,1.38,1.31,1.26,1.32,1.38,
+                                        1.44,1.40,1.34,1.31 };
+        for (int i = 0; i < 24; ++i) { av[i] = sAv[i]; sb[i] = sSb[i]; }
+    }
 
     int gx = px, gy = y + 34, gw = pw, gh = h - 34 - 10;
-    // 两条线：可用（实线青）/ 待机（虚线橙），0..3.2 GB
-    static const int N = 24;
-    static const double av[N] = { 1.90,1.96,1.82,1.74,1.68,1.71,1.86,1.95,2.05,1.98,
-                                  1.88,1.79,1.70,1.66,1.72,1.84,1.92,2.01,1.94,1.86,
-                                  1.79,1.83,1.90,1.94 };
-    static const double sb[N] = { 1.31,1.28,1.33,1.40,1.45,1.42,1.36,1.30,1.24,1.28,
-                                  1.35,1.42,1.48,1.52,1.46,1.38,1.31,1.26,1.32,1.38,
-                                  1.44,1.40,1.34,1.31 };
     int baseY = gy + gh;
-    // 网格
     HLineL(dc, gx, gy + 2, gx + gw, CL::LINE);
     HLineL(dc, gx, gy + gh / 2, gx + gw, CL::HAIR2);
     HLineL(dc, gx, baseY, gx + gw, CL::HAIR2);
 
     // 可用线下的填充（深青底纹）
     {
-        POINT pts[N + 2];
+        POINT pts[26];
         for (int i = 0; i < N; ++i) {
             pts[i].x = D(gx + (int)lround((double)gw * i / (N - 1)));
-            pts[i].y = D(baseY - (int)lround((double)gh * av[i] / 3.2));
+            pts[i].y = D(baseY - (int)lround((double)gh * av[i] / vmax));
         }
         pts[N].x = D(gx + gw); pts[N].y = D(baseY);
         pts[N + 1].x = D(gx);  pts[N + 1].y = D(baseY);
@@ -1116,10 +1187,10 @@ static void DrawTrend(HDC dc, int x, int y, int w, int h)
     {
         SetDCPenColor(dc, CL::ACC);
         SelectObject(dc, GetStockObject(DC_PEN));
-        MoveToEx(dc, D(gx), D(baseY - (int)lround(gh * av[0] / 3.2)), nullptr);
+        MoveToEx(dc, D(gx), D(baseY - (int)lround(gh * av[0] / vmax)), nullptr);
         for (int i = 1; i < N; ++i)
             LineTo(dc, D(gx + (int)lround((double)gw * i / (N - 1))),
-                   D(baseY - (int)lround((double)gh * av[i] / 3.2)));
+                   D(baseY - (int)lround((double)gh * av[i] / vmax)));
     }
     // 待机虚线（1px，逐段画）
     {
@@ -1127,13 +1198,15 @@ static void DrawTrend(HDC dc, int x, int y, int w, int h)
         SelectObject(dc, GetStockObject(DC_PEN));
         for (int i = 0; i < N - 1; i += 2) {
             MoveToEx(dc, D(gx + (int)lround((double)gw * i / (N - 1))),
-                     D(baseY - (int)lround((double)gh * sb[i] / 3.2)), nullptr);
+                     D(baseY - (int)lround((double)gh * sb[i] / vmax)), nullptr);
             LineTo(dc, D(gx + (int)lround((double)gw * (i + 1) / (N - 1))),
-                   D(baseY - (int)lround((double)gh * sb[i + 1] / 3.2)));
+                   D(baseY - (int)lround((double)gh * sb[i + 1] / vmax)));
         }
     }
 
     TxtL(dc, L"可用 GB", gx + 2, gy + 4, 60, 12, FS::CELL3, false, CL::DIM, DT_LEFT);
+    std::wstring top = Fix(vmax / 1.15, 1) + L" GB 满格";
+    TxtL(dc, top.c_str(), gx + gw - 120, gy + 4, 120, 12, FS::CELL3, false, CL::DIM, DT_RIGHT);
     TxtL(dc, L"待机 GB（虚线）", gx + 2, baseY - 16, 120, 12, FS::CELL3, false, CL::HINT, DT_LEFT);
 }
 
@@ -1387,18 +1460,31 @@ static void DrawRules(HDC dc, int x, int y, int w, int h)
         int sy2 = ry + 4;
         Seg g[4];
         g[0] = { L"本轮 ", CL::TXT2, false };
-        g[1] = { L"5", CL::TXT, true };
-        g[2] = { L" 条：收页 3 · 清待机 1 · 关进程 1（不可回）", CL::TXT2, false };
+        g[1] = { g_pull ? L"0" : L"5", CL::TXT, true };
+        g[2] = { g_pull ? L" 条：动作台账还没落盘（P3 才写 ledger.csv）"
+                        : L" 条：收页 3 · 清待机 1 · 关进程 1（不可回）", CL::TXT2, false };
         SegRow(dc, g, 3, px, sy2, 18, FS::CELL2, 0, 0);
-        int uw = TxtW(dc, L"撤销可逆 4 条 ›", FS::CELL3, false);
-        TxtL(dc, L"撤销可逆 4 条 ›", px + pw - uw, sy2, uw + 2, 18, FS::CELL3, false,
-             StateTxt(ID_SUM_UNDO, CL::ACC), DT_LEFT);
-        AddHit(ID_SUM_UNDO, px + pw - uw - 4, sy2 - 2, uw + 8, 22);
+        if (!g_pull) {
+            int uw = TxtW(dc, L"撤销可逆 4 条 ›", FS::CELL3, false);
+            TxtL(dc, L"撤销可逆 4 条 ›", px + pw - uw, sy2, uw + 2, 18, FS::CELL3, false,
+                 StateTxt(ID_SUM_UNDO, CL::ACC), DT_LEFT);
+            AddHit(ID_SUM_UNDO, px + pw - uw - 4, sy2 - 2, uw + 8, 22);
+        } else {
+            int uw = TxtW(dc, L"撤销 —（未记账）", FS::CELL3, false);
+            TxtL(dc, L"撤销 —（未记账）", px + pw - uw, sy2, uw + 2, 18, FS::CELL3, false,
+                 CL::DIM, DT_LEFT);
+        }
     }
     HLineL(dc, px, ry + 26, px + pw, CL::HAIR);
 
-    // 本轮动作清单：时间 / 动作 / 前后 / 可撤销
-    {
+    // 本轮动作清单：时间 / 动作 / 前后 / 可撤销。
+    // 接入版没有台账（P3 才写 ledger.csv），所以如实给一条空态，不摆 5 行假动作。
+    if (g_pull) {
+        TxtL(dc, L"本轮动作还没记账 —— 记了才敢显示，不拿示例数充数", px, ry + 44, pw, 40,
+             FS::CELL, false, CL::DIM, DT_CENTER);
+        TxtL(dc, L"P3：Accept / Rebound 落 ledger.csv 后，这里按时间倒序列 5 条", px, ry + 76, pw, 18,
+             FS::CELL3, false, CL::DIM, DT_CENTER);
+    } else {
         static const wchar_t* tm[5]  = { L"12:31:02", L"12:31:01", L"12:31:00", L"12:30:59", L"12:30:58" };
         static const wchar_t* ac[5]  = { L"收页 Doubao.exe 5488", L"收页 WorkBuddy 8520",
                                           L"收页 Doubao.exe 12452", L"清待机 1339 → 899 MB",
@@ -1499,7 +1585,9 @@ static void DrawProc(HDC dc, int x, int y, int w, int h)
     const Scen& s = g_scen;
     RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
     int px = x + SZ::P_CARD_PAD, pw = w - SZ::P_CARD_PAD * 2;
-    CardTitle(dc, px, y + 10, pw, L"进程判定", L"W 集合 17 个 · 只列前 5", 0);
+    std::wstring sub = L"W 集合 17 个 · 只列前 5";
+    if (g_pull) sub = L"W 集合 " + Num(s.wSetN) + L" 个 · 按 WS 只列前 " + Num(s.procN);
+    CardTitle(dc, px, y + 10, pw, L"进程判定", sub.c_str(), 0);
 
     int colType = 48, colCpu = 44, colWs = 56, colJd = 96;
     int c1 = px;
@@ -1520,9 +1608,11 @@ static void DrawProc(HDC dc, int x, int y, int w, int h)
 
     int ry = hy + SZ::P_PROC_TH;
     if (s.zeroProc) {
-        TxtL(dc, L"没有可动的进程（都在动或都在白名单）", px, ry + 20, pw, 40,
-             FS::CELL, false, CL::DIM, DT_CENTER);
-        TxtL(dc, L"判定仍是四种语义：在算·W / 可降速 / 有声会话 / un-touchable",
+        TxtL(dc, g_pull ? L"还没采到进程快照（IdleSample 每 10 s 落一档）"
+                        : L"没有可动的进程（都在动或都在白名单）",
+             px, ry + 20, pw, 40, FS::CELL, false, CL::DIM, DT_CENTER);
+        TxtL(dc, g_pull ? L"判定只给有证据的两档：在算·W / 可降速（其余待 P3）"
+                        : L"判定仍是四种语义：在算·W / 可降速 / 有声会话 / un-touchable",
              px, ry + 52, pw, 16, FS::CELL3, false, CL::DIM, DT_CENTER);
         return;
     }
@@ -1530,16 +1620,26 @@ static void DrawProc(HDC dc, int x, int y, int w, int h)
     struct PRow { const wchar_t* nm; const wchar_t* ty; const wchar_t* cpu;
                   const wchar_t* ws; const wchar_t* jd; COLORREF jc; };
     PRow rows[5];
-    rows[0] = { L"Doubao.exe",  L"renderer", L"0.38 s", L"2152 MB", L"在算 · W",   CL::ACC  };
-    rows[1] = { L"WorkBuddy",   L"renderer", L"0.02 s", L"841 MB",  L"可降速",     CL::HINT };
-    rows[2] = { L"WorkBuddy",   L"main",     L"0.00 s", L"599 MB",  L"可降速",     CL::HINT };
-    rows[3] = { L"Doubao.exe",  L"utility",  L"0.00 s", L"541 MB",  L"可降速",     CL::HINT };
-    rows[4] = { L"UntamedMusic",L"main",     L"0.00 s", L"412 MB",  L"有声会话",   CL::SOFT };
-    if (s.failProc) {
-        rows[3] = { L"Code.exe", L"renderer", L"—", L"820 MB", L"un-touchable · 5", CL::BAD };
+    if (g_pull) {
+        // 接入版：按 WS 降序的前 5 个真进程，判定列只给能拿证据的两档（在算·W / 可降速）
+        for (int i = 0; i < 5; ++i) {
+            rows[i] = { L"", L"", L"", L"", L"", CL::SOFT };
+            if (i < s.procN)
+                rows[i] = { s.pNm[i].c_str(), L"—", s.pCpu[i].c_str(),
+                            s.pWs[i].c_str(), s.pJd[i].c_str(), s.pJc[i] };
+        }
+    } else {
+        rows[0] = { L"Doubao.exe",  L"renderer", L"0.38 s", L"2152 MB", L"在算 · W",   CL::ACC  };
+        rows[1] = { L"WorkBuddy",   L"renderer", L"0.02 s", L"841 MB",  L"可降速",     CL::HINT };
+        rows[2] = { L"WorkBuddy",   L"main",     L"0.00 s", L"599 MB",  L"可降速",     CL::HINT };
+        rows[3] = { L"Doubao.exe",  L"utility",  L"0.00 s", L"541 MB",  L"可降速",     CL::HINT };
+        rows[4] = { L"UntamedMusic",L"main",     L"0.00 s", L"412 MB",  L"有声会话",   CL::SOFT };
+        if (s.failProc) {
+            rows[3] = { L"Code.exe", L"renderer", L"—", L"820 MB", L"un-touchable · 5", CL::BAD };
+        }
     }
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < s.procN || (i < 5 && !g_pull); ++i) {
         int y0 = ry + i * SZ::P_PROC_ROW;
         if (g_hot == ID_PROC + i) FillL(dc, px, y0, pw, SZ::P_PROC_ROW, Adj(CL::CARD, 1.08));
         AddHit(ID_PROC + i, px, y0, pw, SZ::P_PROC_ROW);

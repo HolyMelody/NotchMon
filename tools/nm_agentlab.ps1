@@ -23,6 +23,8 @@ param(
     [int]$ProbeTimeoutMs = 50,
     [int]$IdleSec = 30,
     [switch]$Apply,
+    [string[]]$OnlyNames = @('Doubao.exe', 'WorkBuddy-app.exe'),
+    [string[]]$OnlyTypes = @('renderer', 'utility', 'gpu'),
     [switch]$DryRun,
     [switch]$WithGpu
 )
@@ -118,16 +120,16 @@ function Get-CpuDelta($procs, [int]$ms) {
     $before = @{}
     foreach ($p in $procs) {
         $o = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-        if ($o) { $before[$p.ProcessId] = $o.TotalProcessorTime.TotalSeconds }
+        if ($o) { $before[[int]$p.ProcessId] = $o.TotalProcessorTime.TotalSeconds }
     }
     Start-Sleep -Milliseconds $ms
     $delta = @{}
     foreach ($p in $procs) {
-        if (-not $before.ContainsKey($p.ProcessId)) { continue }
+        if (-not $before.ContainsKey([int]$p.ProcessId)) { continue }
         $o = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
         if ($o) {
             $now = $o.TotalProcessorTime.TotalSeconds
-            $delta[$p.ProcessId] = [math]::Round($now - $before[$p.ProcessId], 2)
+            $delta[[int]$p.ProcessId] = [math]::Round($now - $before[[int]$p.ProcessId], 2)
         }
     }
     return $delta
@@ -150,13 +152,15 @@ if ($fgPid -gt 0) {
         [void]$fgTree.Add($cur)
         $cur = [int]$byPid[$cur].ParentProcessId
     }
-    $children = @($snap | Where-Object { $fgTree.Contains([int]$_.ParentProcessId) })
-    foreach ($c in $children) { [void]$fgTree.Add([int]$c.ProcessId) }
+    $children = @($snap | Where-Object { [int]$_.ParentProcessId -eq [int]$fgPid })
+    # Electron 的壳窗口常归 main 所有，直属子进程就是全部对话；子进程多于 4 个时不展开，只护住自己与祖先
+    if ($children.Count -le 4) { foreach ($c in $children) { [void]$fgTree.Add([int]$c.ProcessId) } }
 }
 
 # Electron 客户端：命令行里有 --type= 或已知壳名
 $clientNames = @('Doubao.exe', 'WorkBuddy-app.exe', 'DoubaoVoice.exe')
 $electron = @($snap | Where-Object { $clientNames -contains $_.Name -or ($_.CommandLine -and $_.CommandLine -match '--type=') })
+if ($OnlyNames.Count -gt 0) { $electron = @($electron | Where-Object { $OnlyNames -contains $_.Name }) }
 
 # 活跃 renderer：3 秒 CPU 增量前 3
 $cpuDelta = Get-CpuDelta $snap 3000
@@ -175,7 +179,7 @@ foreach ($p in $compilers) { [void]$W.Add([int]$p.ProcessId) }
 # ---------- 2. 决策 ----------
 # W 外候选：Electron 客户端里不在 W 的（crashpad 不做实事，跳过）
 $candidates = @($electron | Where-Object {
-        (-not $W.Contains([int]$_.ProcessId)) -and ((Get-ElectronKind $_.CommandLine) -ne 'crashpad')
+        (-not $W.Contains([int]$_.ProcessId)) -and ((Get-ElectronKind $_.CommandLine) -in $OnlyTypes)
     })
 
 # 闲置判据：连续 IdleSec 秒内 CPU 增量 < 0.05 s。只有 C/D 组要看这一步（要 A/B 也看就加 -IdleSec）
@@ -183,7 +187,7 @@ $idle = @()
 if ($Group -in @('C', 'D') -or $DryRun) {
     if ($IdleSec -gt 3) {
         "等 $IdleSec 秒确认这些进程确实没在算…"
-        $idleDelta = Get-CpuDelta $candidates $IdleSec
+        $idleDelta = Get-CpuDelta $candidates ($IdleSec * 1000)
         $idle = @($candidates | Where-Object {
                 $d = if ($idleDelta.ContainsKey([int]$_.ProcessId)) { $idleDelta[[int]$_.ProcessId] } else { 0 }
                 $d -lt 0.05
@@ -307,6 +311,9 @@ $result = [ordered]@{
     apply_failed  = @($failed)
     restored      = $restored
     note          = 'A 组什么都不动；B 组需管理员写 Defender 排除（本脚本不写）；C/D 需 -Apply'
+    only_names    = @($OnlyNames)
+    only_types    = @($OnlyTypes)
+    targets       = @($applied | ForEach-Object { "{0}({1}) {2}" -f $_.name, $_.pid, $_.kind })
 }
 $result | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $out -Encoding UTF8
 

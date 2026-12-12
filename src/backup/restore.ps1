@@ -28,12 +28,12 @@ $oldFiles = @(
     @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 )
 $newFiles = @(
-    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 176640; sha = '58DD89458256D23B3515ECD8C1036AF016255079F5F0DCC212F306B4297B15CB' }
+    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 177152; sha = '72CBCF3E6D65DEDCAE6F8012089BCC57D103262BD46193596755C720F1722C5F' }
     @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '0E825F9682A6529767D285B33FDBEA2B18B99CE464A676AF0C160E3C54FAD024' }
     @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 46988; sha = 'CDCD82823572E82A7E1B14482311DF0D7365D7BD48F52DF25A59BA0B003D3B3D' }
     @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 33644; sha = '79FD2C2AB9BD78492425DEF8549709A682B79482E6FA4F91562F3C28C9173437' }
     @{ src = Join-Path $NewD 'NotchMonGuard.exe'; dst = Join-Path $Root 'NotchMonGuard.exe'; size = 44032; sha = '1412CECF72F4FEFFE99A8AB79AF69D4030B2D0808905E7A15E3BEAD361BD86AA' }
-    @{ src = Join-Path $NewD 'nm.exe';           dst = Join-Path $Root 'nm.exe';           size = 26112; sha = '7E1EA49F2E6207590671F03F5D835BA5AE89A75DC1BBE0E6CDCD27AD227434AE' }
+    @{ src = Join-Path $NewD 'nm.exe';           dst = Join-Path $Root 'nm.exe';           size = 26112; sha = '356EBE267C75DE92C386380646A31B7D32E475960177308B5B350A8E2FE14D65' }
 )
 
 function Show-Set($title, $list) {

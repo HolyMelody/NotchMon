@@ -821,8 +821,11 @@ static void Refresh(void)
     double pct = (g_memTotal > 0) ? (g_memUsed / g_memTotal * 100.0) : 0.0;
     swprintf_s(g_sMemPct, 8, L"%.0f%%", pct);
     swprintf_s(g_sMemSub, 24, L"/%.1fG free", freeG);
-    if (g_tValid) swprintf_s(g_sTemp, 16, L"%.0f\u00B0C", g_temp);
-    else          wcscpy_s(g_sTemp, 16, g_sensStale ? L"off" : L"--");
+    // 温度口径统一：有 HWiNFO 封装值就用它（0.5℃，和任务栏条/面板显示同一个数），
+    // 没接才退回 Sens 的 MSR 值 —— 同一条机器两种形态不该给出两个温度。
+    double tp = (g_tempPkg > 0.0) ? g_tempPkg : (g_tValid ? g_temp : 0.0);
+    if (tp > 0.0)  swprintf_s(g_sTemp, 16, L"%.0f\u00B0C", tp);
+    else           wcscpy_s(g_sTemp, 16, g_sensStale ? L"off" : L"--");
 
     double t0 = g_cpuEma / 100.0;
     double t1 = (g_memTotal > 0) ? (g_memUsed / g_memTotal) : 0.0;
@@ -942,24 +945,50 @@ static bool IsFullscreenForeground(void)
     return true;
 }
 
+static void TbShow(void);      // 定义在文件后半段，这里先声明（切换形态要用）
+static void TbHide(void);
+
+// 可见性唯一闸门：刘海条只有「形态=刘海 + 用户没手动藏 + 不在全屏」时才可见。
+// 以前 ToggleVisible、全屏自动恢复、第二实例“闪一下” 三处各自 ShowWindow(g_note)，
+// 谁都不看 g_showMode —— 任务栏形态下刘海条会被 auto show 反复拉出来（v5.7.8 修的就是这个）。
+static void NoteApply(void)
+{
+    if (!g_note) return;
+    bool want = (g_showMode == 0) && g_visible && !g_autoHidden;
+    bool shown = IsWindowVisible(g_note) ? true : false;
+    if (want)
+    {
+        if (!shown)
+        {
+            ShowWindow(g_note, SW_SHOWNOACTIVATE);
+            SetWindowPos(g_note, HWND_TOPMOST, g_posX, 0, g_w, g_h,
+                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            UiLog("note: show\n");
+        }
+    }
+    else if (shown)
+    {
+        ShowWindow(g_note, SW_HIDE);
+        UiLog("note: hide mode=%d want=%d auto=%d\n", g_showMode, (int)g_visible, (int)g_autoHidden);
+    }
+}
+
 static void ToggleVisible(void)
 {
     if (g_visible && !g_autoHidden)
     {
-        ShowWindow(g_note, SW_HIDE);
-        KillTimer(g_note, 1);
         g_visible = false;
+        if (g_showMode == 1) TbHide();          // 任务栏形态下，这个动作作用在任务栏那条上
     }
     else
     {
         g_visible = true;
         g_autoHidden = false;
-        ShowWindow(g_note, SW_SHOWNOACTIVATE);
-        SetWindowPos(g_note, HWND_TOPMOST, g_posX, 0, g_w, g_h,
-                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetTimer(g_note, 1, 1000, NULL);
-        Refresh();
+        if (g_showMode == 1) TbShow();
     }
+    NoteApply();
+    if (g_showMode == 0 && g_visible) Refresh();
+    UiLog("toggle visible -> %d (mode=%d)\n", (int)g_visible, g_showMode);
 }
 
 // ---------------- 托盘 ----------------
@@ -4834,9 +4863,10 @@ static void SetShowMode(int mode, bool save)
     g_showMode = mode;
     if (save && P_INI[0]) WritePrivateProfileStringW(L"ui", L"mode", mode == 1 ? L"taskbar" : (mode == 0 ? L"notch" : L"off"), P_INI);
     if (!g_note) return;
+    g_visible = true;            // 手切形态 = “我要看见它”，顺便把全屏自动藏的标记复位
+    g_autoHidden = false;
     if (mode == 1)
     {
-        ShowWindow(g_note, SW_HIDE);
         TbShow();
         SetTimer(g_tb, 11, 1000, NULL);
     }
@@ -4844,9 +4874,8 @@ static void SetShowMode(int mode, bool save)
     {
         KillTimer(g_tb ? g_tb : NULL, 11);
         TbHide();
-        if (mode == 0) { ShowWindow(g_note, SW_SHOWNOACTIVATE); SendMessageW(g_msg, WM_NULL, 0, 0); }
-        else ShowWindow(g_note, SW_HIDE);
     }
+    NoteApply();
     UiLog("show mode -> %d\n", mode);
 }
 
@@ -4966,25 +4995,29 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 }
             }
 
-            // 前台全屏就藏起来，退出全屏再回来（只在可见时判断）
-            bool fs = IsFullscreenForeground();
-            if (fs && g_visible && !g_autoHidden)
+            // 全屏自动隐藏只对刘海形态有意义：任务栏条长在任务栏里，全屏时自己就看不见了。
+            // 以前这里不判形态，任务栏模式下每次“全屏→退出”都会把刘海条重新 Show 出来。
+            if (g_showMode == 0)
             {
-                ShowWindow(h, SW_HIDE);
-                g_autoHidden = true;
-                UiLog("auto hide: fullscreen\n");
+                bool fs = IsFullscreenForeground();
+                if (fs && g_visible && !g_autoHidden)
+                {
+                    g_autoHidden = true;
+                    UiLog("auto hide: fullscreen\n");
+                    NoteApply();
+                }
+                else if (!fs && g_autoHidden)
+                {
+                    g_autoHidden = false;
+                    UiLog("auto show: fullscreen exit\n");
+                    NoteApply();
+                }
             }
-            else if (!fs && g_autoHidden)
-            {
-                g_autoHidden = false;
-                ShowWindow(h, SW_SHOWNOACTIVATE);
-                SetWindowPos(h, HWND_TOPMOST, g_posX, 0, g_w, g_h,
-                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                UiLog("auto show: fullscreen exit\n");
-            }
+            else if (g_autoHidden) g_autoHidden = false;
 
-            if (!g_autoHidden)
+            if (g_showMode == 0 && !g_autoHidden && g_visible)
             {
+                HwEnsure(); HwPoll();          // 刘海形态也得每秒读一次 HWiNFO，温度口径才跟任务栏条一致
                 Refresh();
                 static int n = 0;
                 if (++n % 10 == 0)               // 每 10 秒重申置顶，防止被别的置顶窗口压住
@@ -5152,6 +5185,19 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
             if (f) { fwprintf(f, L"second instance blocked, exiting\n"); fclose(f); }
             // 双击第二下不再是“毫无反应”：把已经在跑的那只条子提到最前并闪一下，
             // 让人一眼看出“它开着”，而不是以为程序坏了。
+            // 注意：闪光也要认形态 —— 任务栏形态下闪的是任务栏那条，别把刘海条拉出来。
+            if (CfgShowMode() != 0)
+            {
+                HWND tb = FindWindowW(CLS_TB, NULL);
+                if (tb)
+                {
+                    FLASHWINFO fi; ZeroMemory(&fi, sizeof(fi));
+                    fi.cbSize = sizeof(fi); fi.hwnd = tb;
+                    fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG; fi.uCount = 3;
+                    FlashWindowEx(&fi);
+                }
+                return 0;
+            }
             HWND bar = FindWindowW(CLS_NOTE, NULL);
             if (bar)
             {
@@ -5287,14 +5333,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     {
         int mode = CfgShowMode();
         if (mode != 0 && mode != 2) mode = 1;
-        if (mode == 1) { g_showMode = 1; ShowWindow(g_note, SW_HIDE); TbShow(); SetTimer(g_tb, 11, 1000, NULL); }
-        else if (mode == 0) { g_showMode = 0; TbHide(); }
-        else { g_showMode = 2; ShowWindow(g_note, SW_HIDE); TbHide(); }
+        g_showMode = mode;
+        g_visible = true;
+        g_autoHidden = false;
+        if (mode == 1) { TbShow(); SetTimer(g_tb, 11, 1000, NULL); }
+        else TbHide();
+        NoteApply();                    // 唯一闸门：任务栏/关形态下，刘海条这里就藏掉
         if (g_showMode == 1 && !IsWindowVisible(g_tb))
         {
             UiLog("taskbar: not visible, fallback to notch\n");
             g_showMode = 0;
-            ShowWindow(g_note, SW_SHOWNOACTIVATE);
+            NoteApply();
+            PushLayer();
         }
     }
     NmSnapPush();                  // 窗口建好就先推一份，外部工具不必等满 1 秒

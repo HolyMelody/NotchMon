@@ -28,3 +28,6 @@
 - 条窗挂进任务栏、合成点击这两条已验证不可行，见 `ENGINEERING.md` 第 5 节，不要重试。
 - 对外取数只有 `src\nm_status.h` 一个实现点。新增指标必须同时进 `NmStatus` 与格式化函数，否则只有界面自己知道、AI 拿不到。
 - 测新编译的二进制先改成正式文件名（`.exe.new` 会被 PowerShell 当文档拒绝执行，表现为“程序没输出”）。
+- 刘海条（`NotchMonBar`）的可见性只准走 `NoteApply()` 一道闸门。禁止在别处直接 `ShowWindow(g_note, …)` / `SetTimer(g_note, 1, …)`——历史上“任务栏条和刘海条同时出现”就是这么来的（`ENGINEERING.md` 第 7 节 v5.7.8）。
+- 探窗口按**类名**找：`NotchMonBar` / `NotchMonTaskBar` / `NotchMonPanel`。`NotchMon` 只是标题，`FindWindow` 找不到。
+- 覆盖 exe 前先确认 `Get-Process NotchMon` 为空（退出到镜像卸载有 3–5 s），否则 `Copy-Item` 报“被另一个进程占用”，那不是权限问题。

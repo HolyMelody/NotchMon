@@ -80,6 +80,8 @@ schtasks /run /tn NotchMonUI
 | 缺 ini 自愈 | 程序启动时检查根目录，缺失就写默认 7 个键，已有不覆盖 | 删 `NotchMon.ini` 重启 → 文件重建、界面仍贴任务栏 | 无 |
 | 状态取数口（对外只读） | 界面每秒把已算好的值写进 `Local\NotchMon_Status_v1`；`nm.exe`、`NotchMon.exe /status` 只读快照 | `nm status --json` 里 `source=snapshot`、`snapshot_age_ms<1000`、数字与条上一致 | 界面 WS +1.6 MB（共享段），CPU 不变；`nm status` 约 10 ms |
 | 两个入口一个口径 | 结构体与格式化函数只放 `src\nm_status.h`，`NotchMon.exe`（GUI）与 `nm.exe`（console）各自编译同一份 | 两个入口输出逐字比对 | 头文件里全是 static 函数，各自内联，没有导出依赖 |
+| 窗口可见性收成一道闸门 | `NoteApply()` 统一判 `g_showMode==0 && g_visible && !g_autoHidden`；启动、切形态、全屏自动藏/恢复、显示隐藏切换、第二实例提示全部走它 | 探针 `FindWindow("NotchMonBar")`+`IsWindowVisible`；合成无边框全屏进出两轮 | 一个函数、三个 bool，无新增线程与定时器 |
+| 合成全屏做回归 | PowerShell 建 `FormBorderStyle=None` + 手动 `Bounds=屏幕`（**不能用 `WindowState=Maximized`**，`IsZoomed` 会被判成“普通最大化”）+ `TopMost`，进出各 2 s | 修复前 `after note=VISIBLE`，修复后 `after note=hidden` | 零依赖，不装播放器、不进游戏 |
 
 ## 5. 不可行的路径（试过、死了、别再试）
 
@@ -98,6 +100,10 @@ schtasks /run /tn NotchMonUI
 | `$pid` 当变量名写进 ps1 | `Cannot overwrite variable PID` | `$pid` 是 PowerShell 只读自动变量 | 换名（如 `$ppid`） |
 | 外部工具自己现采 CPU/内存当“实时数” | 每次 0.7–1 s，且和条上不是一个口径（一个 700 ms 窗、一个 1 s 窗口 + EMA） | CPU 占用必须两次采样间隔才有意义；口径不同必然对不上 | 读界面写好的快照（第 4 节第一行） |
 | 按 `GetFileType` 分支用 `WriteConsoleW` 输出 | 控制台存在但 stdout 被接管（管道/重定向/宿主进程）时整段静默，文件 0 字节 | `WriteConsoleW` 只认真控制台句柄，管道上直接失败且不报错 | 一律写 UTF-8 字节；真控制台先临时切 `CP_UTF8` 再写回原 CP |
+| 可见性在各处自己 `ShowWindow(g_note,…)` | 任务是任务栏形态，顶部刘海条也冒出来，`ui.log` 里 `auto hide/auto show: fullscreen` 成对刷 | `g_note` 是否可见的说法分散在三处（全屏恢复、显示切换、第二实例闪一下），都不读 `g_showMode` | 收进 `NoteApply()` 单一闸门（第 4 节） |
+| 全屏判定对所有形态都跑 | 任务栏形态下每秒都做一次判定并“恢复”刘海条 | 任务栏条长在任务栏里，全屏时自己就看不见，这套逻辑只对刘海形态有意义 | 全屏判定只在 `g_showMode==0` 时执行 |
+| 用 `FindWindow("NotchMon")` 找刘海条 | 返回 0，误以为窗口没创建 | `NotchMon` 是窗口标题，类名是 `NotchMonBar` | 一律按类名找：`NotchMonBar` / `NotchMonTaskBar` / `NotchMonPanel` |
+| `Stop-Process` 后立刻 `Copy-Item` 覆盖 exe | `The process cannot access the file … being used by another process`，看着像没权限 | 进程被杀到镜像卸载之间有 3–5 s 间隔（提权进程更慢），不是权限问题 | 停进程后先 `Get-Process` 确认为空再拷；拷完再 `schtasks /run` |
 
 ## 6. 关键接口与数据
 
@@ -105,7 +111,7 @@ schtasks /run /tn NotchMonUI
 - **HWiNFO 共享内存**：`Global\HWiNFO_SENS_SM2`；头偏移 `sig@0 / offS@24 / szS@28 / nS@32 / offR@36 / szR@40 / nR@44`；读数区每条末尾 32 B 是 `Value/Min/Max/Avg` 四个 double，取第一个；字符串为 ANSI。
 - **配置** `NotchMon.ini`：`[ui] mode=taskbar|notch|off`、`bar=overlay|embed`（`embed` 已废）；`[guard] avail_mb / pages_in / standby_mb / cooldown_s`。
 - **日志**：`diag\ui.log`（每次启动清空）、`diag\guard.log`、`diag\guard_ack.log`、`diag\guard_request.flag`。
-- **窗口类名**：条 `NotchMonTaskBar`、面板 `NotchMonPanel`、消息窗 `NotchMonMsg`、刘海条 `NotchMon`。
+- **窗口类名**：条 `NotchMonTaskBar`、面板 `NotchMonPanel`、消息窗 `NotchMonMsg`、刘海条 `NotchMonBar`（**不是** `NotchMon`，那是标题）。
 - **计划任务**：`NotchMonUI`（界面，Highest）、`NotchMonSens`（传感器）、`NotchMonGuard`（守护）。
 - **状态快照**：`Local\NotchMon_Status_v1`，`sizeof(NmStatus)`，`magic='NMS1'/ver=1`；`tick` 是 `GetTickCount`，0 = 界面已退出；界面每秒覆盖一次，字段见 `src\nm_status.h`。
 - **取数口**：`nm.exe status [--json]`（console，推荐给 AI）；`NotchMon.exe /status [--json]`（GUI，先 `AttachConsole` 再退回 `CONOUT$`）。输出字段唯一实现点是 `src\nm_status.h`。
@@ -124,7 +130,8 @@ schtasks /run /tn NotchMonUI
 | 卸载后残留 | **未验证（本轮改动后）** | 需要跑一次卸载 | 装到临时目录 → 卸载 → 查目录、任务、注册表、ini 是否清空 |
 | 安装器注册任务 | 已验证（历史多次） | 安装器本身是提权的 | `/extractonly <dir>` 只摊文件；完整安装需 UAC |
 | 副屏行为 | 按设计不做 | 默认只主屏 | 不验 |
-| 真 HWiNFO 接上 | **未验证（对方未开 Shared Memory）** | 由使用者手勾，工具侧不改配置 | 勾选后看 `ui.log` 的 `hwinfo: 共享内存接上` |
+| 真 HWiNFO 接上 | **未验证（HWiNFO64 当前没在运行，`Global\HWiNFO_SENS_SM2` 打不开）** | 使用者手勾 Shared Memory 后必须让 HWiNFO 保持运行（管理员）；免费版 12 小时后会自动关掉，需重启 HWiNFO | 先 `OpenFileMapping` 探 `Global\HWiNFO_SENS_SM2`，有再跑 `nm status --json` 看 `temp_source=hwinfo`、`cores_c` 出数组 |
+| 真实全屏程序（视频/F11/游戏）进出 | 未验证（只用合成无边框窗验过） | 合成窗覆盖“无边框铺满”这一路，独占全屏（`QUNS_RUNNING_D3D_FULL_SCREEN`）未实测 | 放一部全屏视频/进一次游戏，退出后看刘海形态能恢复、任务栏形态不冒刘海条 |
 | 非提权会话读快照 | 已验证本机（`nm status` 在普通 pwsh 里读出提权进程的快照） | — | 换一个普通用户账户再跑一次 |
 | 界面退出瞬间的快照窗口 | 已验证（`tick=0` 后立即走 `self`） | — | 停进程后 1 秒内跑 `nm status`，应显示 `source=self` |
 | 32 位调用方读快照 | **未验证** | 本机只有 64 位；结构体含 `uint64/double`，32 位下对齐可能不同 | 若真要在 32 位工具里读，改成按字段名逐项读，别整块 memcpy |
@@ -218,6 +225,26 @@ schtasks /run /tn NotchMonUI
 - **回滚**：`git revert` 本提交即可（`nm.exe`、`nm_status.h` 为新增文件；`NotchMon.exe` 的 `/status` 分支与快照写入可整体摘除，不影响条上显示）。
 - **本版产物指纹**：`NotchMon.exe` 176,640 B `58DD8945…297B15CB`；`nm.exe` 26,112 B `7E1EA49F…227434AE`；`NotchMonGuard.exe` / `NotchMonSens.exe` / `Optimize.ps1` / `IdleScan.ps1` 与 v5.7.6 同指纹；`dist\NotchMon-5.7.7-setup.exe` 484,352 B `7E690061…3749D30F`；`dist\NotchMon-5.7.7-portable.zip` 194,475 B `DD6E126E…579B48F5`。
 - **出包校验法**：`LoadLibraryExW(setup, 0, LOAD_LIBRARY_AS_DATAFILE)` + `FindResourceW(id, RT_RCDATA)` 逐个 ID 查在不在、`SizeofResource` 对不对得上源文件——不用提权、不用真装。实测 101–110 全在，110 = 26,112 B（`nm.exe`）。
+
+### 2026-12-12 · v5.7.8 · 两种形态同时出现 → 可见性收成一道闸门
+
+- **目标**：修掉“显示位置选任务栏，顶部刘海条也一起冒出来”的双条现象；顺手统一两种形态的温度口径。
+- **现象与根因**：刘海条是否可见，有三个地方各判各的、都不读 `g_showMode`：①全屏自动隐藏的恢复分支无条件 `ShowWindow(g_note)`；②显示/隐藏切换（热键/托盘）直接 `ShowWindow` + 重开定时器；③第二实例“闪一下”只找刘海条。任务栏形态下前台进出过一次无边框全屏，①就把刘海条拉回来了，`ui.log` 里成对的 `auto hide/auto show: fullscreen` 就是复活记录。
+- **决定与取舍**：
+  1. **只加一个闸门，不逐处打补丁**。`NoteApply()`：`g_showMode==0 && g_visible && !g_autoHidden` 才显示，启动/切形态/自动藏与恢复/显示切换/第二实例全走它。三个 bool 是原有状态，没有新增线程、定时器或内存。
+  2. **全屏判定只在刘海形态下跑**。任务栏条长在任务栏里，全屏时自己就看不见，那套逻辑对它无意义；这样任务栏形态每秒少一次 `GetForegroundWindow`+`SHQueryUserNotificationState`。
+  3. **`ToggleVisible` 不再 `KillTimer`**。原来隐藏时把每秒定时器关掉，连带快照也停；改成定时器常驻（它同时驱动快照、卡片、空闲采样），隐藏只影响可见性。代价：隐藏期间仍有每秒一拍，实测 CPU 仍 0.01%。
+  4. **刘海样式也吃封装温度**。以前刘海用 Sens 的 MSR 值、任务栏用 HWiNFO 封装值，同一台机器两个数；改成封装优先、Sens 兜底，并在刘海形态补一次每秒 `HwPoll`。
+  5. **第二实例改闪任务栏条**。任务栏形态下按第二下，闪的是用户实际在看的那个条，不再把刘海条拽出来。
+- **新踩的坑**：
+  1. 用 `FindWindow("NotchMon")` 探窗口，返回 0，误判成“窗口没创建”。`NotchMon` 是标题，类名是 `NotchMonBar`（第 5 节已记）。
+  2. 合成全屏第一版用 `Form.WindowState=Maximized`，`IsZoomed` 为真，被判成“普通最大化窗口”，全屏分支根本不触发；改成 `FormBorderStyle=None` + 手动 `Bounds=屏幕`，才走到真判据。
+  3. `Stop-Process` 后立刻 `Copy-Item` 覆盖 exe，报 `being used by another process`，看着像权限；实际是进程退出后镜像卸载有 3–5 s。先确认 `Get-Process` 为空再拷。
+  4. 非提权会话里 `Stop-Process` 对提权进程可能“报成功但进程还在”；以 `Get-Process` 结果为准，不以命令返回码为准。
+- **验证**：类名探针 + 合成全屏两轮。修复前（5.7.7，任务栏形态）`before VISIBLE / during VISIBLE / after VISIBLE`；修复后 `before hidden / during hidden / after hidden`（两轮一致）；刘海形态 `before VISIBLE / during hidden / after VISIBLE`（自动隐藏仍有效）；任务栏形态启动只有一行 `note: hide mode=1 want=1 auto=0`，之后无 `auto show`；截屏只剩任务栏一条 `CPU 100% · 内存 85% · 47℃ · 可用 2.3G`；`nm status --json` → `version=5.7.8 / source=snapshot / ui_running=true / show=taskbar`；开销 `WS 17.3 MB / 私有 10.0 MB / 6 线程 / 0.01%`。
+- **回滚**：`git revert` 本提交；`restore.ps1 -To old` 回到 2026-12-10 四行竖排版，`-To new` 回本套。
+- **本版产物指纹**：`NotchMon.exe` 177,152 B `72CBCF3E…F1722C5F`；`nm.exe` 26,112 B `356EBE26…2FE14D65`；`NotchMonGuard.exe` / `NotchMonSens.exe` / `Optimize.ps1` / `IdleScan.ps1` / `hwsm-selftest.exe` 与 v5.7.6 同指纹；`dist\NotchMon-5.7.8-setup.exe` 484,864 B `4600129C…E0C82774`；`dist\NotchMon-5.7.8-portable.zip` 194,792 B `2780787B…3AE2392518`。
+- **HWiNFO 现状**：本机 HWiNFO64 未运行，`Global\HWiNFO_SENS_SM2` 与 `Local\` 都打不开，`temp_source` 仍是 `sens`；勾选 Shared Memory 后**必须让 HWiNFO 保持运行**，免费版 12 小时会自动关。
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

@@ -412,3 +412,38 @@ nm_status.h       —        单一结构/格式化源（两个入口各自编�
 包体积与 sha256 见 ENGINEERING 第 7 节 v5.7.7（README 在包内，写包自身的哈希会自指）
 ```
 
+## v5.7.8（2026-12-12）两种形态同时出现：可见性收成一道闸门
+
+**现象。** 显示位置选“任务栏”，任务栏条在右边，顶部刘海条也一起冒出来，两条各说各的温度。
+
+**根因。** 刘海条该不该显示，散落在三个地方各判各的，谁都不看当前形态：
+
+1. 全屏自动隐藏的恢复分支——前台全屏时藏起刘海条，退出全屏就无条件 `ShowWindow` 回来，不管现在是任务栏形态；
+2. 显示/隐藏切换（热键与托盘菜单）——直接 `ShowWindow` + 重开定时器；
+3. 第二实例“闪一下提示已在运行”——同样只找刘海条来闪。
+
+所以任务栏形态下只要前台进出过一次无边框全屏（视频、F11、播放器），刘海条就被第 1 条重新拉出来；`ui.log` 里成对的 `auto hide: fullscreen` / `auto show: fullscreen exit` 就是它在反复复活。
+
+**修法。** 加一个唯一闸门 `NoteApply()`：`g_showMode==0 && g_visible && !g_autoHidden` 才允许刘海条可见，否则一律隐藏。上面三处（连带启动、切形态）全部改走它；全屏判定本身也只在刘海形态下跑——任务栏条长在任务栏里，全屏时自己就看不见，不需要那套逻辑。同时把切换形态时的 `g_visible`/`g_autoHidden` 复位，第二实例在任务栏形态下改闪任务栏条。顺手统一温度口径：刘海条有 HWiNFO 封装值也用它（0.5℃），不再和任务栏条各显示一个数。
+
+**验证（同一台机器，同一套探针）。** 用 `FindWindow("NotchMonBar")` + `IsWindowVisible` 读状态，再拿无边框铺满显示器、非“最大化”的窗口模拟全屏进出：
+
+```
+修复前（5.7.7，任务栏形态）   before note=VISIBLE   during note=VISIBLE   after note=VISIBLE
+修复后（5.7.8，任务栏形态）   before note=hidden    during note=hidden    after note=hidden   （连续两轮）
+修复后（5.7.8，刘海形态）     before VISIBLE        during hidden         after VISIBLE       （自动隐藏仍有效）
+```
+
+日志侧同样对得上：任务栏形态启动只有一行 `note: hide mode=1 want=1 auto=0`，之后不再出现 `auto show`。
+
+**代价。** 界面进程工作集 17.3 MB、私有 10.0 MB、6 线程，CPU 仍 0.01%；刘海形态隐藏期间不再跑 `Refresh()` 与全屏判定，反而更省。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   177,152 B  72CBCF3E...F1722C5F
+nm.exe          26,112 B  356EBE26...2FE14D65
+包 NotchMon-5.7.8-setup.exe     484,864 B  4600129C...E0C82774
+包 NotchMon-5.7.8-portable.zip  194,792 B  2780787B...3AE2392518
+```
+

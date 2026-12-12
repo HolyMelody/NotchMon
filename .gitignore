@@ -31,3 +31,8 @@ optimize_progress.txt
 dist/payload/
 dist/portable/
 
+
+# 编译/调试临时产物，不入库
+*.exe.new
+*.ini.bak
+dist/installer_res.o

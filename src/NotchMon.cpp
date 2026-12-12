@@ -3780,6 +3780,64 @@ static int PanelSetRule(int idx, int on)
     return g_ruleOn[idx] ? 1 : 0;
 }
 
+// 面板「一键优化」：走的还是旧面板那条路——计划任务装了就用 schtasks /run（Highest，不弹 UAC），
+// 没装就直跑脚本并带 -NoElevate（需要管理员的步骤只记一笔跳过）。进度不编，脚本自己写 optimize_progress.txt。
+static bool OptBusyByProgress(void)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(PROGRESS_TXT, GetFileExInfoStandard, &fa)) return false;
+    FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER a, b;
+    a.LowPart = fa.ftLastWriteTime.dwLowDateTime; a.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    b.LowPart = nowFt.dwLowDateTime;              b.HighPart = nowFt.dwHighDateTime;
+    // 脚本一轮的预算是 300 s（见 Optimize.ps1 的 BudgetSec），收尾时会删掉进度文件；
+    // 因此「文件在且没超过预算」就等于这一轮还在跑，不按「多久没更新」判——静观 90 s 只写一次。
+    return (b.QuadPart - a.QuadPart) / 10000000ULL < 330;
+}
+
+static int PanelOptRun(void)
+{
+    if (g_proc || OptBusyByProgress()) return 0;            // 上一轮还在跑：不叠第二次
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+
+    wchar_t tcmd[160];
+    wsprintfW(tcmd, L"schtasks.exe /run /tn NotchMonOptimize");
+    if (CreateProcessW(NULL, tcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_root, &si, &pi))
+    {
+        WaitForSingleObject(pi.hProcess, 5000);
+        DWORD rc = 1;
+        GetExitCodeProcess(pi.hProcess, &rc);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        if (rc == 0)
+        {
+            GuardLog(L"动作 | 一键优化（面板点击，已投递计划任务 NotchMonOptimize）");
+            return 1;
+        }
+        GuardLog(L"动作 | 计划任务不存在 rc=%lu，改直跑脚本", (unsigned long)rc);
+    }
+
+    wchar_t ps1[520];
+    swprintf_s(ps1, 520, L"%s\\Optimize.ps1", g_root);
+    if (GetFileAttributesW(ps1) == INVALID_FILE_ATTRIBUTES)
+    {
+        GuardLog(L"动作 | 一键优化失败：找不到 Optimize.ps1");
+        return 0;
+    }
+    wchar_t cmd[700];
+    swprintf_s(cmd, 700, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe -NoElevate", ps1);
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_root, &si, &pi))
+    {
+        GuardLog(L"动作 | 一键优化失败：起不来 powershell");
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
+    GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
+    return 1;
+}
+
 static void PdhInit(void)
 {
     if (g_pdhInited) return;
@@ -4602,9 +4660,41 @@ static void Panel2Pull(NmPanelInput* in)
         else if (now - g_guardLast < g_cfgCooldown) left = (int)((g_cfgCooldown - (now - g_guardLast)) / 1000);
     }
     in->cooldownLeftSec = left;
-    in->optimizing = 0;                       // 真实优化进度未接（P2 接 Optimize.ps1 后才有）
+    // 动作态：脚本每换一步就重写 optimize_progress.txt（prog|阶段|总秒|起于 unix 秒），
+    // 进度条只用这份数据算；读不到就是没在跑，不拿定时器假装进度。
+    static wchar_t progBuf[96] = { 0 };
+    in->optimizing = 0;
     in->progPct = 0;
     in->progText = NULL;
+    {
+        wchar_t label[128] = { 0 };
+        int total = 0, age = 0;
+        long long rem = 0;
+        // 一个阶段可能停很久（静观 90 秒只写一次），所以不以「文件多久没更新」判死：
+        // 只要文件在、能解析、且年龄不超过总预算 + 60 秒，就算这一轮在跑；脚本收尾会自己删掉它。
+        bool live = CardProgress(label, 128, &total, &rem, &age);
+        if (live && total > 0 && age > total + 60) live = false;
+        if (g_proc || live)
+        {
+            int pct = 0;
+            if (total > 0)
+            {
+                int used = total - (int)rem;
+                if (used < 0) used = 0;
+                pct = used * 100 / total;
+            }
+            if (pct < 5) pct = 5;
+            if (pct > 99) pct = 99;
+            in->optimizing = 1;
+            in->progPct = pct;
+            const wchar_t* lb = label[0] ? label : L"启动中";
+            if (rem > 0) swprintf_s(progBuf, 96, L"%ls · 剩 %d s", lb, (int)rem);
+            else         swprintf_s(progBuf, 96, L"%ls · 收尾", lb);
+            in->progText = progBuf;
+        }
+    }
+    in->actionLive = 1;
+    in->onOpt = PanelOptRun;
     in->guardOn = g_guardOn ? 1 : 0;
     in->guardActive = (g_thrashHits > 0) ? 1 : 0;
     in->zeroProc = 0;

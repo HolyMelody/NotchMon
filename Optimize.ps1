@@ -913,7 +913,8 @@ Remove-Item -LiteralPath (Join-Path $Root 'diag\optimize.lock') -Force -ErrorAct
 
 if (-not $cardShown) {
     $wsh2 = New-Object -ComObject WScript.Shell
-    # 卡片没出来才兜底：这个框不再自动消失（15 秒闪一下就走，等于没给结果）
-    [void]$wsh2.Popup($msg, 0, '一键优化汇总', 64)
+    # 卡片没出来才兜底。8 秒自动关：早先设成 0（永不关）会把计划任务卡在 Running，
+    # 之后每次 /run 都被系统忽略，界面点一下毫无反应。8 秒够看清结论，又不堵通道。
+    [void]$wsh2.Popup($msg, 8, '一键优化汇总', 64)
 }
 exit 0

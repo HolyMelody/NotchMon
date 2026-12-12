@@ -386,6 +386,15 @@ schtasks /run /tn NotchMonUI
 - **行数**：`nm_panel.cpp` 2,632 → 2,645（单列上限 2,650，只剩 5 行）；主 `.cpp` 5,757 → 5,837（预算 5,550，超 287 行，全部是旧面板 `PanPaintReal/PanPaint/PanProc` 约 300 行的存量，P2 未删）。
 - **回滚**：`git revert` 本提交；ini 里若已生成 `[rules]` 段，删掉该段即回到默认全开。
 
+### 2026-12-13 · v5.8.2-dev · 两态面板接入（ADR-7，P2b：一键优化接真入口，进度来自脚本）
+
+- **目标**：面板右上那颗「一键优化」不再只闪一下——按下去真投递提权任务（`NotchMonOptimize`），进度条只认脚本自己写的 `optimize_progress.txt`（`prog|阶段|总秒|起于 unix 秒`），不拿定时器凑数；脚本一收尾就回到常态。
+- **文件**：`src\NotchMon.cpp`（`PanelOptRun()`：先 `schtasks /run /tn NotchMonOptimize`，任务没装或 rc≠0 才直跑 `Optimize.ps1 -Safe -NoElevate`，与旧面板同一条路；`OptBusyByProgress()` 挡重复点；`Panel2Pull()` 里 `actionLive=1`、`onOpt=PanelOptRun`，进度按 `CardProgress()` + `progPct=已用/总秒` 装填）、`src\nm_panel.h`（`actionLive` + `onOpt`）、`src\nm_panel.cpp`（`ClickItem` 走 `onOpt`；`ActDisabled` 的禁用文案改用 `s.progText`，不再写死「剩 4 s」；简版按钮副行按 `actionLive` 换文案；页脚 live 时写真实阶段与「参数在生效」，不再印假时间戳）。
+- **脚本侧一个真缺陷**：`Optimize.ps1` 兜底 `WScript.Shell.Popup($msg, 0, ...)` 是「永不关」的模态框。计划任务里没有界面时它会一直挂着，任务状态卡在 Running，之后每次 `/run` 都被系统忽略——表现就是「点了没反应」。改成 **8 秒自动关**（结论仍看得清，通道不再堵）。新面板还不写 `optimize_result.ack`、也还没有结果卡（P3 才做），所以这条兜底路径现在每次都会走。
+- **验证**（144 DPI，真机，根目录跑 `NotchMon_p2b.exe --panel2`）：点「一键优化」→ `diag\guard.log` 落 `动作 | 一键优化（面板点击，已投递计划任务 NotchMonOptimize）`；面板变「优化中」，按钮副行与页脚都写 `准备中 · 剩 11x s`（数字随脚本阶段走：准备中 → 静观中 → 收工作集 → 复核中）；脚本 `===== 结束 =====` 后进度文件被删，面板回到 `一键优化 · 1.3 s`，页脚回 `配置 | 参数在生效…`。待机从 `2.4 GB` 掉到 `325 MB`——提权清待机是真跑了的旁证。任务在结束约 11 秒后回 `Ready`（8 秒框 + 收尾）。
+- **坑**：① 任务已被上一轮弹框卡成 Running 时，`schtasks /run` 返回 0 却什么也不做，日志只有一行投递成功；先 `schtasks /end` 再点。② `optimize_progress.txt` 只在换阶段时写，静观一次能停 90 秒，所以判「在跑」不能看「文件多久没更新」，要看「文件在、年龄 < 总预算 + 60 s」；脚本收尾会删文件，这才是结束信号。③ 验证副本若放在 `diag\` 并改名（如 `NotchMon_p2b.exe`），脚本的 `Get-Process -Name NotchMon` 认不到界面，必然走兜底弹框；要有意义地验这条链，副本必须放仓库根且叫 `NotchMon*.exe`。
+- **行数**：`nm_panel.cpp` 2,645 → 2,649（上限 2,650，压行后只剩 1 行）；主 `.cpp` 5,837 → 5,927（预算 5,550，超 377，仍是旧面板存量，删旧面板时一并回落）。
+- **回滚**：`git revert` 本提交；`Optimize.ps1` 的弹框秒数改回 0 即恢复旧行为（不建议）；`src\backup\new\Optimize.ps1` 与 `restore.ps1` 指纹同步在同一提交里。
 
 ## 8. 下一个 AI 的开工顺序
 

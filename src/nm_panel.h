@@ -75,6 +75,10 @@ struct NmPanelInput
     int      switchesLive;          // 1=开关已接到真实路径（P2 前恒 0）
     int      swOn[7];               // 7 行规则的真实开关位：1/0；-1 = 这一行还没接线
     int    (*onSwitch)(int idx, int on);   // 点开关 → 主程序落 ini 并改判据；返回新状态
+
+    // 动作面：真跑起来才算 actionLive；nil / 0 时按钮只闪一下，不摆假进度
+    int      actionLive;            // 1=动作按钮已接真实入口（P2b）
+    int    (*onOpt)(void);          // 一键优化；返回 1=已启动 / 0=没起来（上一轮在跑、任务起不来）
 };
 
 typedef void (*NmPanelPullFn)(NmPanelInput* in);

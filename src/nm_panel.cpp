@@ -522,10 +522,7 @@ static void BuildLive()
     NmPanelInput& in = g_in;
     g_swLive = (in.switchesLive != 0);
     // 逐行照实装：swOn[i] < 0 表示这一行还没接线，面板照旧画"未接线"，不给假开关
-    for (int i = 0; i < 7; ++i) {
-        g_swOk[i] = (in.swOn[i] >= 0);
-        if (g_swLive && g_swOk[i]) g_sw[i] = (in.swOn[i] != 0);
-    }
+    for (int i = 0; i < 7; ++i) { g_swOk[i] = (in.swOn[i] >= 0); if (g_swLive && g_swOk[i]) g_sw[i] = (in.swOn[i] != 0); }
 
     Scen s;
     s.iniFallback = in.iniFallback != 0;
@@ -848,7 +845,9 @@ static void DrawSimple(HDC dc, int W, int H)
         RoundL(dc, bx, by, SZ::S_BIG_W, SZ::S_BIG_H, SZ::RAD_BIG,
                StateFill(ID_BIG, CL::ACC), StateFill(ID_BIG, Adj(CL::ACC, 1.10)));
         TxtL(dc, L"一键优化", bx, by + 6, SZ::S_BIG_W, 26, FS::BIG, true, CL::INK, DT_CENTER);
-        TxtL(dc, g_pull ? L"秒级 · 按钮未接线（P2）" : L"秒级 · 上次 1.3 秒", bx, by + 34, SZ::S_BIG_W, 18, FS::BIGSUB, false,
+        const wchar_t* sub = L"秒级 · 上次 1.3 秒";
+        if (g_pull) sub = g_in.actionLive ? L"秒级 · 按一下真跑，进度看脚本" : L"秒级 · 按钮未接线";
+        TxtL(dc, sub, bx, by + 34, SZ::S_BIG_W, 18, FS::BIGSUB, false,
              Blend(CL::INK, CL::ACC, 0.62), DT_CENTER);
         AddHit(ID_BIG, bx, by, SZ::S_BIG_W, SZ::S_BIG_H);
     }
@@ -1517,8 +1516,8 @@ static void DrawRules(HDC dc, int x, int y, int w, int h)
 static bool ActDisabled(int idx, std::wstring* reason)
 {
     const Scen& s = g_scen;
-    if (idx == 0 && s.optimizing) { *reason = L"优化进行中 · 剩 4 s"; return true; }
-    if (idx == 1 && s.guardActive) { *reason = L"队列 73，护栏生效中"; return true; }
+    if (idx == 0 && s.optimizing) { *reason = s.progText.empty() ? std::wstring(L"优化进行中") : s.progText; return true; }
+    if (idx == 1 && s.guardActive) { *reason = std::wstring(L"队列 ") + Num(s.queue) + L"，护栏生效中"; return true; }
     if (idx == 4 && g_state == ST_ZERO) { *reason = L"没有可撤销动作"; return true; }
     reason->clear();
     return false;
@@ -1722,10 +1721,10 @@ static void DrawBottom(HDC dc, int x, int y, int w, int h)
     std::wstring log;
     if (s.stale) log = L"42 s 无新快照 · 只读快照，不再写盘";
     else if (s.iniFallback) log = L"配置 | NotchMon.ini 回落 | 6 项 | 缺 params.json";
-    else if (s.optimizing) log = L"动作 | 一键优化 | 收页 3/5 | 队列 73 护栏生效，只做可逆动作";
+    else if (s.optimizing) log = g_pull ? (L"动作 | 一键优化 | " + s.progText) : L"动作 | 一键优化 | 收页 3/5 | 队列 73 护栏生效，只做可逆动作";
     else if (s.failProc) log = L"动作 | OpenProcess(Code.exe)=5 拒绝 | 标 un-touchable，不重试";
     else if (s.zeroProc) log = L"动作 | 零候选 | 都在动或都在白名单";
-    else log = L"12:31:02 配置 | params.json | 可用<647M 且 硬缺页>2000/s 连续 3 拍，待机>1293M，冷却 240 秒";
+    else log = g_pull ? L"配置 | 参数在生效（左栏「阈值来源」写明来自哪一份）" : L"12:31:02 配置 | params.json | 可用<647M 且 硬缺页>2000/s 连续 3 拍，待机>1293M，冷却 240 秒";
     TxtL(dc, log.c_str(), x + 112, y, w - 112 - 340, h, FS::CELL3, false, CL::TXT2, DT_LEFT);
 
     int rx = x + w;
@@ -2073,7 +2072,12 @@ static void ClickItem(int id)
         return;
     }
     if (id == ID_BIG || id == ID_ACT) {
-        if (g_pull) { Flash(id); return; }      // 接入版：真实优化入口在 P2 接 Optimize.ps1，不伪造进度条
+        if (g_pull) {
+            // 接入版：只有主程序把真实入口交进来才动手；起不来就什么都不做，不伪造进度条
+            if (g_in.actionLive && g_in.onOpt) { if (g_in.onOpt()) Flash(id); return; }
+            Flash(id);
+            return;
+        }
         if (g_state == ST_OPTIMIZING) return;   // 优化中禁止再点
         SetState(ST_OPTIMIZING);
         g_prog = 55;

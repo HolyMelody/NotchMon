@@ -1,4 +1,4 @@
-﻿# 一条命令出两个产物：
+# 一条命令出两个产物：
 #   dist\NotchMon-5.7.0-setup.exe        薄安装包（内嵌 exe+脚本，装任务/快捷方式/卸载项）
 #   dist\NotchMon-5.7.0-portable.zip     绿色版（解压即用，双击 setup-ui.bat 装任务）
 #
@@ -6,7 +6,7 @@
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Ver  = '5.7.3'
+$Ver  = '5.7.4'
 $Dist = Join-Path $Root 'dist'
 $Pl   = Join-Path $Dist 'payload'
 
@@ -47,7 +47,7 @@ New-Item -ItemType Directory -Path (Join-Path $st 'tools') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $st 'diag')  -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $st 'bin')   -Force | Out-Null
 
-foreach ($f in 'NotchMon.exe','NotchMonSens.exe','NotchMonGuard.exe','Optimize.ps1','IdleScan.ps1','README.md','setup-optimize-task.ps1','setup-ui.bat','uninstall.ps1','idle-test.ps1') {
+foreach ($f in 'NotchMon.exe','NotchMonSens.exe','NotchMonGuard.exe','Optimize.ps1','IdleScan.ps1','README.md','setup-optimize-task.ps1','setup-ui.bat','uninstall.ps1','idle-test.ps1','NotchMon.ini') {
     $src = Join-Path $Root $f
     if (Test-Path -LiteralPath $src) { Copy-Item $src (Join-Path $st $f) -Force }
 }
@@ -63,6 +63,9 @@ Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 & 'C:\Program Files\7-Zip\7z.exe' a -tzip -mx=9 $zip (Join-Path $Dist 'portable\*') | Out-Null
 if ($LASTEXITCODE -ne 0) { throw '7z 打包失败' }
 
+# 只出一套：真嵌任务栏（bar=embed）实测在 Win10 上不渲染，已并入贴窗方案（详见 README v5.7.4）
+
 Get-Item $setup, $zip | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
-"sha256 setup : " + (Get-FileHash $setup -Algorithm SHA256).Hash
-"sha256 zip   : " + (Get-FileHash $zip   -Algorithm SHA256).Hash
+"sha256 setup  : " + (Get-FileHash $setup -Algorithm SHA256).Hash
+"sha256 zip    : " + (Get-FileHash $zip   -Algorithm SHA256).Hash
+

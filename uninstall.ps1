@@ -55,6 +55,18 @@ if ($LASTEXITCODE -eq 0) {
     }
 } else { Step '计划任务本来就不存在' }
 
+# 2a) 计划任务（守护清理 NotchMonPurge：之前卸载漏删，留在这里会继续跑提权清理）
+$t = & schtasks.exe /query /tn 'NotchMonPurge' /fo LIST 2>&1
+if ($LASTEXITCODE -eq 0) {
+    if ($DryRun) { Would '删除计划任务 NotchMonPurge' }
+    else {
+        & schtasks.exe /end    /tn 'NotchMonPurge' 2>&1 | Out-Null
+        & schtasks.exe /delete /tn 'NotchMonPurge' /f 2>&1 | Out-Null
+        $t2 = & schtasks.exe /query /tn 'NotchMonPurge' /fo LIST 2>&1
+        Step ('守护任务已删除: ' + ($LASTEXITCODE -ne 0))
+    }
+} else { Step '守护任务本来就不存在' }
+
 # 2b) 计划任务（免 UAC 的一键优化；删它不需要管理员，它只是自己用户的普通任务）
 $t = & schtasks.exe /query /tn $TaskOpt /fo LIST 2>&1
 if ($LASTEXITCODE -eq 0) {

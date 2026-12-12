@@ -62,6 +62,15 @@ struct SensData
 #define ID_M_SENSON 1008       // 启动传感器
 #define ID_M_SENSOFF 1009      // 停止传感器
 #define ID_M_PANEL 1010        // 管理页
+#define ID_M_TB_TASKBAR 1011   // 显示位置：任务栏
+#define ID_M_TB_NOTCH   1012   // 显示位置：刘海条
+#define ID_M_TB_OFF     1013   // 显示位置：都不显示
+
+static int  g_showMode = -1;   // -1=还没定 0=刘海条 1=任务栏 2=都不显示
+static void SetShowMode(int mode, bool save);
+#define ID_M_TB_TASKBAR 1011   // 显示位置：任务栏
+#define ID_M_TB_NOTCH   1012   // 显示位置：刘海条
+#define ID_M_TB_OFF     1013   // 显示位置：都不显示
 
 #define BASE_DPI 144          // 设计基线：150% 缩放。所有 BASE_* 都是这个 DPI 下的像素
 #define MAX_W 1400            // 缓冲区上限（覆盖到 300% 缩放）
@@ -178,7 +187,7 @@ static inline int PX(int base) { return MulDiv(base, g_dpi, BASE_DPI); }
 // 安装包会把程序放到 Program Files，绿色版可能被解压到任何盘，所以不能再写死 D:\Wu\NotchMon。
 static wchar_t g_root[260] = L"D:\\Wu\\NotchMon";
 static wchar_t P_UI_LOG[520], P_IDLE_HIST[520], P_RESULT[520], P_ACK[520];
-static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_DIAG[520], P_GUARD[520];
+static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_DIAG[520], P_GUARD[520], P_INI[520];
 
 static void PathUnder(wchar_t* dst, size_t cap, const wchar_t* rel)
 {
@@ -202,6 +211,7 @@ static void InitPaths(void)
     PathUnder(P_OPT_LOG,   520, L"optimize.log");
     PathUnder(P_OPT_PS1,   520, L"Optimize.ps1");
     PathUnder(P_GUARD,     520, L"diag\\guard.log");
+    PathUnder(P_INI,       520, L"NotchMon.ini");
     CreateDirectoryW(P_DIAG, NULL);       // 被拷到新目录时 diag 还不存在，先建出来
 }
 
@@ -1260,6 +1270,14 @@ static void ShowTrayMenu(void)
     AppendMenuW(mu, MF_STRING, ID_M_POL,  L"放行名单…");
     AppendMenuW(mu, MF_STRING, ID_M_PANEL, L"管理页…");
     AppendMenuW(mu, MF_STRING, ID_M_STATUS, L"状态一览…");
+    {
+        // 显示位置：刘海条 / 任务栏 / 都不显示（同一时刻只留一个，避免两张皮）
+        HMENU sm = CreatePopupMenu();
+        AppendMenuW(sm, MF_STRING | (g_showMode == 1 ? MF_CHECKED : 0), ID_M_TB_TASKBAR, L"任务栏（两段数字）");
+        AppendMenuW(sm, MF_STRING | (g_showMode == 0 ? MF_CHECKED : 0), ID_M_TB_NOTCH,   L"顶部刘海条");
+        AppendMenuW(sm, MF_STRING | (g_showMode == 2 ? MF_CHECKED : 0), ID_M_TB_OFF,     L"都不显示");
+        AppendMenuW(mu, MF_POPUP, (UINT_PTR)sm, L"显示位置");
+    }
     AppendMenuW(mu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mu, MF_STRING, ID_M_SENSON,  L"启动传感器");
     AppendMenuW(mu, MF_STRING, ID_M_SENSOFF, L"停止传感器");
@@ -1289,6 +1307,9 @@ static void ShowTrayMenu(void)
         break;
     case ID_M_POL:  PolOpen();       break;
     case ID_M_PANEL:  PanOpen();     break;
+    case ID_M_TB_TASKBAR: SetShowMode(1, true); break;
+    case ID_M_TB_NOTCH:   SetShowMode(0, true); break;
+    case ID_M_TB_OFF:     SetShowMode(2, true); break;
     case ID_M_STATUS: ShowStatusBox(); break;
     case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");   break;
     case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");   break;
@@ -3550,6 +3571,64 @@ static DWORD g_guardReqAt = 0;          // 这一次委派请求的发出时刻�
 static ULARGE_INTEGER g_guardReqTick;   // 同一时刻的 FILETIME，用来和 ack 文件的修改时间比先后
 static int g_guardTries = 0;
 static unsigned g_guardN = 0;
+static int g_reqH = -1, g_reqM = 0, g_reqS = 0;   // 请求发出时的本地时分秒，用来和回执行对齐
+
+// 守护阈值（可在根目录 NotchMon.ini 里改，不必重编译）
+static unsigned long long g_cfgAvailMB   = 800;    // 可用物理内存低于这个值才算“紧”
+static long long          g_cfgPagesIn   = 2000;   // 硬缺页率高于这个值才算“真卡”
+static unsigned long long g_cfgStandbyMB = 250;    // 待机总量少于这个值，清了也不解渴
+static DWORD              g_cfgCooldown  = 240000; // 两轮清理之间的最短间隔
+static int g_thrashHits = 0;                       // 连续满足“紧 + 卡”的拍数
+
+static void GuardLog(const wchar_t* fmt, ...);   // 先声明：配置加载时就要写日志
+
+static int IniGet(const wchar_t* sec, const wchar_t* key, int def)
+{
+    if (!P_INI[0]) return def;
+    return GetPrivateProfileIntW(sec, key, def, P_INI);
+}
+
+// 字符串型配置：GetPrivateProfileInt 遇到 "taskbar" 这种非数字会直接返回 0，
+// 所以模式这类值必须按字符串读（踩过：ini 写 mode=taskbar，读出来变成 0=刘海条）。
+static void IniStr(const wchar_t* sec, const wchar_t* key, const wchar_t* def, wchar_t* out, int cap)
+{
+    if (!P_INI[0]) { wcsncpy_s(out, cap, def, _TRUNCATE); return; }
+    GetPrivateProfileStringW(sec, key, def, out, cap, P_INI);
+}
+
+static int CfgShowMode(void)
+{
+    wchar_t v[32]; IniStr(L"ui", L"mode", L"taskbar", v, 32);
+    if (!_wcsicmp(v, L"notch")) return 0;
+    if (!_wcsicmp(v, L"off"))   return 2;
+    return 1;
+}
+
+static int CfgEmbed(void)
+{
+    // 实测结论（2026-12-12，Win10 19045 / 2240×1400 / 150%）：把窗口 SetParent 进
+    // Shell_TrayWnd，或直接以它为父窗口创建，都能“挂上”，但要么整块不渲染、要么位置
+    // 差一截（跨进程 DPI 虚拟化）。所以真嵌一律按贴窗处理，ini 里的 bar=embed 只记录一行。
+    wchar_t v[32]; IniStr(L"ui", L"bar", L"overlay", v, 32);
+    if (_wcsicmp(v, L"embed") == 0)
+    {
+        static bool once = false;
+        if (!once) { UiLog("ini bar=embed ignored (Win10 真嵌任务栏不渲染)，按贴窗运行\n"); once = true; }
+    }
+    return 0;
+}
+
+static void LoadGuardCfg(void)
+{
+    g_cfgAvailMB   = (unsigned long long)IniGet(L"guard", L"avail_mb", 800);
+    g_cfgPagesIn   = (long long)IniGet(L"guard", L"pages_in", 2000);
+    g_cfgStandbyMB = (unsigned long long)IniGet(L"guard", L"standby_mb", 250);
+    int cd = IniGet(L"guard", L"cooldown_s", 240);
+    if (cd < 60) cd = 60;
+    g_cfgCooldown = (DWORD)cd * 1000;
+    GuardLog(L"配置 | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
+             g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
+}
 
 static void PdhInit(void)
 {
@@ -3708,20 +3787,23 @@ static void GuardStep(void)
 {
     if (g_guardN == 0)
     {
-        GuardLog(L"账本 | 提交 %llu/%llu G · 非分页 %llu M · 分页池 %llu M · 待机 %llu+%llu M · 空闲 %llu M · 硬缺页 %lld/s",
-                 g_led.commitMB / 1024, g_led.commitLimitMB / 1024, g_led.nonpagedMB, g_led.pagedMB,
+        GuardLog(L"账本 | 可用 %llu M · 提交 %llu/%llu G · 非分页 %llu M · 分页池 %llu M · 待机 %llu+%llu M · 空闲 %llu M · 硬缺页 %lld/s",
+                 g_led.availMB, g_led.commitMB / 1024, g_led.commitLimitMB / 1024, g_led.nonpagedMB, g_led.pagedMB,
                  g_led.standbyNormalMB, g_led.standbyReserveMB, g_led.freeZeroMB, g_led.pagesInPerSec);
     }
     g_guardN++;
     if (!g_guardOn) return;
     DWORD now = GetTickCount();
 
-    if (g_led.freeZeroMB > 300) return;                  // 空闲页还够，不折腾
-    // 门控看“待机总量”：实测空闲只剩 2 M 时，正常优先级待机可能只有 355 M，
-    // 用 400 M 单看 normal 会把最该救的时刻挡在门外。低优先级那批本来就不是病灶。
-    if (g_led.standbyNormalMB + g_led.standbyReserveMB < 250) return;
+    // 扳机不再是“空闲页少”：Windows 拿待机列表当缓存，空闲+零页常年个位数（实测 2 M 时硬缺页才 191/s）。
+    // 真卡的状态是“可用内存掉下去 + 硬缺页持续高”，两个条件同时成立并连着 3 拍才动手。
+    if (g_led.availMB >= g_cfgAvailMB)      { g_thrashHits = 0; return; }
+    if (g_led.pagesInPerSec < g_cfgPagesIn) { g_thrashHits = 0; return; }
+    g_thrashHits++;
+    if (g_thrashHits < 3) return;
+    if (g_led.standbyNormalMB + g_led.standbyReserveMB < g_cfgStandbyMB) return;
     if (g_autoHidden) return;                            // 全屏（游戏/演示）时别动
-    if (g_guardLast && now - g_guardLast < 240000) return;   // 4 分钟冷却，避免反复清
+    if (g_guardLast && now - g_guardLast < g_cfgCooldown) return;
 
     // 空闲页只剩三位数低位（≤100 M）时已经在疯狂换页，没时间先试温和档；
     // 100–300 M 之间仍先清低优先级，12 秒后还见底再升级。
@@ -3754,30 +3836,57 @@ static void GuardStep(void)
                 char line[400] = { 0 };
                 bool hasLine = AckLastLine(line, 400);
                 bool okLine = hasLine && strstr(line, "status=0x00000000") != NULL;
-                if (okLine)
+
+                // 时间戳对齐：只认本次请求之后写下的那一行（防上一轮回执串台）
+                int hh = -1, mm = 0, ss = 0;
+                if (hasLine) sscanf_s(line, "%d:%d:%d", &hh, &mm, &ss);
+                bool stampOk = true;
+                if (hasLine && hh >= 0 && g_reqH >= 0)
                 {
-                    GuardLog(L"守护 | 提权任务已清%ls（%d 秒到位，空闲现 %llu M）",
-                             cmdName, (int)((now - g_guardReqAt) / 1000), g_led.freeZeroMB);
+                    int nowSec = hh * 3600 + mm * 60 + ss;
+                    int reqSec = g_reqH * 3600 + g_reqM * 60 + g_reqS;
+                    if (nowSec < reqSec - 2 || nowSec > reqSec + 900) stampOk = false;
+                }
+
+                // “launch”只是“我起来了”，清理那行还没落盘：继续等，别当失败
+                if (hasLine && strstr(line, "launch") && !okLine)
+                {
+                    if (now - g_guardReqAt < 60000) return;
+                    GuardLog(L"守护 | 清理器起来了但迟迟没有结果，重试下一次（%d 秒）",
+                             (int)((now - g_guardReqAt) / 1000));
+                    g_guardReqAt = 0;
+                }
+                else if (okLine && stampOk)
+                {
+                    GuardLog(L"守护 | 提权任务已清%ls（%d 秒到位，可用现 %llu M）",
+                             cmdName, (int)((now - g_guardReqAt) / 1000), g_led.availMB);
                     g_guardLast = now;
                     g_guardReqAt = 0;
                     g_guardTries = 0;
+                    g_thrashHits = 0;
                     return;
                 }
-                // 回执是 skipped / failed / timeout：这次没真清成，别记成功
-                char shown[200] = { 0 };
-                if (hasLine) { strncpy_s(shown, 200, line, _TRUNCATE); }
-                if (hasLine && strstr(line, "timeout"))
+                else if (!hasLine)
                 {
-                    // 清理器自己放弃（磁盘被压满时清全部待机会阻塞一分多钟）：别立刻再催，
-                    // 否则会一轮接一轮堆任务，看起来就像“反复倒计时”。
-                    GuardLog(L"守护 | 清理超时，按失败处理并静默 10 分钟：%hs", shown);
-                    g_guardLast = now + 300000;           // 叠加 5 分钟常规冷却
-                    g_guardReqAt = 0;
-                    g_guardTries = 0;
-                    return;
+                    if (now - g_guardReqAt < 30000) return;
                 }
-                GuardLog(L"守护 | 提权任务回报失败：%hs", hasLine ? shown : "(无回执行)");
-                g_guardReqAt = 0;
+                else
+                {
+                    char shown[200] = { 0 };
+                    strncpy_s(shown, 200, line, _TRUNCATE);
+                    if (strstr(line, "timeout"))
+                    {
+                        // 清理器自己放弃（磁盘被压满时清全部待机会阻塞一分多钟）：别立刻再催，
+                        // 否则会一轮接一轮堆任务，看起来就像“反复倒计时”。
+                        GuardLog(L"守护 | 清理超时，按失败处理并静默 10 分钟：%hs", shown);
+                        g_guardLast = now + 300000;           // 叠加常规冷却
+                        g_guardReqAt = 0;
+                        g_guardTries = 0;
+                        return;
+                    }
+                    GuardLog(L"守护 | 提权任务回报失败：%hs", shown);
+                    g_guardReqAt = 0;
+                }
             }
             else if (now - g_guardReqAt < 30000) return;  // 刚请求过，再等等
             else if (g_guardTries >= 4)
@@ -3832,10 +3941,14 @@ static void GuardStep(void)
         {
             g_guardReqTick.LowPart = ftNow.dwLowDateTime;
             g_guardReqTick.HighPart = ftNow.dwHighDateTime;
+            {
+                SYSTEMTIME st; GetLocalTime(&st);
+                g_reqH = st.wHour; g_reqM = st.wMinute; g_reqS = st.wSecond;
+            }
             g_guardReqAt = now ? now : 1;
             g_guardTries++;
-            GuardLog(L"守护 | 请求 %ls 清%ls（第 %d 次，空闲 %llu M，待机 %llu M）",
-                     taskName, cmdName, g_guardTries, g_led.freeZeroMB, g_led.standbyNormalMB);
+            GuardLog(L"守护 | 请求 %ls 清%ls（第 %d 次，可用 %llu M，待机 %llu M）",
+                     taskName, cmdName, g_guardTries, g_led.availMB, g_led.standbyNormalMB);
         }
         else
         {
@@ -3845,14 +3958,17 @@ static void GuardStep(void)
         return;
     }
     unsigned long long beforeFree = g_led.freeZeroMB, beforeStb = g_led.standbyNormalMB;
+    unsigned long long beforeAvail = g_led.availMB;
     bool ok = MemoryListCmd(cmd);
     LedgerRefresh();
     g_guardLast = now;
-    GuardLog(ok ? L"守护 | 清%ls成功：空闲 %llu -> %llu M，待机 %llu -> %llu M"
-                : L"守护 | 清%ls失败：空闲 %llu M，待机 %llu M",
-             cmdName, beforeFree, g_led.freeZeroMB, beforeStb, g_led.standbyNormalMB);
-    UiLog("guard: purge cmd=%d %s free=%llu->%lluMB stb=%lluMB\n",
-          cmd, ok ? "ok" : "fail", beforeFree, g_led.freeZeroMB, g_led.standbyNormalMB);
+    if (ok) g_thrashHits = 0;
+    GuardLog(ok ? L"守护 | 清%ls成功：可用 %llu -> %llu M，待机 %llu -> %llu M"
+                : L"守护 | 清%ls失败：可用 %llu M，待机 %llu M",
+             cmdName, beforeAvail, g_led.availMB, beforeStb, g_led.standbyNormalMB);
+    UiLog("guard: purge cmd=%d %s avail=%llu->%lluMB stb=%lluMB\n",
+          cmd, ok ? "ok" : "fail", beforeAvail, g_led.availMB, g_led.standbyNormalMB);
+    (void)beforeFree;
 }
 
 // 账本/守护跑在独立线程：PDH 偶尔会在极端内存压力下卡住，绝不能让它拖住界面线程。
@@ -4179,6 +4295,266 @@ static void PanOpen(void)
     SetWindowPos(g_pan, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     SetTimer(g_pan, 7, 2000, NULL);          // 开着的时候每 2 秒刷一遍数字
     UiLog("panel: %dx%d\n", g_panTW, g_panTH);
+}
+
+// ================= 任务栏条（两段数字） =================
+// 两种挂法：embed = SetParent 进 Shell_TrayWnd（跟随自动隐藏，最像系统自带）；
+//           overlay = 独立置顶窗贴在通知区左侧（Explorer 重启也不怕）。
+// 任何一步失败自动退回 overlay，不弹窗，只在 ui.log 里留一行原因。
+#define CLS_TB   L"NotchMonTaskBar"
+
+static HWND  g_tb = NULL;
+static HFONT g_tbFont = NULL;
+static int   g_tbW = 0, g_tbH = 26;
+static int   g_tbEmbed = 1;          // 1=嵌进任务栏 0=独立贴窗
+static bool  g_tbFellBack = false;
+static UINT  g_tbTaskbarMsg = 0;
+static COLORREF g_tbBg = RGB(31, 31, 31), g_tbFg = RGB(238, 238, 238);
+
+static HWND SysTaskbar(void) { return FindWindowW(L"Shell_TrayWnd", NULL); }
+
+static void TbPickColors(void)
+{
+    HKEY k = NULL;
+    DWORD v = 0, sz = sizeof(v);
+    bool light = false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &k) == ERROR_SUCCESS)
+    {
+        if (RegQueryValueExW(k, L"SystemUsesLightTheme", NULL, NULL, (LPBYTE)&v, &sz) == ERROR_SUCCESS) light = (v != 0);
+        RegCloseKey(k);
+    }
+    if (light) { g_tbBg = RGB(243, 243, 243); g_tbFg = RGB(32, 32, 32); }
+    else       { g_tbBg = RGB(31, 31, 31);   g_tbFg = RGB(238, 238, 238); }
+}
+
+static void TbText(wchar_t* out, int cap)
+{
+    double availG = g_memTotal - g_memUsed;
+    if (availG < 0) availG = 0;
+    swprintf_s(out, cap, L"CPU %.0f%% · 可用 %.1fG", g_cpuEma, availG);
+}
+
+static void TbFontMake(void)
+{
+    if (g_tbFont) DeleteObject(g_tbFont);
+    int h = -MulDiv(9, g_dpi, 72);                 // 9pt，144 DPI 下 18 px，任务栏 48 px 放得下
+    g_tbFont = CreateFontW(h, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                           DEFAULT_PITCH, L"Segoe UI");
+}
+
+static void TbMeasure(void)
+{
+    if (!g_tbFont) TbFontMake();
+    wchar_t t[80]; TbText(t, 80);
+    HDC dc = GetDC(NULL);
+    HGDIOBJ old = SelectObject(dc, g_tbFont);
+    SIZE sz = { 0, 0 };
+    GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz);
+    SelectObject(dc, old);
+    ReleaseDC(NULL, dc);
+    g_tbW = sz.cx + PX(18);
+    if (g_tbW < PX(130)) g_tbW = PX(130);
+}
+
+static void TbPaint(void)
+{
+    if (!g_tb) return;
+    PAINTSTRUCT ps; HDC dc = BeginPaint(g_tb, &ps);
+    RECT rc; GetClientRect(g_tb, &rc);
+    HBRUSH br = CreateSolidBrush(g_tbBg);
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+    wchar_t t[80]; TbText(t, 80);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g_tbFg);
+    HGDIOBJ old = SelectObject(dc, g_tbFont ? g_tbFont : GetStockObject(DEFAULT_GUI_FONT));
+    DrawTextW(dc, t, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+    EndPaint(g_tb, &ps);
+}
+
+// 算出该在哪、要不要挂到任务栏上；返回 false 表示任务栏当前不可见（自动隐藏/全屏）
+static bool TbLayout(void)
+{
+    HWND tk = SysTaskbar();
+    if (!tk || !IsWindowVisible(tk)) return false;
+
+    RECT rcBar; GetWindowRect(tk, &rcBar);
+    RECT rcTray = rcBar;
+    HWND tray = FindWindowExW(tk, NULL, L"TrayNotifyWnd", NULL);
+    if (tray) GetWindowRect(tray, &rcTray);
+
+    int barH = rcBar.bottom - rcBar.top;
+    if (barH <= 0) barH = g_tbH;
+    g_tbH = barH;
+
+    int x = rcTray.left - g_tbW - PX(6);
+    if (x < rcBar.left + PX(2)) return false;      // 任务栏被图标占满，别硬挤
+
+    bool embedded = false;
+    if (g_tbEmbed && !g_tbFellBack)
+    {
+        if (GetParent(g_tb) != tk)
+        {
+            if (SetParent(g_tb, tk))
+            {
+                LONG st = GetWindowLongW(g_tb, GWL_STYLE);
+                SetWindowLongW(g_tb, GWL_STYLE, (st | WS_CHILD) & ~WS_POPUP);
+                UiLog("taskbar: embedded into Shell_TrayWnd\n");
+            }
+            else
+            {
+                g_tbFellBack = true;
+                UiLog("taskbar: SetParent failed err=%lu, fallback to overlay\n", GetLastError());
+            }
+        }
+        embedded = (GetParent(g_tb) == tk);
+    }
+
+    if (embedded)
+    {
+        POINT pt = { x, rcBar.top };
+        ScreenToClient(tk, &pt);
+        SetWindowPos(g_tb, HWND_TOP, pt.x, pt.y, g_tbW, g_tbH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    else
+    {
+        if (GetParent(g_tb) != NULL)
+        {
+            SetParent(g_tb, NULL);
+            LONG st = GetWindowLongW(g_tb, GWL_STYLE);
+            SetWindowLongW(g_tb, GWL_STYLE, (st | WS_POPUP) & ~WS_CHILD);
+            UiLog("taskbar: detached, overlay mode\n");
+        }
+        // 独立贴窗：按任务栏朝向算位置（底/顶/左/右都跟得住），高度贴满任务栏，
+        // 视觉上和系统自带的一致；Explorer 重启、换边、改缩放都走 WM_SETTINGCHANGE 重排。
+        bool horiz = (rcBar.right - rcBar.left) >= barH;
+        int px = 0, py = 0, pw = g_tbW, ph = g_tbH;
+        if (horiz)
+        {
+            px = rcTray.left - g_tbW - PX(6);
+            if (rcTray.left <= rcBar.left + g_tbW) px = rcBar.left + PX(2);   // 托盘被挤到左边时兜底
+            py = rcBar.top;
+        }
+        else
+        {
+            px = rcBar.left;
+            py = rcTray.top - g_tbH - PX(6);
+            if (py <= rcBar.top) py = rcBar.top + PX(2);
+            pw = rcBar.right - rcBar.left;
+        }
+        SetWindowPos(g_tb, HWND_TOPMOST, px, py, pw, ph,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    return true;
+}
+
+static void TbShow(void)
+{
+    if (!g_tb) return;
+    TbPickColors();
+    TbFontMake();
+    TbMeasure();
+    if (TbLayout())
+    {
+        ShowWindow(g_tb, SW_SHOWNOACTIVATE);
+        InvalidateRect(g_tb, NULL, FALSE);
+    }
+    else ShowWindow(g_tb, SW_HIDE);
+}
+
+static void TbHide(void) { if (g_tb) ShowWindow(g_tb, SW_HIDE); }
+
+static bool FullscreenOn(void)
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    wchar_t cls[64] = L"";
+    GetClassNameW(fg, cls, 64);
+    if (!_wcsicmp(cls, L"Progman") || !_wcsicmp(cls, L"WorkerW") ||
+        !_wcsicmp(cls, L"Shell_TrayWnd") || !_wcsicmp(cls, L"NotchMonTaskBar")) return false;
+    RECT wr; if (!GetWindowRect(fg, &wr)) return false;
+    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi)) return false;
+    RECT mr = mi.rcMonitor;
+    return wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom;
+}
+
+static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (g_tbTaskbarMsg && m == g_tbTaskbarMsg)
+    {
+        // Explorer 重启：原来的父窗口没了，重新找、重新挂
+        g_tbFellBack = false;
+        UiLog("taskbar: TaskbarCreated received, re-attach\n");
+        TbShow();
+        return 0;
+    }
+    switch (m)
+    {
+    case WM_TIMER:
+        if (w == 11)
+        {
+            SampleCpu(); SampleMem();
+            // 全屏程序（游戏/播放器/PPT）时让位；任务栏自动隐藏时跟着藏；
+            // 其余时间每秒对一次位置，任务栏换边、缩放变化不会留孤儿。
+            if (g_showMode == 1)
+            {
+                if (FullscreenOn() || !IsWindowVisible(SysTaskbar())) { ShowWindow(h, SW_HIDE); return 0; }
+                if (!IsWindowVisible(h)) { TbShow(); return 0; }
+                TbLayout();
+            }
+            wchar_t t[80]; TbText(t, 80);
+            static wchar_t last[80] = L"";
+            if (wcscmp(t, last))
+            {
+                wcscpy_s(last, 80, t);
+                InvalidateRect(h, NULL, FALSE);
+            }
+            return 0;
+        }
+        return 0;
+    case WM_PAINT: TbPaint(); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_LBUTTONUP: PanOpen(); return 0;
+    case WM_RBUTTONUP: ShowTrayMenu(); return 0;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_DPICHANGED:
+        g_dpi = (int)HIWORD(w);
+        if (g_dpi < 96) g_dpi = 96;
+        TbFontMake(); TbMeasure(); TbLayout(); InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case WM_SETTINGCHANGE:
+        TbPickColors(); TbLayout(); InvalidateRect(h, NULL, FALSE);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(h, 11);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void SetShowMode(int mode, bool save)
+{
+    g_showMode = mode;
+    if (save && P_INI[0]) WritePrivateProfileStringW(L"ui", L"mode", mode == 1 ? L"taskbar" : (mode == 0 ? L"notch" : L"off"), P_INI);
+    if (!g_note) return;
+    if (mode == 1)
+    {
+        ShowWindow(g_note, SW_HIDE);
+        TbShow();
+        SetTimer(g_tb, 11, 1000, NULL);
+    }
+    else
+    {
+        KillTimer(g_tb ? g_tb : NULL, 11);
+        TbHide();
+        if (mode == 0) { ShowWindow(g_note, SW_SHOWNOACTIVATE); SendMessageW(g_msg, WM_NULL, 0, 0); }
+        else ShowWindow(g_note, SW_HIDE);
+    }
+    UiLog("show mode -> %d\n", mode);
 }
 
 static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -4545,6 +4921,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     wpan.lpszClassName = PANEL_CLS;
     RegisterClassW(&wpan);
 
+    WNDCLASSW wtb; ZeroMemory(&wtb, sizeof(wtb));
+    wtb.lpfnWndProc = TbProc;
+    wtb.hInstance = inst;
+    wtb.lpszClassName = CLS_TB;
+    RegisterClassW(&wtb);
+
+    g_tbTaskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    // 定制版：直接以 Shell_TrayWnd 为父窗口创建（WS_CHILD），比事后 SetParent 更稳；
+    // 拿不到任务栏（Explorer 未起来）就先做成 popup，靠 TbLayout 里再挂。
+    {
+        HWND tk = SysTaskbar();
+        if (CfgEmbed() && tk)
+            g_tb = CreateWindowExW(0, CLS_TB, L"NotchMonTaskBar", WS_CHILD,
+                                   0, 0, 10, 10, tk, NULL, inst, NULL);
+    }
+    if (!g_tb)
+        g_tb = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                               CLS_TB, L"NotchMonTaskBar", WS_POPUP,
+                               0, 0, 10, 10, NULL, NULL, inst, NULL);
+
     g_msg = CreateWindowExW(0, CLS_MSG, L"NotchMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 
     g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;
@@ -4565,6 +4961,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     TrayAdd();
     TrayHintOnce();
+
+    // 显示位置：默认按 ini 来（新装默认任务栏），失败自动降级成 overlay，仍失败就回刘海条
+    g_tbEmbed = CfgEmbed();
+    LoadGuardCfg();
+    {
+        int mode = CfgShowMode();
+        if (mode != 0 && mode != 2) mode = 1;
+        if (mode == 1) { g_showMode = 1; ShowWindow(g_note, SW_HIDE); TbShow(); SetTimer(g_tb, 11, 1000, NULL); }
+        else if (mode == 0) { g_showMode = 0; TbHide(); }
+        else { g_showMode = 2; ShowWindow(g_note, SW_HIDE); TbHide(); }
+        if (g_showMode == 1 && !IsWindowVisible(g_tb))
+        {
+            UiLog("taskbar: not visible, fallback to notch\n");
+            g_showMode = 0;
+            ShowWindow(g_note, SW_SHOWNOACTIVATE);
+        }
+    }
 
     // 主键 Win+Alt+M；被占用（1409 ERROR_HOTKEY_ALREADY_REGISTERED）则降级 Win+Alt+K
     int hkVk = 'M', hkWhich = 0, hkErr = 0;

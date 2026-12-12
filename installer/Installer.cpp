@@ -1,4 +1,4 @@
-﻿// NotchMon 安装/卸载器 —— 单文件、无第三方运行时。
+// NotchMon 安装/卸载器 —— 单文件、无第三方运行时。
 //
 //   setup.exe                 安装到 C:\Program Files\NotchMon（弹一次 UAC）
 //   setup.exe /dir=D:\Apps\NM 换目录
@@ -20,7 +20,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define APPVERSION L"5.7.3"
+#define APPVERSION L"5.7.4"
 #define REGKEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotchMon"
 
 struct Entry { int id; const wchar_t* rel; };
@@ -247,6 +247,7 @@ static int DoUninstall(void)
     RunHidden(L"schtasks.exe /delete /tn NotchMonUI /f", NULL);
     RunHidden(L"schtasks.exe /delete /tn NotchMonSens /f", NULL);
     RunHidden(L"schtasks.exe /delete /tn NotchMonOptimize /f", NULL);
+    RunHidden(L"schtasks.exe /delete /tn NotchMonPurge /f", NULL);   // 守护任务：早先漏删，装完残留
     StopRunning();
     Say(L"删除快捷方式与注册表…");
     RemoveShortcuts();

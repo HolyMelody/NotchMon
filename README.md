@@ -258,3 +258,26 @@ Optimize.ps1         46,988 B  CDCD8282...03D3B3D
 NotchMon-5.7.3-setup.exe     417,792 B  320B7811...2D2499
 NotchMon-5.7.3-portable.zip  164,258 B  94B41E6B...9ABC44
 ```
+## v5.7.4（2026-12-12）任务栏条 + 守护误触发收口
+
+**显示位置三选一，一个 exe 通吃。** 托盘菜单 `显示位置` 分 `任务栏 / 顶部刘海条 / 都不显示`，写在 `NotchMon.ini` 的 `[ui] mode=`，默认 `taskbar`：开机直接是一条贴着任务栏的 `CPU 41% · 可用 4.2G`，右对齐通知区左侧 6 px，高度贴满任务栏，点击开管理页、右键出托盘菜单。
+
+**真嵌任务栏（`SetParent` 进 `Shell_TrayWnd`）已试过并放弃。** 两条路都试了：事后 `SetParent`、创建时就以任务栏为父窗口（`WS_CHILD`）。两者都能“挂上”（`taskbar: embedded into Shell_TrayWnd`），但在这台 Win10 19045 / 2240×1400 / 150% 上，要么整块不渲染（截屏全空白），要么位置差一截——跨进程 DPI 虚拟化把坐标算歪了。`bar=embed` 保留在 ini 里但只记一行日志、按贴窗运行；`bar=overlay`（默认）是唯一验证可用的形态。
+
+**贴窗的几个坑都收了口：**
+- 任务栏在屏幕顶/左/右、自动隐藏、被图标挤到左边，都能正确落位（按 `rcBar` 的长宽比判朝向，取 `TrayNotifyWnd` 左边缘）。
+- 全屏程序（游戏、播放器、投屏）前台时自动让位隐藏；任务栏自动隐藏时一起藏。
+- 每秒对一次位置，Explorer 重启走 `TaskbarCreated` 重挂，改缩放走 `WM_DPICHANGED` 重算字号。
+- 配置读取从 `GetPrivateProfileIntW` 换成字符串读：`mode=taskbar` 这种非数字值原来会被读成 0（变成刘海条）。
+
+**守护误触发修掉了。** 旧扳机是“空闲页 ≤300 M”，而 Windows 空闲页常年个位数——16 GB 机器健康状态下只有 2 MB，于是每 4 分钟空清一次（日志里 299 次动作）。新判据是 `可用 < 800 M 且硬缺页 > 2000/s 连续 3 拍`，再加 `待机 ≥ 250 M` 和 240 秒冷却，成功后计数清零。`guard.log` 会把当前阈值打一行，改 ini 就能调。
+
+**这一版指纹与包**：
+
+```
+NotchMon.exe        160,768 B  036DDB75...83B8D4F07
+NotchMonGuard.exe    44,032 B  1412CECF...BD86AA
+Optimize.ps1         46,988 B  CDCD8282...03D3B3D
+NotchMon-5.7.4-setup.exe     429,056 B  0944BE01...3483083
+NotchMon-5.7.4-portable.zip  169,955 B  36A3691F...C93B3A7
+```

@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1400px; height: 860px; overflow: hidden; }
+  body {
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(1200px 700px at 12% -10%, #16202A 0%, #0B0D10 60%), #0B0D10;
+    color: #E9EDF2;
+    -webkit-font-smoothing: antialiased;
+  }
+  .win { width: 1400px; height: 860px; padding: 18px 24px 14px; display: flex; flex-direction: column; }
+
+  /* ---------- 顶栏 ---------- */
+  .top { height: 56px; display: flex; align-items: center; gap: 16px; }
+  .brand { display: flex; align-items: baseline; gap: 9px; font-size: 19px; font-weight: 700; letter-spacing: .3px; }
+  .brand .tag { font-size: 11px; font-weight: 400; color: #8C96A3; border: 1px solid #2B323B; border-radius: 4px; padding: 2px 6px; position: relative; top: -2px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #4FC58C; box-shadow: 0 0 6px rgba(79,197,140,.6); display: inline-block; margin-right: 8px; }
+  .meta { font-size: 11px; color: #8C96A3; display: flex; gap: 14px; align-items: center; }
+  .meta b { color: #C9D2DC; font-weight: 500; }
+  .meta .warn { color: #E08A3C; }
+  .topbtns { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .ghost { height: 28px; padding: 0 11px; border: 1px solid #2B323B; border-radius: 6px; color: #A9B4C0; font-size: 11px; display: flex; align-items: center; background: #14181D; }
+  .ghost.primary { border-color: rgba(79,179,217,.45); color: #4FB3D9; background: rgba(79,179,217,.08); }
+
+  /* ---------- 状态带 ---------- */
+  .band { height: 76px; margin-top: 6px; border: 1px solid #232830; border-radius: 10px;
+          background: linear-gradient(180deg, #151A20 0%, #121519 100%);
+          display: grid; grid-template-columns: repeat(12, 1fr); }
+  .cell { padding: 12px 12px 10px; border-right: 1px solid #20252C; display: flex; flex-direction: column; justify-content: center; }
+  .cell:last-child { border-right: 0; }
+  .cell .k { font-size: 10.5px; color: #7E8895; letter-spacing: .6px; }
+  .cell .v { font-size: 21px; font-weight: 700; margin-top: 5px; letter-spacing: -.2px; }
+  .cell .v small { font-size: 9.5px; font-weight: 400; color: #8C96A3; margin-left: 4px; letter-spacing: 0; }
+  .v.warn { color: #E08A3C; }
+  .v.bad { color: #E0645C; }
+  .v.dim { color: #6E7885; }
+  .v.accent { color: #4FB3D9; }
+
+  /* ---------- 三栏 ---------- */
+  .grid { flex: 1; margin-top: 14px; display: grid; grid-template-columns: 318px 582px 424px; gap: 14px; min-height: 0; }
+  .col { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+  .card { background: #12161B; border: 1px solid #232932; border-radius: 10px; padding: 14px; }
+  .card h3 { font-size: 12px; font-weight: 600; color: #C9D2DC; letter-spacing: .8px; display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+  .card h3 .h { margin-left: auto; font-size: 10.5px; font-weight: 400; color: #7E8895; letter-spacing: 0; }
+
+  /* 守护卡 */
+  .guard { height: 208px; }
+  .gline { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; padding: 5px 0; border-bottom: 1px dashed #1E242B; }
+  .gline:last-child { border-bottom: 0; }
+  .gline .k { color: #8C96A3; }
+  .gline .val { color: #DCE4EC; font-variant-numeric: tabular-nums; }
+  .badge { font-size: 10px; padding: 1.5px 6px; border-radius: 3px; border: 1px solid; }
+  .badge.on { color: #4FC58C; border-color: rgba(79,197,140,.4); background: rgba(79,197,140,.1); }
+  .badge.off { color: #8C96A3; border-color: #2B323B; background: #14181D; }
+  .badge.warn { color: #E08A3C; border-color: rgba(224,138,60,.4); background: rgba(224,138,60,.1); }
+
+  /* 账本 */
+  .ledger { height: 172px; }
+  .led { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; padding: 5px 0; }
+  .led .k { color: #8C96A3; }
+  .led .val { color: #E9EDF2; font-variant-numeric: tabular-nums; font-size: 12px; }
+  .led .val em { font-style: normal; color: #8C96A3; font-size: 10.5px; }
+  .bar { height: 3px; border-radius: 2px; background: #1E242B; margin-top: 3px; overflow: hidden; }
+  .bar i { display: block; height: 3px; background: linear-gradient(90deg, #4FB3D9, #E08A3C); }
+
+  /* 趋势 */
+  .trend { flex: 1; min-height: 0; }
+  .spark { width: 100%; height: 196px; }
+
+  /* 规则表 */
+  .rules { flex: 1; display: flex; flex-direction: column; padding: 12px 12px 10px; min-height: 0; }
+  .rhead, .rrow { display: grid; grid-template-columns: 110px 152px 88px 38px 58px 48px 28px; align-items: center; column-gap: 4px; }
+  .rhead { height: 24px; font-size: 10.5px; color: #7E8895; letter-spacing: .5px; border-bottom: 1px solid #232932; }
+  .rrow { height: 46px; border-bottom: 1px solid #1B2026; font-size: 11px; }
+  .rrow:last-child { border-bottom: 0; }
+  .rname { color: #DCE4EC; font-weight: 600; }
+  .rname i { display: block; font-style: normal; font-size: 9.5px; color: #6E7885; font-weight: 400; margin-top: 2px; }
+  .rcrit { color: #9AA5B2; font-size: 10.5px; line-height: 1.45; }
+  .rcrit b { color: #4FB3D9; font-weight: 600; }
+  .ract { color: #9AA5B2; font-size: 10.5px; }
+  .rlast { color: #6E7885; font-size: 10px; }
+  .rres { font-size: 11px; font-variant-numeric: tabular-nums; }
+  .rres.good { color: #4FC58C; }
+  .rres.mid { color: #E08A3C; }
+  .rres.none { color: #6E7885; }
+  .rres i { display: block; font-style: normal; font-size: 9px; color: #6E7885; margin-top: 1px; }
+  .actlist { margin-top: 10px; border-top: 1px solid #1E242B; padding-top: 6px; }
+  .actrow { display: grid; grid-template-columns: 64px 1fr 92px 60px; align-items: center; font-size: 10px; color: #9AA5B2; height: 24px; column-gap: 6px; }
+  .actrow .t { color: #6E7885; font-family: Consolas, monospace; font-size: 9.5px; }
+  .actrow .k { color: #DCE4EC; }
+  .actrow .r { color: #4FC58C; text-align: right; }
+  .actrow .r.no { color: #E08A3C; }
+  .actrow .no { color: #6E7885; }
+  .rstate { font-size: 9.5px; color: #7E8895; }
+  .rstate.live { color: #4FB3D9; }
+  /* 开关 */
+  .sw { width: 28px; height: 16px; border-radius: 8px; background: #2A313A; position: relative; border: 1px solid #333B45; flex: none; }
+  .sw i { position: absolute; width: 10px; height: 10px; border-radius: 50%; background: #6E7885; top: 2px; left: 2px; }
+  .sw.on { background: rgba(79,179,217,.18); border-color: rgba(79,179,217,.5); }
+  .sw.on i { left: 14px; background: #4FB3D9; box-shadow: 0 0 6px rgba(79,179,217,.5); }
+
+  .rsum { margin-top: 8px; display: flex; align-items: center; gap: 10px; font-size: 10.5px; color: #8C96A3; }
+  .rsum b { color: #DCE4EC; font-weight: 600; }
+  .rsum .link { margin-left: auto; color: #4FB3D9; font-size: 10.5px; }
+
+  /* 动作 */
+  .acts { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .btn { height: 42px; border-radius: 7px; display: flex; align-items: center; justify-content: center; font-size: 12px; letter-spacing: .4px;
+         border: 1px solid #2B323B; background: #171C22; color: #C9D2DC; }
+  .btn.main { grid-column: span 1; background: linear-gradient(180deg, #55BEE4 0%, #3FA5CB 100%); border-color: #57C5EF; color: #07171D; font-weight: 700; }
+  .btn.soft { border-color: rgba(79,179,217,.35); color: #7FCBE6; background: rgba(79,179,217,.07); }
+  .btn .s { font-size: 9.5px; color: rgba(255,255,255,.55); margin-left: 6px; }
+  .btn.main .s { color: rgba(0,0,0,.45); }
+  .btn.wide { grid-column: span 2; }
+
+  /* 进程表 */
+  .proc { height: 214px; display: flex; flex-direction: column; }
+  .phead, .prow { display: grid; grid-template-columns: 1fr 58px 48px 54px 70px; column-gap: 5px; align-items: center; }
+  .phead { height: 22px; font-size: 10.5px; color: #7E8895; border-bottom: 1px solid #232932; }
+  .prow { height: 33px; font-size: 10.5px; border-bottom: 1px solid #1B2026; }
+  .prow .nm { color: #DCE4EC; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .prow .nm span { color: #6E7885; font-size: 9.5px; margin-left: 4px; }
+  .prow .ty { color: #7E8895; font-size: 9.5px; }
+  .prow .cpu { color: #E9EDF2; font-variant-numeric: tabular-nums; }
+  .prow .ws { color: #9AA5B2; font-variant-numeric: tabular-nums; }
+  .judge { font-size: 9.5px; padding: 2px 5px; border-radius: 3px; display: inline-block; }
+  .judge.w { color: #4FB3D9; background: rgba(79,179,217,.12); }
+  .judge.eco { color: #E08A3C; background: rgba(224,138,60,.12); }
+  .judge.no { color: #E0645C; background: rgba(224,100,92,.12); }
+
+  /* Agent 卡 */
+  .agent { flex: 1; min-height: 0; }
+  .arow { display: flex; align-items: center; gap: 8px; font-size: 11px; color: #9AA5B2; padding: 4px 0; }
+  .arow b { color: #DCE4EC; font-weight: 600; }
+  .arow .link { margin-left: auto; color: #4FB3D9; font-size: 10px; }
+  .ex { margin-top: 8px; border-top: 1px solid #1E242B; padding-top: 6px; }
+  .exrow { display: grid; grid-template-columns: 22px 1fr 62px 96px; column-gap: 6px; align-items: center; height: 22px; font-size: 10px; color: #8C96A3; }
+  .exrow .g { color: #4FB3D9; font-weight: 700; }
+  .exrow .num { color: #E9EDF2; font-variant-numeric: tabular-nums; text-align: right; }
+  .exrow .num.dim { color: #5E6874; }
+
+  /* 底栏 */
+  .bottom { height: 40px; margin-top: 14px; border-top: 1px solid #1E242B; display: flex; align-items: center; gap: 14px; font-size: 10.5px; color: #6E7885; }
+  .bottom .log { color: #8C96A3; font-family: Consolas, monospace; font-size: 10px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .bottom .right { margin-left: auto; display: flex; gap: 14px; color: #6E7885; }
+</style>
+</head>
+<body>
+<div class="win">
+
+  <!-- 顶栏 -->
+  <div class="top">
+    <div class="brand"><span class="dot"></span>NotchMon <span class="tag">专业面板</span></div>
+    <div class="meta">
+      <span><b>5.8.1</b></span>
+      <span>普通权限</span>
+      <span>参数 <b>params.json</b> · 8 项 · <b>10 秒前</b></span>
+      <span class="warn">队列偏高，主动动作已暂停</span>
+    </div>
+    <div class="topbtns">
+      <div class="ghost">刷新</div>
+      <div class="ghost">实验台</div>
+      <div class="ghost">日志</div>
+      <div class="ghost">设置</div>
+      <div class="ghost primary">返回简版</div>
+    </div>
+  </div>
+
+  <!-- 状态带 -->
+  <div class="band">
+    <div class="cell"><span class="k">CPU</span><span class="v bad">100<small>%</small></span></div>
+    <div class="cell"><span class="k">内存</span><span class="v bad">90<small>% 14.2/15.8G</small></span></div>
+    <div class="cell"><span class="k">可用</span><span class="v accent">1603<small>MB</small></span></div>
+    <div class="cell"><span class="k">待机</span><span class="v warn">1339<small>MB</small></span></div>
+    <div class="cell"><span class="k">空闲</span><span class="v">309<small>MB</small></span></div>
+    <div class="cell"><span class="k">硬缺页</span><span class="v dim">未知<small>/s</small></span></div>
+    <div class="cell"><span class="k">DPC</span><span class="v">2.4<small>%</small></span></div>
+    <div class="cell"><span class="k">队列</span><span class="v bad">73</span></div>
+    <div class="cell"><span class="k">频率</span><span class="v">1705<small>/3110</small></span></div>
+    <div class="cell"><span class="k">温度</span><span class="v">46<small>℃ 封装</small></span></div>
+    <div class="cell"><span class="k">句柄</span><span class="v">21<small>/9</small></span></div>
+    <div class="cell"><span class="k">采样</span><span class="v">0.5<small>s 前</small></span></div>
+  </div>
+
+  <!-- 三栏 -->
+  <div class="grid">
+
+    <!-- 左：守护 / 账本 / 趋势 -->
+    <div class="col">
+      <div class="card guard">
+        <h3>守 护<span class="h"><span class="badge on">运行</span></span></h3>
+        <div class="gline"><span class="k">阈值来源</span><span class="val"><b>params.json</b> <em style="color:#6E7885">8 项</em></span></div>
+        <div class="gline"><span class="k">可用 / 待机</span><span class="val">647 MB / 1293 MB</span></div>
+        <div class="gline"><span class="k">冷却</span><span class="val">剩余 <b>3:12</b> <em style="color:#6E7885">常规 240 s / 危险 60 s</em></span></div>
+        <div class="gline"><span class="k">下一拍</span><span class="val"><b>8 s</b></span></div>
+        <div class="gline"><span class="k">权限档位</span><span class="val"><span class="badge warn">普通</span> 排除清单只读</span></div>
+        <div class="gline"><span class="k">间歇动作</span><span class="val">队列 73 &gt; 3×8 → 只记录</span></div>
+      </div>
+
+      <div class="card ledger">
+        <h3>账 本<span class="h">只为告警，不动作</span></h3>
+        <div class="led"><span class="k">Commit</span><span class="val">22.9 / 29.0 GB <em>护栏</em></span></div>
+        <div class="bar"><i style="width:79%"></i></div>
+        <div class="led"><span class="k">池 / 非分页</span><span class="val">2.8 / 1.0 GB</span></div>
+        <div class="led"><span class="k">待机 / 空闲</span><span class="val">1.31 / 0.25 GB</span></div>
+        <div class="led"><span class="k">私有合计</span><span class="val">9.1 GB</span></div>
+        <div class="led"><span class="k">本轮回收</span><span class="val" style="color:#4FC58C">412 MB <em>真救 2 / 回弹 1</em></span></div>
+      </div>
+
+      <div class="card trend">
+        <h3>近 6 小时<span class="h">每 10 s 一档</span></h3>
+        <svg class="spark" viewBox="0 0 290 196" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="rgba(79,179,217,.28)"/>
+              <stop offset="1" stop-color="rgba(79,179,217,0)"/>
+            </linearGradient>
+          </defs>
+          <line x1="0" y1="30" x2="290" y2="30" stroke="#232932"/>
+          <line x1="0" y1="66" x2="290" y2="66" stroke="#1B2026"/>
+          <line x1="0" y1="100" x2="290" y2="100" stroke="#1B2026"/>
+          <path d="M0,72 L26,70 L52,78 L78,58 L104,62 L130,44 L156,50 L182,34 L208,38 L234,22 L260,26 L290,18" fill="none" stroke="#4FB3D9" stroke-width="1.6"/>
+          <path d="M0,96 L26,94 L52,99 L78,88 L104,92 L130,80 L156,84 L182,72 L208,76 L234,64 L260,68 L290,60" fill="none" stroke="#E08A3C" stroke-width="1.4" stroke-dasharray="3 3"/>
+          <path d="M0,72 L26,70 L52,78 L78,58 L104,62 L130,44 L156,50 L182,34 L208,38 L234,22 L260,26 L290,18 L290,132 L0,132 Z" fill="url(#g1)"/>
+          <text x="4" y="12" fill="#7E8895" font-size="9">可用 GB</text>
+          <text x="4" y="124" fill="#E08A3C" font-size="9">待机 GB（虚线）</text>
+        </svg>
+      </div>
+    </div>
+
+    <!-- 中：规则表 -->
+    <div class="col">
+      <div class="card rules">
+        <h3>规 则<span class="h">开关会真的停动作，不是配色</span></h3>
+        <div class="rhead">
+          <span>规则</span><span>判据 · 当前值</span><span>动作</span><span>上次</span><span>结果</span><span>状态</span><span>开关</span>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">可用触底<i>avail_low</i></div>
+          <div class="rcrit"><b>647 MB</b> 且 硬缺页&gt;2000/s · 连 3 拍</div>
+          <div class="ract">清待机 + 收页 + 关无窗进程</div>
+          <div class="rlast">3 分钟前</div>
+          <div class="rres good">真救<i>412 MB</i></div>
+          <div class="rstate live">就绪</div>
+          <div class="sw on"><i></i></div>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">硬缺页<i>hardfault</i></div>
+          <div class="rcrit">&gt; <b>2000 /s</b> 连 3 拍 <span style="color:#6E7885">(本拍未知)</span></div>
+          <div class="ract">只清待机 + 收页</div>
+          <div class="rlast">12 分钟前</div>
+          <div class="rres mid">回弹<i>+0 MB</i></div>
+          <div class="rstate live">就绪</div>
+          <div class="sw on"><i></i></div>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">待机膨胀<i>standby</i></div>
+          <div class="rcrit">≥ <b>1293 MB</b> · 空闲&lt;2% · 现 1339</div>
+          <div class="ract">EmptyStandbyList</div>
+          <div class="rlast">8 分钟前</div>
+          <div class="rres good">真救<i>180 MB</i></div>
+          <div class="rstate live">就绪</div>
+          <div class="sw on"><i></i></div>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">闲置判据<i>idle</i></div>
+          <div class="rcrit">ΔCPU&lt;0.02s · ΔIO&lt;200KB · <b>600 s</b> · WS≥200MB</div>
+          <div class="ract">A1 / A1g / A2 分级</div>
+          <div class="rlast">3 分钟前</div>
+          <div class="rres none">动 3 个<i>A1 2 · A2 1</i></div>
+          <div class="rstate live">就绪</div>
+          <div class="sw on"><i></i></div>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">并发护栏<i>queue</i></div>
+          <div class="rcrit">队列 <b>73</b> &gt; 3×8 · 频率 55% · DPC 2.4%</div>
+          <div class="ract">暂停主动动作，只记录</div>
+          <div class="rlast">现在</div>
+          <div class="rres mid">拦 1 次<i>队列 73</i></div>
+          <div class="rstate live" style="color:#E08A3C">生效中</div>
+          <div class="sw on"><i></i></div>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">危险区放宽<i>danger</i></div>
+          <div class="rcrit">可用 &lt; <b>324 MB</b> 时，冷却 240 → 60 s</div>
+          <div class="ract">缩短冷却</div>
+          <div class="rlast">—</div>
+          <div class="rres none">未触发<i>可用 1603</i></div>
+          <div class="rstate">待命</div>
+          <div class="sw"><i></i></div>
+        </div>
+
+        <div class="rrow">
+          <div class="rname">Agent 模式<i>agent_mode</i></div>
+          <div class="rcrit">W 外 Electron 闲 ≥<b>30 s</b> → EcoQoS · W=17</div>
+          <div class="ract">降速不杀，可复原</div>
+          <div class="rlast">实验 1/4</div>
+          <div class="rres none">2.37 ms<i>仅 A 组</i></div>
+          <div class="rstate">默认关</div>
+          <div class="sw"><i></i></div>
+        </div>
+
+        <div class="rsum">
+          <span>本轮 <b>5</b> 条：收页 <b>3</b> · 清待机 <b>1</b> · 关进程 <b>1</b>（不可回）</span>
+          <span class="link">撤销可逆 4 条 ›</span>
+        </div>
+        <div class="actlist">
+          <div class="actrow"><span class="t">12:31:02</span><span class="k">收页 Doubao.exe 5488</span><span class="no">541 → 128 MB</span><span class="r">可撤销</span></div>
+          <div class="actrow"><span class="t">12:31:01</span><span class="k">收页 WorkBuddy 8520</span><span class="no">599 → 210 MB</span><span class="r">可撤销</span></div>
+          <div class="actrow"><span class="t">12:31:00</span><span class="k">收页 Doubao.exe 12452</span><span class="no">174 → 96 MB</span><span class="r">可撤销</span></div>
+          <div class="actrow"><span class="t">12:30:59</span><span class="k">清待机 1339 → 899 MB</span><span class="no">释放 440 MB</span><span class="r">可撤销</span></div>
+          <div class="actrow"><span class="t">12:30:58</span><span class="k">关无窗口进程 3 个</span><span class="no">释放 210 MB</span><span class="r no">已不可回</span></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右：动作 / 进程 / Agent -->
+    <div class="col">
+      <div class="card" style="padding:12px">
+        <div class="acts">
+          <div class="btn main">一键优化<span class="s">1.3 s</span></div>
+          <div class="btn">深度扫描<span class="s">40 s</span></div>
+          <div class="btn soft">只清待机</div>
+          <div class="btn">只收页<span class="s">3 个/批</span></div>
+          <div class="btn wide">撤销可逆<span class="s">4 条</span></div>
+        </div>
+      </div>
+
+      <div class="card proc">
+        <h3>进程判定<span class="h">W 集合 17 个 · 只列前 5</span></h3>
+        <div class="phead"><span>进程</span><span>类型</span><span>CPUΔ</span><span>WS</span><span>判定</span></div>
+        <div class="prow"><div class="nm">Doubao.exe</div><div class="ty">renderer</div><div class="cpu">0.38 s</div><div class="ws">2152 MB</div><div><span class="judge w">在算 · W</span></div></div>
+        <div class="prow"><div class="nm">WorkBuddy</div><div class="ty">renderer</div><div class="cpu">0.02 s</div><div class="ws">841 MB</div><div><span class="judge eco">可降速</span></div></div>
+        <div class="prow"><div class="nm">WorkBuddy</div><div class="ty">main</div><div class="cpu">0.00 s</div><div class="ws">599 MB</div><div><span class="judge eco">可降速</span></div></div>
+        <div class="prow"><div class="nm">Doubao.exe</div><div class="ty">utility</div><div class="cpu">0.00 s</div><div class="ws">541 MB</div><div><span class="judge eco">可降速</span></div></div>
+        <div class="prow"><div class="nm">UntamedMusic</div><div class="ty">main</div><div class="cpu">0.00 s</div><div class="ws">412 MB</div><div><span class="judge no">有声会话</span></div></div>
+      </div>
+
+      <div class="card agent">
+        <h3>Agent 模式<span class="h">四组实验 1/4</span></h3>
+        <div class="arow"><span>并发</span><b>3 个任务同时在跑</b><span style="color:#E08A3C">已提示 1 次</span></div>
+        <div class="arow"><span>W 集合</span><b>17</b><span style="color:#6E7885">前台 6 · 活跃 3 · 编译 2 · 手标 6</span></div>
+        <div class="arow"><span>对外降速</span><span class="badge off">关</span><b>7 个可降</b><span class="link">为什么默认关 ›</span></div>
+        <div class="ex">
+          <div class="exrow"><span class="g">A</span><span>基线（只开 NotchMon）</span><span class="num">2.37 ms</span><span>40 s · 队列 73</span></div>
+          <div class="exrow"><span class="g">B</span><span>+ 路径排除</span><span class="num dim">未跑</span><span>要一次 UAC</span></div>
+          <div class="exrow"><span class="g">C</span><span>+ W 外 EcoQoS</span><span class="num dim">0.28 ms</span><span>20 s 短跑 · 不可比</span></div>
+          <div class="exrow"><span class="g">D</span><span>B + C</span><span class="num dim">未跑</span><span>等固定场景</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 底栏 -->
+  <div class="bottom">
+    <span>diag\guard.log</span>
+    <span class="log">12:31:02 配置 | params.json | 可用&lt;647M 且 硬缺页&gt;2000/s 连续 3 拍，待机&gt;1293M，冷却 240 秒</span>
+    <div class="right"><span>GDI 21 · USER 9</span><span>NotchMon 5.8.1</span><span>D:\Wu\NotchMon</span><span style="color:#4FB3D9">打开目录</span></div>
+  </div>
+</div>
+</body>
+</html>

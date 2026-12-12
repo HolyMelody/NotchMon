@@ -118,6 +118,8 @@ schtasks /run /tn NotchMonUI
 | `FindWindow(类名, NULL)` 找自家窗口 | 返回 0，可 `EnumWindows` 明明能枚举出 `NotchMonMsg/Bar/TaskBar` | 未定位到确证（同会话、同类名可见），疑似窗口站/桌面枚举差异 | 一律 `EnumWindows` + `GetClassName` 比对类名，不用 `FindWindow` |
 | 多段文本 splice 脚本，锚点在多个函数里重复出现 | `NotchMon.cpp` 从 5,100 行涨到 10,205 行，`CardPaint` 出现两次 | `IndexOf` 没带"从哪往后找"，第二次 splice 命中起点之前的同名行，`head+new+tail` 把中段整体复制一遍 | 锚点必须唯一：`IdxOf $pat $from` + 断言命中数 = 1；改前先确认 git 干净可回滚 |
 | 备份与改写脚本放在同一条命令里 | 备份文件与源文件一起变成 10,205 行的坏文件，等于没有备份 | 复制发生在本次脚本执行之后（或同一管道内），源文件那时已被改写 | 备份单独一条命令先落盘；真正的干净回滚点是 git HEAD |
+| 用 `strtod` 解析 `params.json` 里的 `0.08` | 编译通过、功能正确，但 exe 从 174,592 B 涨到 189,952 B（+15 KB） | mingw 的 `strtod` 会拖进整张十进制转换表（软浮点/大数分支），而项目全程只读 4 个整数阈值 | 只认整数键；比例键由 `nm_probe.ps1` 预先换算成 MB（`standby_purge_mb`），C++ 侧用 `atoi` |
+| 想用 `WritePrivateProfileStringW` 顺手改 ini 的注释 | 键值能改，那行 `; 守护：…800M…250M` 原样留着，和渲染出的 647/1293 自相矛盾 | Win32 Profile API 只能写"节 + 键 + 值"，没有写注释的能力 | 注释只在模板里写一次，且不写具体数值；装机的旧注释一次性正则为"由 params.json 渲染，手改会被覆盖" |
 
 ## 6. 关键接口与数据
 
@@ -296,6 +298,15 @@ schtasks /run /tn NotchMonUI
 - **新踩的坑**：见第 5 节三条（提权窗口收不到低完整性 `WM_COMMAND`、`FindWindow` 返回 0、多段 splice 锚点重复导致 `NotchMon.cpp` 翻倍到 10,205 行），以及备份与脚本同命令执行导致备份同样被写坏。
 - **验证**：编译三条通过；新 exe 173,056 B 部署启动（`start: v4 dpi=144 posX=770 size=700x48`、`taskbar: down at 360,27`）；管理页 584×488、放行名单 544×298 截图与收口前一致；`nm status` 出 `NotchMon 5.8.0`、账本行 `… 3750 毫秒前`、`界面句柄 GDI 21 · USER 9`，`--json` 有 `handles`；`ui.log` 无 `CRASH`；60 秒稳态 `CPU 0.13% 单核 / WS 16.8 MB / 私有 9.1 MB / 4 线程`（含启动的 209 秒均摊 0.87%）。
 - **回滚**：`git checkout -- src\NotchMon.cpp src\nm_status.h` 回到 `40cbb78`；只回滚第二阶段的画布可用 `diag\NotchMon.preFrame.cpp`；`diag\NotchMon.pre580.cpp` 已污染不可用。
+
+### 2026-12-12 · v5.8.1-dev · 口径合并：params.json 为唯一权威，ini 降级为渲染产物
+
+- **目标**：消灭"同一个阈值两套数"（`NotchMon.ini [guard]` 800/2000/250/240 与 `data\params.json` 647/2000/1293/240 并存），这也是《内存优化分析》6.2 点名要合的一处。
+- **文件**：`src\NotchMon.cpp`（`EnsureDefaultIni` 只写 `[ui]`；新增 `ParamInt` / `IniRender`；`LoadGuardCfg` 改为 params 优先并回写 ini）、`tools\nm_probe.ps1`（`mem` 增 `standby_purge_mb` 与对应 `why`）、`NotchMon.ini`（渲染结果 647/2000/1293/240 + 注释改写）、`.gitignore`（`data/` 属按机器生成的产物）、`ARCHITECTURE.md`（落点表与体量基线）。
+- **口径**：`params.json` 是唯一权威；`ini` 是它的渲染产物，启动时若与 params 不一致就 `WritePrivateProfileStringW` 刷成同一组数，一致则不动（不刷盘）。params 缺失时回退读 ini，`guard.log` 写 `配置 | ini | …` 以标明来源。
+- **新踩的坑**（详见第 5 节）：`strtod` 会把 exe 撑大 15 KB；`WritePrivateProfileStringW` 只能改键值、改不了注释。
+- **验证**：本机四组——① params 存在 → `配置 | params.json | 可用<647M … 待机>1293M`，ini 同步 647/1293；② 临时改名 params → `配置 | ini | …`（值仍 647/1293，来自上次渲染）；③ 恢复 params → 回到 `params.json`；④ 进程 `Responding=True`、`ui.log` 无 `CRASH`/`ui stall`。行数 5,481 → **5,500**（预算内）；exe 174,592 → 175,616 B（+1 KB）。
+- **回滚**：`git revert` 本提交；ini 旧文本在 `diag\ini_before.bak`，旧 exe 在 `diag\NotchMon_580_prev.exe`。
 
 ## 8. 下一个 AI 的开工顺序
 

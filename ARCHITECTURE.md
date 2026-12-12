@@ -38,7 +38,7 @@
 | 温度取值口径 | `TempDisplay()`（HWiNFO → Sens → 0） | 再写 `(g_tempPkg>0)?g_tempPkg:(…)` |
 | 字体 | `MkFont()`（8 个槽位是缓存，不是工厂） | 散落的 `CreateFontW` |
 | 状态文本 / JSON | `src\nm_status.h` 的 `nm_format_text/json` | UI 自己拼第二套字符串 |
-| 配置读取 | `IniGet/IniStr`、`LoadGuardCfg`（含钳位） | `GetPrivateProfileIntW`（非数字值一律回 0） |
+| 配置读取 | `IniGet/IniStr`、`LoadGuardCfg`（含钳位）；**守护阈值以 `data\params.json` 为唯一权威**（`ParamInt`），ini 由 `IniRender` 回写、降级为产物 | `GetPrivateProfileIntW`（非数字值一律回 0）；在别处再写一套阈值默认值 |
 | 日志 | `UiLog()`（带节流） | 事件回调里无节流刷盘 |
 | 命中区 | `g_hits / g_phits / g_thits` 表驱动 | 在 `WM_LBUTTONUP` 里写字面坐标 |
 | 进程/内存采样 | `IdleSample()`（单次约 30 ms，10 s 一拍） | 另起线程轮询 |
@@ -47,7 +47,7 @@
 ## 4. 熵增预算（硬门禁）
 
 - **只准一个主 .cpp**：`src\NotchMon.cpp`。新能力一律进这个文件。只有"必须是独立进程"或"独立子系统超过 1500 行"才允许新 .cpp，并在本节登记。
-- **总行数预算 5,500**。当前 5,377（v5.7.9 基线 5,463）。加功能要么在预算内，要么同一次提交先删等量代码。
+- **总行数预算 5,500**。当前 5,500（v5.8.1-dev；v5.7.9 基线 5,463、v5.8.0 5,377）。加功能要么在预算内，要么同一次提交先删等量代码。
 - **单次改动 ≤ 150 行新增**。超了说明没有复用已有落点，先找落点。
 - **复制粘贴超过 40 行算事故**。必须收口成函数或表，并把原位置补进第 3 节。
 - 分区注释每文件一份，不再新增"第 N 部分"标题；新函数放进所属层，不追加到文件末尾。
@@ -79,6 +79,6 @@
 
 **ADR-5 不嵌任务栏。** 跨进程父子窗口会被 DPI 二次换算，实测整块空白。用独立 popup 贴窗（`bar=overlay`）。
 
-## 8. 体量基线（v5.8.0，改完更新这一行）
+## 8. 体量基线（v5.8.1-dev，改完更新这一行）
 
-`src\NotchMon.cpp` 5,377 行 / 约 132 个顶层函数；`src\nm_status.h` 约 350 行；`nm.cpp`、`NotchMonSens.cpp`、`NotchMonGuard.cpp`、`installer\Installer.cpp` 各自独立编译。常驻开销：UI 工作集 5–15 MB、CPU 约 0.3–0.4% 单核（大头是每 10 秒一次的 129 进程采样）。安装包 exe 173,056 B。
+`src\NotchMon.cpp` 5,500 行 / 约 134 个顶层函数；`src\nm_status.h` 约 350 行；`nm.cpp`、`NotchMonSens.cpp`、`NotchMonGuard.cpp`、`installer\Installer.cpp` 各自独立编译。常驻开销：UI 工作集 5–15 MB、CPU 约 0.3–0.4% 单核（大头是每 10 秒一次的 129 进程采样）。安装包 exe 175,616 B（+1 KB，来自 params 读取；不许再引入 `strtod` 这类重库）。

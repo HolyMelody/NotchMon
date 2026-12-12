@@ -99,6 +99,7 @@ $params = [ordered]@{
         commit_danger_pct   = 95
         hardfault_high_s    = $hardFaultHigh
         standby_purge_pct   = $standbyPct
+        standby_purge_mb    = [int][math]::Round($standbyPct * $ramMB)
         free_low_pct        = $freePct
         cooldown_normal_s   = $cooldownNormal
         cooldown_danger_s   = $cooldownDanger
@@ -119,6 +120,7 @@ $params = [ordered]@{
         commit_danger_pct  = '留 5% 给页面文件增长与突发分配'
         hardfault_high_s   = '高于此值说明已在读盘换页，用户可感知'
         standby_purge_pct  = '待机 >= 8% RAM 且 空闲 < 2% RAM，双条件与门'
+        standby_purge_mb   = '把上面的比例换算成 MB，供 NotchMon.ini [guard] 直接取整渲染（避免浮点解析）'
         cooldown_normal_s  = '>= 4 倍回弹窗（30s），相位补偿，防振荡'
         cooldown_danger_s  = '危险区允许更快响应，但仍留一个回弹观察窗'
         trim_idle_s        = '低于 10 分钟空闲的进程很可能马上被切回'

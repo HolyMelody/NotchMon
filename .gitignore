@@ -19,6 +19,9 @@ policy.jsonl
 # 常驻采样（NotchMon.exe 每 10 秒重写一次）是运行时产物，不入库
 idle_hist.txt
 
+# 体检/记录产物：params.json、rec_*.csv、replay_suggest.json 都是按机器生成的，不入库
+data/
+
 
 # 空闲扫描的 C# 程序集缓存（首次用时自动重建，不入库）
 bin/

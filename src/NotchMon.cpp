@@ -3615,27 +3615,39 @@ static int g_thrashHits = 0;                       // 连续满足“紧 + 卡�
 static void GuardLog(const wchar_t* fmt, ...);   // 先声明：配置加载时就要写日志
 
 // 安装包不再内嵌 NotchMon.ini（windres 读 payload 里的 ini 会失败，历史坑）。
-// 改成程序启动时自愈：没有 ini 就在根目录写一份默认值，用户才有东西可改。
-// 已有就一个字都不碰 —— 升级、换机器都保留用户自己调过的阈值。
+// 改成程序启动时自愈：没有 ini 就在根目录写一份默认值。守护阈值不写死在这里——
+// 它们由 LoadGuardCfg 从 params.json 渲染（见下方 ParamNum），单一口径。
 static void EnsureDefaultIni(void)
 {
     if (!P_INI[0]) return;
     if (GetFileAttributesW(P_INI) != INVALID_FILE_ATTRIBUTES) return;
-    static const char kDefault[] =
-        "[ui]\r\n"
-        "mode=taskbar\r\n"
-        "bar=overlay\r\n"
-        "\r\n"
-        "[guard]\r\n"
-        "avail_mb=800\r\n"
-        "pages_in=2000\r\n"
-        "standby_mb=250\r\n"
-        "cooldown_s=240\r\n";
-    HANDLE f = CreateFileW(P_INI, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(f, kDefault, (DWORD)(sizeof(kDefault) - 1), &w, NULL);
-    CloseHandle(f);
+    WritePrivateProfileStringW(L"ui", L"mode", L"taskbar", P_INI);
+    WritePrivateProfileStringW(L"ui", L"bar", L"overlay", P_INI);
+}
+// params.json 是唯一权威，ini 只是它的渲染产物（《内存优化分析》6.2）。旧版两处各写一套数（ini 800 /
+// 公式 647），回放器永远对不上账；现在启动时以 params 为准并回写 ini。只认整数键：浮点解析（strtod）
+// 会把 exe 撑大约 15 KB，比例键由 probe 预先换算成 MB（standby_purge_mb）。
+static bool ParamInt(const char* key, int* out)
+{
+    static char js[8192]; static bool once = false, ok = false;
+    if (!once) {
+        once = true; wchar_t p[520]; PathUnder(p, 520, L"data\\params.json");
+        HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) { DWORD n = 0;
+            if (ReadFile(f, js, sizeof(js) - 1, &n, NULL) && n) { js[n] = 0; ok = true; }
+            CloseHandle(f); }
+    }
+    if (!ok) return false;
+    char pat[48]; _snprintf_s(pat, _TRUNCATE, "\"%s\":", key);
+    const char* q = strstr(js, pat); if (!q) return false;
+    q += strlen(pat); while (*q == ' ' || *q == '\t') q++;
+    *out = atoi(q); return true;
+}
+
+static void IniRender(const wchar_t* key, int v)
+{
+    if (!P_INI[0] || GetPrivateProfileIntW(L"guard", key, v, P_INI) == v) return;   // 一致就别刷盘
+    wchar_t b[16]; _snwprintf_s(b, 16, _TRUNCATE, L"%d", v); WritePrivateProfileStringW(L"guard", key, b, P_INI);
 }
 
 static int IniGet(const wchar_t* sec, const wchar_t* key, int def)
@@ -3666,11 +3678,8 @@ static int CfgEmbed(void)
     // Shell_TrayWnd，或直接以它为父窗口创建，都能“挂上”，但要么整块不渲染、要么位置
     // 差一截（跨进程 DPI 虚拟化）。所以真嵌一律按贴窗处理，ini 里的 bar=embed 只记录一行。
     wchar_t v[32]; IniStr(L"ui", L"bar", L"overlay", v, 32);
-    if (_wcsicmp(v, L"embed") == 0)
-    {
-        static bool once = false;
-        if (!once) { UiLog("ini bar=embed ignored (Win10 真嵌任务栏不渲染)，按贴窗运行\n"); once = true; }
-    }
+    static bool once = false;
+    if (_wcsicmp(v, L"embed") == 0 && !once) { UiLog("ini bar=embed ignored (Win10 真嵌任务栏不渲染)，按贴窗运行\n"); once = true; }
     return 0;
 }
 
@@ -3678,20 +3687,30 @@ static void LoadGuardCfg(void)
 {
     // 一律钳位：ini 是给人手改的，写错一个数不该让守护变成常驻清内存的怪兽
     int avail = IniGet(L"guard", L"avail_mb", 800);
-    if (avail < 200) avail = 200; if (avail > 8000) avail = 8000;
     int pages = IniGet(L"guard", L"pages_in", 2000);
-    if (pages < 100) pages = 100; if (pages > 100000) pages = 100000;
     int stdb = IniGet(L"guard", L"standby_mb", 250);
-    if (stdb < 50) stdb = 50; if (stdb > 8000) stdb = 8000;
     int cd = IniGet(L"guard", L"cooldown_s", 240);
+
+    // 体检产出的 params.json 一到就以它为准，并把 ini 刷成同一组数（单一来源，见 6.2）
+    int pAv = 0, pHf = 0, pCd = 0, pStb = 0; bool fromP = false;
+    if (ParamInt("avail_low_mb", &pAv)) { avail = pAv; fromP = true; }
+    if (ParamInt("hardfault_high_s", &pHf)) { pages = pHf; fromP = true; }
+    if (ParamInt("cooldown_normal_s", &pCd)) { cd = pCd; fromP = true; }
+    if (ParamInt("standby_purge_mb", &pStb)) { stdb = pStb; fromP = true; }
+
+    if (avail < 200) avail = 200; if (avail > 8000) avail = 8000;
+    if (pages < 100) pages = 100; if (pages > 100000) pages = 100000;
+    if (stdb < 50) stdb = 50; if (stdb > 8000) stdb = 8000;
     if (cd < 60) cd = 60; if (cd > 3600) cd = 3600;
+
+    if (fromP) { IniRender(L"avail_mb", avail); IniRender(L"pages_in", pages); IniRender(L"standby_mb", stdb); IniRender(L"cooldown_s", cd); }
 
     g_cfgAvailMB   = (unsigned long long)avail;
     g_cfgPagesIn   = (long long)pages;
     g_cfgStandbyMB = (unsigned long long)stdb;
     g_cfgCooldown  = (DWORD)cd * 1000;
-    GuardLog(L"配置 | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
-             g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
+    GuardLog(L"配置 | %s | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
+             fromP ? L"params.json" : L"ini", g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
 }
 
 static void PdhInit(void)

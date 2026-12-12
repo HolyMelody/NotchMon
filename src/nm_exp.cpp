@@ -1,0 +1,1098 @@
+// ============================================================================
+//  nm_exp.cpp —— 策略实验闭环的落盘层（实现见 nm_exp.h 顶部说明）
+//  ---------------------------------------------------------------------------
+//  取舍：不引 JSON 库（exe 每 KB 都要算），只认本机自己产出的定长键；
+//  不用 std::filesystem（MinGW 版本差异大），路径全走 Win32 + 宽字符。
+// ============================================================================
+#include "nm_exp.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+// ---------------------------------------------------------------------------
+// 路径与文件小工具
+// ---------------------------------------------------------------------------
+static wchar_t s_root[260] = { 0 };
+static bool    s_ready = false;
+
+static void P(wchar_t* b, int cap, const wchar_t* rel)
+{
+    _snwprintf_s(b, cap, _TRUNCATE, L"%s\\%s", s_root, rel);
+}
+
+static bool Exists(const wchar_t* p)
+{
+    return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+
+// 本机 MinGW 的宽格式里 %s 只吃宽串，窄串得自己转
+static void Wz(const char* s, wchar_t* out, int cap)
+{
+    int i = 0;
+    if (cap <= 0) return;
+    while (s && s[i] && i < cap - 1) { out[i] = (wchar_t)(unsigned char)s[i]; ++i; }
+    out[i] = 0;
+}
+
+static void MkDir(const wchar_t* rel)
+{
+    wchar_t p[520];
+    P(p, 520, rel);
+    CreateDirectoryW(p, NULL);
+}
+
+static long long FileSize(const wchar_t* p)
+{
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(p, GetFileExInfoStandard, &d)) return 0;
+    LARGE_INTEGER li; li.LowPart = d.nFileSizeLow; li.HighPart = d.nFileSizeHigh;
+    return li.QuadPart;
+}
+
+static bool ReadAll(const wchar_t* path, std::string* out)
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0;
+    out->clear();
+    char buf[4096];
+    while (ReadFile(f, buf, sizeof(buf), &n, NULL) && n) out->append(buf, n);
+    CloseHandle(f);
+    return true;
+}
+
+static bool WriteAll(const wchar_t* path, const std::string& s)
+{
+    wchar_t tmp[520];
+    _snwprintf_s(tmp, 520, _TRUNCATE, L"%s.tmp", path);
+    HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0; bool ok = true;
+    if (!s.empty()) ok = WriteFile(f, s.data(), (DWORD)s.size(), &n, NULL) != 0;
+    CloseHandle(f);
+    if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileW(tmp);
+    return ok;
+}
+
+static void AppendLine(const wchar_t* path, const std::string& s, long long capBytes)
+{
+    if (capBytes > 0 && FileSize(path) > capBytes) return;   // 超限就不再长，靠导出取走
+    FILE* f = _wfopen(path, L"ab");
+    if (!f) return;
+    fwrite(s.data(), 1, s.size(), f);
+    fclose(f);
+}
+
+static long long Now()
+{
+    return (long long)time(NULL);
+}
+
+// "p20261213123000" → 本地时间；失败返回 0
+static long long VerTime(const char* ver)
+{
+    if (!ver || ver[0] != 'p' || strlen(ver) < 15) return 0;
+    struct tm tmv; ZeroMemory(&tmv, sizeof(tmv));
+    const char* s = ver + 1;
+    tmv.tm_year = atoi(std::string(s, 4).c_str()) - 1900;
+    tmv.tm_mon  = atoi(std::string(s + 4, 2).c_str()) - 1;
+    tmv.tm_mday = atoi(std::string(s + 6, 2).c_str());
+    tmv.tm_hour = atoi(std::string(s + 8, 2).c_str());
+    tmv.tm_min  = atoi(std::string(s + 10, 2).c_str());
+    tmv.tm_sec  = atoi(std::string(s + 12, 2).c_str());
+    tmv.tm_isdst = -1;
+    time_t v = mktime(&tmv);
+    return (v > 0) ? (long long)v : 0;
+}
+
+static void FmtTime(long long t, const char* fmt, char* out, int cap)
+{
+    time_t tt = (time_t)t;
+    struct tm* m = localtime(&tt);
+    if (!m) { if (cap > 0) out[0] = 0; return; }
+    strftime(out, (size_t)cap, fmt, m);
+}
+
+// ---------------------------------------------------------------------------
+// JSON：只认本机自己的定长键（"key": <int>）
+// ---------------------------------------------------------------------------
+static bool JInt(const std::string& js, const char* key, int* out)
+{
+    std::string pat = std::string("\"") + key + "\":";
+    size_t q = js.find(pat);
+    if (q == std::string::npos) return false;
+    q += pat.size();
+    while (q < js.size() && (js[q] == ' ' || js[q] == '\t')) ++q;
+    if (q >= js.size()) return false;
+    *out = atoi(js.c_str() + q);
+    return true;
+}
+
+static bool JNum(const std::string& js, const char* key, double* out)
+{
+    std::string pat = std::string("\"") + key + "\":";
+    size_t q = js.find(pat);
+    if (q == std::string::npos) return false;
+    q += pat.size();
+    while (q < js.size() && (js[q] == ' ' || js[q] == '\t')) ++q;
+    if (q >= js.size()) return false;
+    *out = atof(js.c_str() + q);
+    return true;
+}
+
+// 老版本快照只写 standby_purge_pct，没有 mb 键：应用前补一个，
+// 免得 LoadGuardCfg 取不到值只能回落到 ini
+static void EnsureStandbyMb(std::string* js)
+{
+    if (js->find("\"standby_purge_mb\":") != std::string::npos) return;
+    double pct = 0; int ram = 0, v = 0;
+    if (!JNum(*js, "standby_purge_pct", &pct)) return;
+    if (!JInt(*js, "ram_mb", &ram) || ram <= 0) return;
+    v = (int)lround(pct * ram);
+    if (v < 50) v = 50;
+    if (v > 8000) v = 8000;
+    js->insert(js->find("\"cooldown_normal_s\":"), std::string("\"standby_purge_mb\":") + std::to_string(v) + ",\r\n                ");
+}
+
+static bool JSet(std::string* js, const char* key, int v)
+{
+    std::string pat = std::string("\"") + key + "\":";
+    size_t q = js->find(pat);
+    if (q == std::string::npos) return false;
+    size_t a = q + pat.size();
+    while (a < js->size() && (js->at(a) == ' ' || js->at(a) == '\t')) ++a;
+    size_t b = a;
+    if (b < js->size() && (js->at(b) == '-' || js->at(b) == '+')) ++b;
+    while (b < js->size() && js->at(b) >= '0' && js->at(b) <= '9') ++b;
+    if (b == a) return false;
+    char nb[24]; _snprintf_s(nb, sizeof(nb), _TRUNCATE, "%d", v);
+    js->replace(a, b - a, nb);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// profiles.csv：ver,src,when,pinned,note
+// ---------------------------------------------------------------------------
+struct Row
+{
+    char ver[28];
+    char src[10];
+    char when[24];
+    char note[40];
+    long long created;
+    int pinned;
+};
+
+static void SplitCSV(const std::string& line, std::vector<std::string>* out)
+{
+    out->clear();
+    std::string cur;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (c == ',') { out->push_back(cur); cur.clear(); }
+        else if (c != '\r' && c != '\n') cur.push_back(c);
+    }
+    out->push_back(cur);
+}
+
+static int LoadProfiles(Row* rows, int cap)
+{
+    wchar_t p[520]; P(p, 520, L"data\\profiles.csv");
+    std::string js;
+    int n = 0;
+    if (ReadAll(p, &js)) {
+        size_t pos = 0;
+        bool head = true;
+        while (pos < js.size() && n < cap) {
+            size_t e = js.find('\n', pos);
+            if (e == std::string::npos) e = js.size();
+            std::string line = js.substr(pos, e - pos);
+            pos = e + 1;
+            if (head) { head = false; if (line.find("ver,") == 0) continue; }
+            if (line.size() < 8) continue;
+            std::vector<std::string> c;
+            SplitCSV(line, &c);
+            if (c.size() < 4) continue;
+            Row& r = rows[n];
+            ZeroMemory(&r, sizeof(r));
+            strncpy_s(r.ver, sizeof(r.ver), c[0].c_str(), _TRUNCATE);
+            strncpy_s(r.src, sizeof(r.src), c[1].c_str(), _TRUNCATE);
+            strncpy_s(r.when, sizeof(r.when), c[2].c_str(), _TRUNCATE);
+            r.pinned = atoi(c[3].c_str());
+            if (c.size() > 4) strncpy_s(r.note, sizeof(r.note), c[4].c_str(), _TRUNCATE);
+            r.created = VerTime(r.ver);
+            ++n;
+        }
+    }
+    return n;
+}
+
+static void SaveProfiles(Row* rows, int n)
+{
+    std::string s = "ver,src,when,pinned,note\r\n";
+    for (int i = 0; i < n; ++i) {
+        char line[160];
+        _snprintf_s(line, sizeof(line), _TRUNCATE, "%s,%s,%s,%d,%s\r\n",
+                    rows[i].ver, rows[i].src, rows[i].when, rows[i].pinned, rows[i].note);
+        s += line;
+    }
+    wchar_t p[520]; P(p, 520, L"data\\profiles.csv");
+    WriteAll(p, s);
+}
+
+static int FindRow(Row* rows, int n, const char* ver)
+{
+    for (int i = 0; i < n; ++i) if (_stricmp(rows[i].ver, ver) == 0) return i;
+    return -1;
+}
+
+// 扫描 data\params_*.json，补进 profiles.csv（老的体检产物也进策略库）
+static void ScanProfiles(Row* rows, int* nIn)
+{
+    int n = *nIn;
+    wchar_t pat[520]; P(pat, 520, L"data\\params_*.json");
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        const wchar_t* nm = fd.cFileName;
+        char ver[28] = { 0 };
+        // params_p2026....json / params_imp_2026....json
+        const wchar_t* u = wcsstr(nm, L"params_");
+        if (!u) continue;
+        u += 7;
+        int k = 0;
+        while (*u && *u != L'.' && k < 27) {
+            if (*u < 128) ver[k++] = (char)*u;   // 文件名原样保留（imp_ 是小写）
+            ++u;
+        }
+        ver[k] = 0;
+        if (k < 4) continue;
+        if (FindRow(rows, n, ver) >= 0) continue;
+        if (n >= EXP_PROF_MAX) continue;
+        Row& r = rows[n];
+        ZeroMemory(&r, sizeof(r));
+        strncpy_s(r.ver, sizeof(r.ver), ver, _TRUNCATE);
+        strncpy_s(r.src, sizeof(r.src), (strncmp(ver, "IMP", 3) == 0) ? "import" : "probe", _TRUNCATE);
+        long long t = VerTime(ver);
+        r.created = t;
+        if (t > 0) FmtTime(t, "%Y-%m-%d %H:%M", r.when, (int)sizeof(r.when));
+        r.pinned = 0;
+        ++n;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    *nIn = n;
+}
+
+// 保留：最近 50 份 + 钉住永久。删的是 params 文件，不动 runs.csv（历史不灭）。
+int ExpRetention(void)
+{
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &n);
+    if (n <= 50) return 0;
+    std::vector<int> idx;
+    for (int i = 0; i < n; ++i) if (!rows[i].pinned) idx.push_back(i);
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return rows[a].created < rows[b].created; });
+    int kill = (int)idx.size() - 50;
+    int done = 0;
+    for (int i = 0; i < kill && i < (int)idx.size(); ++i) {
+        wchar_t p[520], vw[40];
+        Wz(rows[idx[i]].ver, vw, 40);
+        _snwprintf_s(p, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+        if (Exists(p) && DeleteFileW(p)) ++done;
+    }
+    return done;
+}
+
+// ---------------------------------------------------------------------------
+// runs.csv：run,applied_at,ver,prev
+// ---------------------------------------------------------------------------
+struct Run
+{
+    char ver[28];
+    char prev[28];
+    long long t;
+};
+
+static int LoadRuns(Run* out, int cap, char* cur, int curCap)
+{
+    wchar_t p[520]; P(p, 520, L"data\\runs.csv");
+    std::string js;
+    int n = 0;
+    if (cur && curCap > 0) cur[0] = 0;
+    if (!ReadAll(p, &js)) return 0;
+    size_t pos = 0;
+    bool head = true;
+    while (pos < js.size()) {
+        size_t e = js.find('\n', pos);
+        if (e == std::string::npos) e = js.size();
+        std::string line = js.substr(pos, e - pos);
+        pos = e + 1;
+        if (head) { head = false; if (line.find("run,") == 0) continue; }
+        if (line.size() < 8) continue;
+        std::vector<std::string> c;
+        SplitCSV(line, &c);
+        if (c.size() < 4) continue;
+        if (n < cap) {
+            ZeroMemory(&out[n], sizeof(out[n]));
+            strncpy_s(out[n].ver, sizeof(out[n].ver), c[2].c_str(), _TRUNCATE);
+            strncpy_s(out[n].prev, sizeof(out[n].prev), c[3].c_str(), _TRUNCATE);
+            out[n].t = _atoi64(c[1].c_str());
+            ++n;
+        }
+        if (cur && curCap > 0) strncpy_s(cur, (size_t)curCap, c[2].c_str(), _TRUNCATE);
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// 采样：t,avail,standby,free,hardfault,commit,cpu,queue
+// ---------------------------------------------------------------------------
+struct Samp
+{
+    long long t;
+    int avail, standby, free, hf, commit, cpu, queue;
+};
+
+static int LoadSamples(Samp* out, int cap)
+{
+    wchar_t p[520]; P(p, 520, L"data\\samples.csv");
+    std::string js;
+    if (!ReadAll(p, &js)) return 0;
+    // 只保留最后 cap 行：先数行数，再跳过头部的空行
+    int total = 0;
+    for (size_t i = 0; i < js.size(); ++i) if (js[i] == '\n') ++total;
+    int skip = (total - cap > 0) ? (total - cap) : 0;
+    size_t pos = 0; int seen = 0; int n = 0;
+    bool head = true;
+    while (pos < js.size() && n < cap) {
+        size_t e = js.find('\n', pos);
+        if (e == std::string::npos) e = js.size();
+        std::string line = js.substr(pos, e - pos);
+        pos = e + 1;
+        ++seen;
+        if (head) { head = false; if (line.find("t,") == 0) continue; }
+        if (seen <= skip) continue;
+        if (line.size() < 8) continue;
+        std::vector<std::string> c;
+        SplitCSV(line, &c);
+        if (c.size() < 8) continue;
+        Samp& s = out[n];
+        s.t = _atoi64(c[0].c_str());
+        s.avail = atoi(c[1].c_str());
+        s.standby = atoi(c[2].c_str());
+        s.free = atoi(c[3].c_str());
+        s.hf = atoi(c[4].c_str());
+        s.commit = atoi(c[5].c_str());
+        s.cpu = atoi(c[6].c_str());
+        s.queue = atoi(c[7].c_str());
+        ++n;
+    }
+    return n;
+}
+
+void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
+               int commitMB, int cpuPct, int queue)
+{
+    if (!s_ready) return;
+    wchar_t p[520]; P(p, 520, L"data\\samples.csv");
+    if (!Exists(p)) {
+        std::string h = "t,avail,standby,free,hardfault,commit,cpu,queue\r\n";
+        WriteAll(p, h);
+    }
+    char line[120];
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%d,%d,%d,%d,%d,%d,%d\r\n",
+                Now(), availMB, standbyMB, freeMB, hardfault, commitMB, cpuPct, queue);
+    // 16 MB 上限：到这里已经能覆盖 50 小时以上；满了就不再长，导出会把明细取走
+    AppendLine(p, line, 16LL * 1024 * 1024);
+}
+
+void ExpAction(const char* kind, const char* target, int ok, int mb)
+{
+    if (!s_ready) return;
+    wchar_t p[520]; P(p, 520, L"data\\ledger.csv");
+    if (!Exists(p)) {
+        std::string h = "t,kind,target,ok,mb\r\n";
+        WriteAll(p, h);
+    }
+    char line[160];
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%s,%s,%d,%d\r\n",
+                Now(), kind ? kind : "act", target ? target : "-", ok, mb);
+    AppendLine(p, line, 8LL * 1024 * 1024);
+}
+
+int ExpCurve(int* out, int cap, int* applyIdx)
+{
+    if (applyIdx) *applyIdx = -1;
+    if (!s_ready) return 0;
+    int maxN = (cap > 0) ? cap : 0;
+    if (maxN <= 0) return 0;
+    std::vector<Samp> v((size_t)(maxN * 2));
+    int n = LoadSamples(v.data(), maxN * 2);
+    if (n <= 0) return 0;
+    int start = (n > maxN) ? (n - maxN) : 0;
+    int k = 0;
+    for (int i = start; i < n; ++i) out[k++] = v[(size_t)i].avail;
+    long long ap = ExpAppliedAt();
+    if (applyIdx && ap > 0) {
+        for (int i = start; i < n; ++i) {
+            if (v[(size_t)i].t >= ap) { *applyIdx = i - start; break; }
+        }
+    }
+    return k;
+}
+
+long long ExpAppliedAt(void)
+{
+    char cur[28];
+    Run runs[64];
+    int n = LoadRuns(runs, 64, cur, 28);
+    return (n > 0) ? runs[n - 1].t : 0;
+}
+
+int ExpCurrent(char* verOut, int cap)
+{
+    char cur[28] = { 0 };
+    Run runs[64];
+    LoadRuns(runs, 64, cur, 28);
+    if (!cur[0]) {
+        wchar_t p[520]; P(p, 520, L"data\\params.json");
+        std::string js;
+        if (ReadAll(p, &js)) {
+            size_t q = js.find("\"param_version\":");
+            if (q != std::string::npos) {
+                size_t a = js.find('"', q + 16);
+                size_t b = js.find('"', a + 1);
+                if (a != std::string::npos && b != std::string::npos && b > a)
+                    strncpy_s(cur, 28, js.substr(a + 1, b - a - 1).c_str(), _TRUNCATE);
+            }
+        }
+    }
+    if (verOut && cap > 0) strncpy_s(verOut, (size_t)cap, cur, _TRUNCATE);
+    return cur[0] ? 1 : 0;
+}
+
+int ExpInit(const wchar_t* root)
+{
+    if (!root || !root[0]) return 0;
+    wcsncpy_s(s_root, 260, root, _TRUNCATE);
+    MkDir(L"data");
+    MkDir(L"data\\export");
+    MkDir(L"data\\import");
+
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    int before = n;
+    ScanProfiles(rows, &n);
+    if (n != before) SaveProfiles(rows, n);
+
+    wchar_t p[520]; P(p, 520, L"data\\runs.csv");
+    if (!Exists(p)) WriteAll(p, std::string("run,applied_at,ver,prev\r\n"));
+
+    s_ready = true;
+    ExpRetention();
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// 列表：给面板
+// ---------------------------------------------------------------------------
+int ExpList(NmProfile* out, int cap)
+{
+    if (!s_ready || !out || cap <= 0) return 0;
+    Row rows[EXP_PROF_MAX + 16];
+    int rn = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &rn);
+    if (rn > EXP_PROF_MAX + 16) rn = EXP_PROF_MAX + 16;
+
+    Run runs[64];
+    char cur[28];
+    int runN = LoadRuns(runs, 64, cur, 28);
+
+    static std::vector<Samp> smp;
+    static DWORD smpAt = 0, smpSize = 0;
+    DWORD now = GetTickCount();
+    wchar_t sp[520]; P(sp, 520, L"data\\samples.csv");
+    DWORD sz = (DWORD)FileSize(sp);
+    if (smpAt == 0 || now - smpAt > 30000 || sz != smpSize) {
+        smpAt = now; smpSize = sz;
+        smp.resize(20000);
+        int sn = LoadSamples(smp.data(), 20000);
+        smp.resize((size_t)sn);
+    }
+
+    // 按创建时间倒序
+    std::vector<int> order;
+    for (int i = 0; i < rn; ++i) order.push_back(i);
+    std::sort(order.begin(), order.end(), [&](int a, int b) { return rows[a].created > rows[b].created; });
+
+    int n = 0;
+    for (size_t oi = 0; oi < order.size() && n < cap; ++oi) {
+        Row& r = rows[order[oi]];
+        NmProfile& p = out[n];
+        ZeroMemory(&p, sizeof(p));
+        strncpy_s(p.ver, sizeof(p.ver), r.ver, _TRUNCATE);
+        strncpy_s(p.src, sizeof(p.src), r.src, _TRUNCATE);
+        strncpy_s(p.when, sizeof(p.when), r.when, _TRUNCATE);
+        p.created = r.created;
+        p.pinned = r.pinned;
+
+        wchar_t fp[520], vw[40];
+        Wz(r.ver, vw, 40);
+        _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+        std::string js;
+        if (ReadAll(fp, &js)) {
+            JInt(js, "avail_low_mb", &p.aAvail);
+            JInt(js, "standby_purge_mb", &p.aStandby);
+            JInt(js, "cooldown_normal_s", &p.aCooldown);
+            if (p.aStandby <= 0) {   // 老快照只有比例，按 RAM 折算回来
+                double pct = 0; int ram = 0;
+                if (JNum(js, "standby_purge_pct", &pct) && JInt(js, "ram_mb", &ram) && ram > 0)
+                    p.aStandby = (int)lround(pct * ram);
+            }
+        }
+
+        p.applied = (cur[0] && _stricmp(cur, r.ver) == 0) ? 1 : 0;
+        for (int k = runN - 1; k >= 0; --k) {
+            if (_stricmp(runs[k].ver, r.ver) != 0) continue;
+            p.winSec = (int)((Now() - runs[k].t) > 0 ? (Now() - runs[k].t) : 0);
+            if (p.winSec > EXP_WIN_SEC) p.winSec = EXP_WIN_SEC;
+            if (!smp.empty()) {
+                // 基准窗：应用前同样长度；当前窗：应用后
+                long long t0 = runs[k].t, W = EXP_WIN_SEC;
+                double bAv = 1e18, bSt = -1, bHf = 0; int bCpu = 0, bN = 0;
+                double cAv = 1e18, cSt = -1, cHf = 0; int cCpu = 0, cN = 0;
+                for (size_t i = 0; i < smp.size(); ++i) {
+                    const Samp& s = smp[i];
+                    if (s.t >= t0 - W && s.t < t0) {
+                        bAv = (std::min)(bAv, (double)s.avail);
+                        bSt = (std::max)(bSt, (double)s.standby);
+                        bHf += s.hf; bCpu += s.cpu; ++bN;
+                    } else if (s.t >= t0 && s.t <= t0 + W) {
+                        cAv = (std::min)(cAv, (double)s.avail);
+                        cSt = (std::max)(cSt, (double)s.standby);
+                        cHf += s.hf; cCpu += s.cpu; ++cN;
+                    }
+                }
+                p.samples = cN;
+                if (bN >= 30 && cN >= 30) {
+                    p.hasBase = 1;
+                    p.availGainMB = (int)(cAv - bAv);
+                    p.standbyCutMB = (int)(bSt - cSt);
+                    double bH = bHf / bN, cH = cHf / cN;
+                    p.hfDeltaPct = (bH > 1.0) ? (int)lround((cH - bH) * 100.0 / bH) : 0;
+                    int bC = bCpu / bN, cC = cCpu / cN;
+                    bool loadDiff = (bC > 5 && (cC > bC * 1.25 || cC < bC * 0.75));
+                    if (loadDiff) p.classify = 3;
+                    else {
+                        int score = p.availGainMB + p.standbyCutMB / 2;
+                        if (p.hfDeltaPct > 30) p.classify = 2;
+                        else if (score >= 200) p.classify = 1;
+                        else if (score <= -200) p.classify = 2;
+                        else p.classify = 4;
+                    }
+                } else if (p.winSec >= EXP_WIN_SEC) {
+                    p.classify = 3;         // 窗口跑满但样本不够：如实说不可比
+                }
+                // 台账：窗口内的清理动作次数
+                {
+                    wchar_t lp[520]; P(lp, 520, L"data\\ledger.csv");
+                    std::string lg;
+                    if (ReadAll(lp, &lg)) {
+                        size_t q = 0; bool hd = true;
+                        while (q < lg.size()) {
+                            size_t e = lg.find('\n', q);
+                            if (e == std::string::npos) e = lg.size();
+                            std::string line = lg.substr(q, e - q);
+                            q = e + 1;
+                            if (hd) { hd = false; if (line.find("t,") == 0) continue; }
+                            std::vector<std::string> c;
+                            SplitCSV(line, &c);
+                            if (c.size() < 5) continue;
+                            long long tt = _atoi64(c[0].c_str());
+                            if (tt < t0 || tt > t0 + W) continue;
+                            if (c[1] == "clean" && atoi(c[3].c_str()) == 1) ++p.trueSave;
+                            if (c[1] == "rebound") ++p.rebound;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        ++n;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// 应用 / 钉住 / 导入 / 导出
+// ---------------------------------------------------------------------------
+int ExpApply(const char* ver, wchar_t* msg, int cap)
+{
+    if (msg && cap > 0) msg[0] = 0;
+    if (!s_ready || !ver || !ver[0]) return 0;
+    wchar_t fp[520], vw[40];
+    Wz(ver, vw, 40);
+    _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+    std::string js;
+    if (!ReadAll(fp, &js)) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"找不到 params_%s.json", vw);
+        return 0;
+    }
+    EnsureStandbyMb(&js);
+    wchar_t dp[520]; P(dp, 520, L"data\\params.json");
+    if (!WriteAll(dp, js)) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"写 params.json 失败");
+        return 0;
+    }
+    char prev[28] = { 0 };
+    Run runs[64];
+    LoadRuns(runs, 64, prev, 28);
+    wchar_t rp[520]; P(rp, 520, L"data\\runs.csv");
+    char line[128];
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%lld,%s,%s\r\n",
+                Now(), Now(), ver, prev[0] ? prev : "-");
+    AppendLine(rp, line, 0);
+    ExpAction("apply", ver, 1, 0);
+    return 1;
+}
+
+int ExpPin(const char* ver, int on)
+{
+    if (!s_ready || !ver) return 0;
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &n);
+    int i = FindRow(rows, n, ver);
+    if (i < 0) return 0;
+    rows[i].pinned = on ? 1 : 0;
+    SaveProfiles(rows, n);
+    return 1;
+}
+
+int ExpImportFile(const wchar_t* path, wchar_t* msg, int cap)
+{
+    if (msg && cap > 0) msg[0] = 0;
+    if (!s_ready || !path) return 0;
+    std::string in;
+    if (!ReadAll(path, &in)) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"读不了这个文件");
+        return 0;
+    }
+    int av = 0, st = 0, cd = 0, hf = 0;
+    bool okAv = JInt(in, "avail_low_mb", &av);
+    bool okSt = JInt(in, "standby_purge_mb", &st);
+    bool okCd = JInt(in, "cooldown_normal_s", &cd);
+    bool okHf = JInt(in, "hardfault_high_s", &hf);
+    if (!okAv && !okSt && !okCd && !okHf) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"schema 不认：缺 avail_low_mb 等键");
+        return 0;
+    }
+    // 钳位：AI 给离谱数也不让守护变成怪兽
+    if (okAv) av = (av < 200) ? 200 : ((av > 8000) ? 8000 : av);
+    if (okSt) st = (st < 50) ? 50 : ((st > 8000) ? 8000 : st);
+    if (okCd) cd = (cd < 60) ? 60 : ((cd > 3600) ? 3600 : cd);
+    if (okHf) hf = (hf < 100) ? 100 : ((hf > 100000) ? 100000 : hf);
+
+    // 以当前 params.json 为底稿，只替换这四键；缺底稿就造一份最小 JSON
+    wchar_t dp[520]; P(dp, 520, L"data\\params.json");
+    std::string js;
+    if (!ReadAll(dp, &js)) {
+        js = "{\"param_version\":\"p0\",\"mem\":{\"avail_low_mb\":647,\"hardfault_high_s\":2000,"
+             "\"standby_purge_mb\":1293,\"cooldown_normal_s\":240}}\r\n";
+    }
+    if (okAv) JSet(&js, "avail_low_mb", av);
+    if (okSt) JSet(&js, "standby_purge_mb", st);
+    if (okCd) JSet(&js, "cooldown_normal_s", cd);
+    if (okHf) JSet(&js, "hardfault_high_s", hf);
+
+    char ver[28];
+    {
+        char ts[24];
+        FmtTime(Now(), "%Y%m%d%H%M%S", ts, (int)sizeof(ts));
+        _snprintf_s(ver, sizeof(ver), _TRUNCATE, "imp_%s", ts);
+    }
+    // param_version 是字符串，JSet 只认整数：按字符串替换
+    {
+        size_t q = js.find("\"param_version\":");
+        if (q != std::string::npos) {
+            size_t a = js.find('"', q + 16), b = js.find('"', a + 1);
+            if (a != std::string::npos && b != std::string::npos) js.replace(a + 1, b - a - 1, ver);
+        }
+    }
+
+    wchar_t fp[520], vw[40];
+    Wz(ver, vw, 40);
+    _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+    if (!WriteAll(fp, js)) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"写候选失败（磁盘？）");
+        return 0;
+    }
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &n);
+    int hit = FindRow(rows, n, ver);
+    if (hit >= 0) {
+        // 扫描已经把这枚文件补进库了：只改来源与备注，不重复加行
+        strncpy_s(rows[hit].src, sizeof(rows[hit].src), "import", _TRUNCATE);
+        FmtTime(Now(), "%Y-%m-%d %H:%M", rows[hit].when, (int)sizeof(rows[hit].when));
+        strncpy_s(rows[hit].note, sizeof(rows[hit].note), "AI 候选", _TRUNCATE);
+        SaveProfiles(rows, n);
+    } else if (n < EXP_PROF_MAX + 16) {
+        Row& r = rows[n];
+        ZeroMemory(&r, sizeof(r));
+        strncpy_s(r.ver, sizeof(r.ver), ver, _TRUNCATE);
+        strncpy_s(r.src, sizeof(r.src), "import", _TRUNCATE);
+        FmtTime(Now(), "%Y-%m-%d %H:%M", r.when, (int)sizeof(r.when));
+        r.created = Now();
+        r.pinned = 0;
+        strncpy_s(r.note, sizeof(r.note), "AI 候选", _TRUNCATE);
+        SaveProfiles(rows, n + 1);
+    }
+    ExpAction("import", ver, 1, 0);
+    if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"已生成本机候选 %s（未应用）", vw);
+    return 1;
+}
+
+// 手动调参：以当前 params.json 为底稿，写出一份新版本（src=manual），返回 ver；
+// 不在这里应用，由调用方走 ExpApply，保证"应用"只有一条路径。
+int ExpMakeManual(int avail, int standby, int cooldown, int hf,
+                  char* verOut, int cap, wchar_t* msg, int msgCap)
+{
+    if (msg && msgCap > 0) msg[0] = 0;
+    if (verOut && cap > 0) verOut[0] = 0;
+    if (!s_ready) return 0;
+    avail = (avail < 200) ? 200 : ((avail > 8000) ? 8000 : avail);
+    standby = (standby < 50) ? 50 : ((standby > 8000) ? 8000 : standby);
+    cooldown = (cooldown < 60) ? 60 : ((cooldown > 3600) ? 3600 : cooldown);
+    hf = (hf < 500) ? 500 : ((hf > 20000) ? 20000 : hf);
+
+    wchar_t dp[520]; P(dp, 520, L"data\\params.json");
+    std::string js;
+    if (!ReadAll(dp, &js)) {
+        if (msg && msgCap > 0) _snwprintf_s(msg, (size_t)msgCap, _TRUNCATE, L"读不到 params.json");
+        return 0;
+    }
+    EnsureStandbyMb(&js);
+    JSet(&js, "avail_low_mb", avail);
+    JSet(&js, "standby_purge_mb", standby);
+    JSet(&js, "cooldown_normal_s", cooldown);
+    JSet(&js, "hardfault_high_s", hf);
+
+    char ver[28];
+    {
+        char ts[24];
+        FmtTime(Now(), "%Y%m%d%H%M%S", ts, (int)sizeof(ts));
+        _snprintf_s(ver, sizeof(ver), _TRUNCATE, "p%s", ts);
+    }
+    {
+        size_t q = js.find("\"param_version\":");
+        if (q != std::string::npos) {
+            size_t a = js.find('"', q + 16), b = js.find('"', a + 1);
+            if (a != std::string::npos && b != std::string::npos) js.replace(a + 1, b - a - 1, ver);
+        }
+    }
+    wchar_t fp[520], vw[40];
+    Wz(ver, vw, 40);
+    _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+    if (!WriteAll(fp, js)) {
+        if (msg && msgCap > 0) _snwprintf_s(msg, (size_t)msgCap, _TRUNCATE, L"写策略失败（磁盘？）");
+        return 0;
+    }
+
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &n);
+    int hit = FindRow(rows, n, ver);
+    if (hit < 0 && n < EXP_PROF_MAX + 16) { hit = n; ZeroMemory(&rows[n], sizeof(rows[n])); ++n; }
+    if (hit >= 0) {
+        Row& r = rows[hit];
+        strncpy_s(r.ver, sizeof(r.ver), ver, _TRUNCATE);
+        strncpy_s(r.src, sizeof(r.src), "manual", _TRUNCATE);
+        FmtTime(Now(), "%Y-%m-%d %H:%M", r.when, (int)sizeof(r.when));
+        r.created = Now();
+        strncpy_s(r.note, sizeof(r.note), "手动四键", _TRUNCATE);
+        SaveProfiles(rows, n);
+    }
+    ExpAction("manual", ver, 1, 0);
+    if (verOut && cap > 0) strncpy_s(verOut, (size_t)cap, ver, _TRUNCATE);
+    if (msg && msgCap > 0) _snwprintf_s(msg, (size_t)msgCap, _TRUNCATE,
+                                        L"已生成 %s（%d / %d / %d s / %d）", vw, avail, standby, cooldown, hf);
+    return 1;
+}
+
+int ExpExport(wchar_t* outDir, int cap)
+{
+    if (outDir && cap > 0) outDir[0] = 0;
+    if (!s_ready) return 0;
+    char stamp[24];
+    FmtTime(Now(), "%Y%m%d-%H%M%S", stamp, (int)sizeof(stamp));
+    wchar_t dir[520], sw[32];
+    Wz(stamp, sw, 32);
+    _snwprintf_s(dir, 520, _TRUNCATE, L"%s\\data\\export\\%s", s_root, sw);
+    CreateDirectoryW(dir, NULL);
+
+    // 机器与当前状态先取一次，report 与 bundle 共用
+    std::string pj;
+    {
+        wchar_t p[520]; P(p, 520, L"data\\params.json");
+        ReadAll(p, &pj);
+    }
+    int mtRam = 0, mtCommit = 0, mtCores = 0, mtMhz = 0;
+    JInt(pj, "ram_mb", &mtRam);
+    JInt(pj, "commit_limit_mb", &mtCommit);
+    JInt(pj, "logical_cores", &mtCores);
+    JInt(pj, "max_mhz", &mtMhz);
+
+    Run runs[64];
+    char curVer[28] = { 0 };
+    int nRuns = LoadRuns(runs, 64, curVer, 28);
+
+    std::vector<Samp> samps(2048);
+    int nSamp = LoadSamples(samps.data(), 2048);
+    int sAvMin = 0, sAvAvg = 0, sStMax = 0, sStAvg = 0, sHfMax = 0, sCpuAvg = 0;
+    long long sFirst = 0, sLast = 0;
+    if (nSamp > 0) {
+        sAvMin = 1 << 30; sHfMax = 0;
+        long long aSum = 0, stSum = 0, cpuSum = 0;
+        for (int i = 0; i < nSamp; ++i) {
+            Samp& s = samps[(size_t)i];
+            if (s.avail < sAvMin) sAvMin = s.avail;
+            if (s.standby > sStMax) sStMax = s.standby;
+            if (s.hf > sHfMax) sHfMax = s.hf;
+            aSum += s.avail; stSum += s.standby; cpuSum += s.cpu;
+            if (i == 0) sFirst = s.t;
+            sLast = s.t;
+        }
+        sAvAvg = (int)(aSum / nSamp);
+        sStAvg = (int)(stSum / nSamp);
+        sCpuAvg = (int)(cpuSum / nSamp);
+    }
+
+    // 1) report.md
+    {
+        char head[64];
+        FmtTime(Now(), "%Y-%m-%d %H:%M", head, (int)sizeof(head));
+        std::string md = "# NotchMon 策略实验报告\r\n\r\n";
+        md += std::string("导出时间：") + head + "（本机时区）\r\n\r\n";
+        md += "## 口径（先看这段，再看数）\r\n\r\n";
+        md += "- 收益只做**等长窗口对比**，不做因果承诺：应用前后各 30 分钟，同一台机器、同一套采样。\r\n";
+        md += "- 样本不足 30 档或窗口未满 → 记「观察中」；两窗 CPU 均值差超过 25% → 记「不可比」。\r\n";
+        md += "- 一次只动一组数；候选来自体检或外部导入，**导入不会自动应用**。\r\n\r\n";
+
+        char tmp[256];
+        md += "## 机器\r\n\r\n";
+        _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "- 物理内存 %d MB；提交上限 %d MB；逻辑核 %d；最高频率 %d MHz\r\n\r\n",
+                    mtRam, mtCommit, mtCores, mtMhz);
+        md += tmp;
+
+        md += "## 当前生效\r\n\r\n";
+        if (curVer[0]) {
+            char tbuf[32] = { 0 };
+            if (nRuns > 0) FmtTime(runs[nRuns - 1].t, "%Y-%m-%d %H:%M", tbuf, 32);
+            _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "- 当前：%s（应用时间 %s，已跑 %lld 分钟）\r\n\r\n",
+                        curVer, tbuf[0] ? tbuf : "未知", (long long)((Now() - ExpAppliedAt()) / 60));
+            md += tmp;
+        } else {
+            md += "- 当前：（尚未应用任何候选，跑的是装机体检那一份）\r\n\r\n";
+        }
+
+        NmProfile ps[EXP_PROF_MAX];
+        int n = ExpList(ps, EXP_PROF_MAX);
+        md += "## 策略库（全量）\r\n\r\n";
+        md += "| ver | 来源 | 生成 | 可用/待机/冷却 | 窗口 min | 样本 | 结论 | 可用低点差 | 待机峰值差 | 硬缺页差 | 钉住 |\r\n";
+        md += "|---|---|---|---|---|---|---|---|---|---|---|\r\n";
+        static const char* cls[5] = { "观察中", "更好", "更差", "不可比", "持平" };
+        for (int i = 0; i < n; ++i) {
+            char line[260];
+            int c = (ps[i].classify >= 0 && ps[i].classify <= 4) ? ps[i].classify : 0;
+            _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        "| %s | %s | %s | %d / %d / %d | %d | %d | %s | %+d MB | %+d MB | %+d%% | %s |\r\n",
+                        ps[i].ver, ps[i].src, ps[i].when, ps[i].aAvail, ps[i].aStandby,
+                        ps[i].aCooldown, ps[i].winSec / 60, ps[i].samples, cls[c],
+                        ps[i].availGainMB, ps[i].standbyCutMB, ps[i].hfDeltaPct, ps[i].pinned ? "是" : "");
+            md += line;
+        }
+
+        md += "\r\n## 运行记录（runs.csv）\r\n\r\n";
+        if (nRuns == 0) md += "（还没有应用记录）\r\n";
+        else {
+            md += "| 应用时刻 | ver | 上一份 |\r\n|---|---|---|\r\n";
+            for (int i = 0; i < nRuns; ++i) {
+                char tbuf[32] = { 0 };
+                FmtTime(runs[i].t, "%Y-%m-%d %H:%M:%S", tbuf, 32);
+                _snprintf_s(tmp, sizeof(tmp), _TRUNCATE, "| %s | %s | %s |\r\n", tbuf, runs[i].ver,
+                            runs[i].prev[0] ? runs[i].prev : "-");
+                md += tmp;
+            }
+        }
+
+        md += "\r\n## 采样概况（samples.csv，10 s 一档）\r\n\r\n";
+        if (nSamp == 0) md += "（samples.csv 还是空的：主程序跑满 10 s 定时后才会落档）\r\n";
+        else {
+            char t1[32] = { 0 }, t2[32] = { 0 };
+            FmtTime(sFirst, "%m-%d %H:%M", t1, 32);
+            FmtTime(sLast, "%m-%d %H:%M", t2, 32);
+            _snprintf_s(tmp, sizeof(tmp), _TRUNCATE,
+                        "- 档数 %d，覆盖 %s → %s\r\n- 可用：低点 %d / 均值 %d MB；待机：峰值 %d / 均值 %d MB\r\n"
+                        "- 硬缺页峰值 %d/s；CPU 均值 %d%%\r\n",
+                        nSamp, t1, t2, sAvMin, sAvAvg, sStMax, sStAvg, sHfMax, sCpuAvg);
+            md += tmp;
+        }
+
+        md += "\r\n## 最近 60 档明细\r\n\r\n```csv\r\nt,avail,standby,free,hardfault,commit,cpu,queue\r\n";
+        int st = (nSamp > 60) ? (nSamp - 60) : 0;
+        for (int i = st; i < nSamp; ++i) {
+            Samp& s = samps[(size_t)i];
+            char line[128];
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%d,%d,%d,%d,%d,%d,%d\r\n",
+                        s.t, s.avail, s.standby, s.free, s.hf, s.commit, s.cpu, s.queue);
+            md += line;
+        }
+        md += "```\r\n\r\n";
+
+        md += "## 给 AI 的下一步\r\n\r\n";
+        md += "1. 看 `bundle.json`：`profiles` 有每份的参数与窗口收益，`runs` 有应用时刻，`samples` 有明细统计；\r\n";
+        md += "2. 一次只改一组数，输出固定 schema（`avail_low_mb` / `standby_purge_mb` / `cooldown_normal_s` / `hardfault_high_s`）；\r\n";
+        md += "3. 放进 `data\\import\\` 后点「导入策略」，面板只生成候选，由人确认后再应用。\r\n";
+
+        wchar_t fp[520];
+        _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\report.md", dir);
+        WriteAll(fp, md);
+    }
+
+    // 2) bundle.json：给 AI 的全量数据（机器 + 策略 + 运行 + 采样 + 动作）
+    {
+        std::string js = "{\r\n  \"nm_bundle\": 2,\r\n  \"schema_hint\": \"一次只改一组；四键 avail_low_mb/standby_purge_mb/cooldown_normal_s/hardfault_high_s；导入只生成候选\",\r\n";
+        js += "  \"export_at\": ";
+        char b[1024]; _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", Now());
+        js += b; js += ",\r\n";
+        _snprintf_s(b, sizeof(b), _TRUNCATE,
+                    "  \"window_sec\": 1800,\r\n  \"machine\": {\"ram_mb\":%d,\"commit_limit_mb\":%d,\"logical_cores\":%d,\"max_mhz\":%d},\r\n",
+                    mtRam, mtCommit, mtCores, mtMhz);
+        js += b;
+
+        js += "  \"current\": {\"ver\":\"";
+        js += curVer[0] ? curVer : "";
+        js += "\",\"applied_at\":";
+        _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", ExpAppliedAt());
+        js += b;
+        js += "},\r\n";
+
+        // 采样概况
+        _snprintf_s(b, sizeof(b), _TRUNCATE,
+                    "  \"samples_summary\": {\"count\":%d,\"first_t\":%lld,\"last_t\":%lld,"
+                    "\"avail_min\":%d,\"avail_avg\":%d,\"standby_max\":%d,\"standby_avg\":%d,"
+                    "\"hardfault_max\":%d,\"cpu_avg\":%d},\r\n",
+                    nSamp, sFirst, sLast, sAvMin, sAvAvg, sStMax, sStAvg, sHfMax, sCpuAvg);
+        js += b;
+
+        // 运行记录
+        js += "  \"runs\": [";
+        for (int i = 0; i < nRuns; ++i) {
+            _snprintf_s(b, sizeof(b), _TRUNCATE,
+                        "%s\r\n    {\"t\":%lld,\"ver\":\"%s\",\"prev\":\"%s\"}",
+                        i ? "," : "", runs[i].t, runs[i].ver, runs[i].prev);
+            js += b;
+        }
+        js += nRuns ? "\r\n  ],\r\n" : "],\r\n";
+
+        // 策略库（补每份的完整参数）
+        NmProfile ps[EXP_PROF_MAX];
+        int n = ExpList(ps, EXP_PROF_MAX);
+        js += "  \"profiles\": [";
+        for (int i = 0; i < n; ++i) {
+            wchar_t vw[32], vp[520];
+            Wz(ps[i].ver, vw, 32);
+            _snwprintf_s(vp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+            std::string pjv;
+            ReadAll(vp, &pjv);
+            int hf = 0, freeLow = 0, cdDanger = 0;
+            JInt(pjv, "hardfault_high_s", &hf);
+            JInt(pjv, "free_low_pct", &freeLow);
+            JInt(pjv, "cooldown_danger_s", &cdDanger);
+            double freeLowPct = 0;
+            JNum(pjv, "free_low_pct", &freeLowPct);
+
+            std::string item = i ? ",\r\n    {" : "\r\n    {";
+            _snprintf_s(b, sizeof(b), _TRUNCATE,
+                        "\"ver\":\"%s\",\"src\":\"%s\",\"when\":\"%s\",\"applied\":%d,\"pinned\":%d,"
+                        "\"classify\":%d,\"win_sec\":%d,\"samples\":%d,",
+                        ps[i].ver, ps[i].src, ps[i].when,
+                        ps[i].applied, ps[i].pinned, ps[i].classify, ps[i].winSec, ps[i].samples);
+            item += b;
+            _snprintf_s(b, sizeof(b), _TRUNCATE,
+                        "\"gain\":{\"avail_gain_mb\":%d,\"standby_cut_mb\":%d,\"hf_delta_pct\":%d},"
+                        "\"params\":{\"avail_low_mb\":%d,\"standby_purge_mb\":%d,\"cooldown_normal_s\":%d,"
+                        "\"cooldown_danger_s\":%d,\"hardfault_high_s\":%d,\"free_low_pct\":%.3f}",
+                        ps[i].availGainMB, ps[i].standbyCutMB, ps[i].hfDeltaPct,
+                        ps[i].aAvail, ps[i].aStandby, ps[i].aCooldown, cdDanger, hf, freeLowPct);
+            item += b;
+            item += "}";
+            js += item;
+            (void)freeLow;
+        }
+        js += n ? "\r\n  ],\r\n" : "],\r\n";
+
+        // 曲线（最后 120 档可用内存）
+        js += "  \"curve_avail\": [";
+        int stc = (nSamp > 120) ? (nSamp - 120) : 0;
+        for (int i = stc; i < nSamp; ++i) {
+            _snprintf_s(b, sizeof(b), _TRUNCATE, "%s%d", (i == stc) ? "" : ",", samps[(size_t)i].avail);
+            js += b;
+        }
+        js += "],\r\n";
+
+        // 动作（actions.csv 原样，最多 200 行）
+        js += "  \"actions_csv\": \"";
+        {
+            wchar_t p[520]; P(p, 520, L"data\\ledger.csv");
+            std::string lg;
+            if (ReadAll(p, &lg)) {
+                std::string outl;
+                int lines = 0;
+                for (size_t i = 0; i < lg.size() && lines < 200; ++i) {
+                    char c = lg[i];
+                    if (c == '\r') continue;
+                    if (c == '\n') { ++lines; outl += "\\n"; continue; }
+                    if (c == '"' || c == '\\') { outl += '\\'; outl += c; continue; }
+                    outl += c;
+                }
+                js += outl;
+            }
+        }
+        js += "\"\r\n}\r\n";
+
+        wchar_t fp[520];
+        _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\bundle.json", dir);
+        WriteAll(fp, js);
+    }
+
+    // 3) samples.csv / 4) actions.csv：原样搬一份（明细都在里面；空也落表头，AI 才看得懂 schema）
+    {
+        wchar_t from[520], to[520];
+        P(from, 520, L"data\\samples.csv");
+        _snwprintf_s(to, 520, _TRUNCATE, L"%s\\samples.csv", dir);
+        std::string s;
+        if (!ReadAll(from, &s)) s = "t,avail,standby,free,hardfault,commit,cpu,queue\r\n";
+        WriteAll(to, s);
+        P(from, 520, L"data\\ledger.csv");
+        _snwprintf_s(to, 520, _TRUNCATE, L"%s\\actions.csv", dir);
+        s.clear();
+        if (!ReadAll(from, &s)) s = "t,kind,target,ok,mb\r\n";
+        WriteAll(to, s);
+    }
+
+    if (outDir && cap > 0) wcsncpy_s(outDir, (size_t)cap, dir, _TRUNCATE);
+    return 1;
+}

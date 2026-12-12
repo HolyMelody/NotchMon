@@ -24,6 +24,7 @@
 #include <pdh.h>
 #include <pdhmsg.h>
 #include <psapi.h>
+#include <commdlg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -33,6 +34,7 @@
 #include <string.h>
 #include "nm_status.h"     // 状态快照的结构 + 格式化：nm.exe 与本进程共用，口径不许分家
 #include "nm_panel.h"      // 两态面板（ADR-7）：面板只管画，数据从 Panel2Pull 出
+#include "nm_exp.h"        // 策略实验闭环：profile/run/samples/ledger 落盘与等长窗口对比
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
@@ -3656,19 +3658,28 @@ static void EnsureDefaultIni(void)
 // params.json 是唯一权威，ini 只是它的渲染产物（《内存优化分析》6.2）。旧版两处各写一套数（ini 800 /
 // 公式 647），回放器永远对不上账；现在启动时以 params 为准并回写 ini。只认整数键：浮点解析（strtod）
 // 会把 exe 撑大约 15 KB，比例键由 probe 预先换算成 MB（standby_purge_mb）。
+static char     g_paramJs[8192];
+static bool     g_paramOnce = false, g_paramOk = false;
+
+// 应用新策略后必须让这份缓存失效，否则「应用即生效」是假的（P3 加）
+static void ParamReset(void)
+{
+    g_paramOnce = false;
+    g_paramOk = false;
+}
+
 static bool ParamInt(const char* key, int* out)
 {
-    static char js[8192]; static bool once = false, ok = false;
-    if (!once) {
-        once = true; wchar_t p[520]; PathUnder(p, 520, L"data\\params.json");
+    if (!g_paramOnce) {
+        g_paramOnce = true; g_paramOk = false; wchar_t p[520]; PathUnder(p, 520, L"data\\params.json");
         HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) { DWORD n = 0;
-            if (ReadFile(f, js, sizeof(js) - 1, &n, NULL) && n) { js[n] = 0; ok = true; }
+            if (ReadFile(f, g_paramJs, sizeof(g_paramJs) - 1, &n, NULL) && n) { g_paramJs[n] = 0; g_paramOk = true; }
             CloseHandle(f); }
     }
-    if (!ok) return false;
+    if (!g_paramOk) return false;
     char pat[48]; _snprintf_s(pat, _TRUNCATE, "\"%s\":", key);
-    const char* q = strstr(js, pat); if (!q) return false;
+    const char* q = strstr(g_paramJs, pat); if (!q) return false;
     q += strlen(pat); while (*q == ' ' || *q == '\t') q++;
     *out = atoi(q); return true;
 }
@@ -4667,6 +4678,150 @@ static int PanelCfgToggle(int idx, int on)
     return g_guardOn ? 1 : 0;
 }
 
+// ================= 实验闭环：策略库 / 应用 / 钉住 / 导出 / 导入 / 体检 =================
+// 分工：这里只做动作与文件，面板通过 Panel2Pull 拿到列表与反馈，不重复算任何数。
+static bool      g_expReady = false;
+static NmProfile g_labRows[EXP_PROF_MAX];
+static int       g_labN = 0;
+static char      g_labCur[28] = { 0 };
+static int       g_labAppliedMin = -1;
+static int       g_labCurve[64];
+static int       g_labCurveN = 0, g_labApplyIdx = -1;
+static wchar_t   g_labMsg[200] = L"";
+static int       g_labMsgKind = 0;
+static DWORD     g_expSampAt = 0;          // 上一次落 samples 的 tick（主定时器与面板共用，避免重复档）
+
+static void LabMsgSet(int kind, const wchar_t* msg)
+{
+    g_labMsgKind = kind;
+    wcsncpy_s(g_labMsg, 200, msg ? msg : L"", _TRUNCATE);
+}
+
+static void A2Wv(const char* s, wchar_t* out, int cap)
+{
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap) <= 0) wcsncpy_s(out, cap, L"?", _TRUNCATE);
+}
+
+// 体检：与面板「重新体检」同一入口，异步跑，不挡界面
+static void LabProbe(void)
+{
+    wchar_t ps[520]; PathUnder(ps, 520, L"tools\\nm_probe.ps1");
+    if (GetFileAttributesW(ps) == INVALID_FILE_ATTRIBUTES) {
+        LabMsgSet(2, L"找不到 tools\\nm_probe.ps1");
+        return;
+    }
+    wchar_t cmd[700];
+    _snwprintf_s(cmd, 700, _TRUNCATE,
+                 L"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"%s\"", ps);
+    STARTUPINFOW si; ZeroMemory(&si, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        LabMsgSet(3, L"体检已启动：跑完策略库会多一份 params_p…json");
+        GuardLog(L"实验 | 重新体检（tools\\nm_probe.ps1）");
+    } else {
+        LabMsgSet(2, L"体检起不来（CreateProcess 失败）");
+    }
+}
+
+static void LabInit(void)
+{
+    if (g_expReady) return;
+    g_expReady = (ExpInit(g_root) != 0);
+    wchar_t pp[520]; PathUnder(pp, 520, L"data\\params.json");
+    if (GetFileAttributesW(pp) == INVALID_FILE_ATTRIBUTES) {
+        LabMsgSet(3, L"首次装机：先体检一遍，几秒后策略库就有基线");
+        LabProbe();
+    } else if (g_expReady) {
+        LabMsgSet(1, L"实验数据层就绪：应用 / 钉住 / 导出都在实验台");
+    }
+}
+
+static int LabAct(int act, const char* ver)
+{
+    if (!g_expReady) return 0;
+    wchar_t vw[40] = L"";
+
+    if (act == 0) {                                  // 应用
+        if (!ver || !ver[0]) return 0;
+        wchar_t m[160] = L"";
+        if (!ExpApply(ver, m, 160)) { LabMsgSet(2, m[0] ? m : L"应用失败"); return 0; }
+        ParamReset();                                // 参数缓存失效，下一拍按新 params.json 判
+        LoadGuardCfg();                              // 阈值立刻换到新的一份（不用重启）
+        A2Wv(ver, vw, 40);
+        wchar_t b[260];
+        _snwprintf_s(b, 260, _TRUNCATE, L"已应用 %s：阈值已生效；观察 %d 分钟再看收益", vw, EXP_WIN_MIN);
+        LabMsgSet(1, b);
+        GuardLog(L"实验 | 应用策略 %s，冷却与阈值即时切换", vw);
+        return 1;
+    }
+    if (act == 1) {                                  // 钉住切换
+        for (int i = 0; i < g_labN; ++i) {
+            if (strcmp(g_labRows[i].ver, ver) == 0) {
+                int want = g_labRows[i].pinned ? 0 : 1;
+                if (!ExpPin(ver, want)) { LabMsgSet(2, L"钉住写不进 profiles.csv"); return 0; }
+                A2Wv(ver, vw, 40);
+                LabMsgSet(1, want ? L"已钉住：保留策略不会删它" : L"已取消钉住：回到最近 50 份滚动");
+                GuardLog(L"实验 | %s %s", vw, want ? L"钉住" : L"取消钉住");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (act == 2 || act == 3) {                      // 导出（同一份四件套，只是顺手打开目录）
+        wchar_t dir[520] = L"";
+        if (!ExpExport(dir, 520)) { LabMsgSet(2, L"导出失败（磁盘或权限）"); return 0; }
+        wchar_t b[300];
+        _snwprintf_s(b, 300, _TRUNCATE, L"已导出：%s（report.md / bundle.json / samples.csv / actions.csv）", dir);
+        LabMsgSet(1, b);
+        ShellExecuteW(NULL, L"open", dir, NULL, NULL, SW_SHOWNORMAL);
+        GuardLog(L"实验 | 导出四件套到 %s", dir);
+        return 1;
+    }
+    if (act == 4) {                                  // 导入：只生成候选，不自动应用
+        wchar_t file[MAX_PATH] = L"";
+        OPENFILENAMEW ofn; ZeroMemory(&ofn, sizeof(ofn));
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = g_note;
+        ofn.lpstrFilter = L"策略 JSON (*.json)\0*.json\0所有文件 (*.*)\0*.*\0";
+        ofn.lpstrFile = file; ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if (!GetOpenFileNameW(&ofn)) return 0;
+        wchar_t m[200] = L"";
+        if (!ExpImportFile(file, m, 200)) { LabMsgSet(2, m[0] ? m : L"导入失败"); return 0; }
+        LabMsgSet(1, m);
+        GuardLog(L"实验 | 导入候选：%s", file);
+        return 1;
+    }
+    if (act == 5) { LabProbe(); return 1; }
+    return 0;
+}
+
+static int LabTune(int av, int st, int cd, int hf)
+{
+    if (!g_expReady) return 0;
+    char ver[28] = { 0 };
+    wchar_t m[200] = L"";
+    if (!ExpMakeManual(av, st, cd, hf, ver, 28, m, 200)) {
+        LabMsgSet(2, m[0] ? m : L"生成新策略失败");
+        return 0;
+    }
+    wchar_t vw[40] = L"", am[200] = L"";
+    A2Wv(ver, vw, 40);
+    if (!ExpApply(ver, am, 200)) {
+        LabMsgSet(2, am[0] ? am : L"新策略已生成，但应用失败");
+        return 0;
+    }
+    ParamReset();
+    LoadGuardCfg();
+    wchar_t b[300];
+    _snwprintf_s(b, 300, _TRUNCATE, L"%s；已应用并记一次运行", m);
+    LabMsgSet(1, b);
+    GuardLog(L"实验 | 手动调参 %s（%d / %d / %d s / %d）已应用", vw, av, st, cd, hf);
+    return 1;
+}
+
 static void Panel2Pull(NmPanelInput* in)
 {
     // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
@@ -4680,6 +4835,7 @@ static void Panel2Pull(NmPanelInput* in)
     // 状态带 12 格（全部取现成的口径，不新算一套）
     in->cpuPct = (int)(g_cpuEma + 0.5);
     in->memPct = (g_led.totalMB > 0) ? (int)((g_led.totalMB - g_led.availMB) * 100 / g_led.totalMB) : 0;
+    in->totalMB = (int)g_led.totalMB;
     in->availMB = (int)g_led.availMB;
     in->standbyMB = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
     in->freeMB = (int)g_led.freeZeroMB;
@@ -4717,6 +4873,12 @@ static void Panel2Pull(NmPanelInput* in)
     in->trimIdleSec = 600;
     in->trimWsMB = 200;
     in->trimMaxPerRound = 5;
+    in->tuneVals[0] = in->availLowMB;
+    in->tuneVals[1] = in->standbyPurgeMB;
+    in->tuneVals[2] = in->cooldownNormalSec;
+    in->tuneVals[3] = in->pagesHighPerSec;
+    in->tuneLive = g_expReady ? 1 : 0;
+    in->onTune = LabTune;
     ParamInt("cooldown_danger_s", &in->cooldownDangerSec);
     ParamInt("queue_factor", &in->queueFactor);
     ParamInt("logical_cores", &in->logicalCores);
@@ -4853,6 +5015,50 @@ static void Panel2Pull(NmPanelInput* in)
     in->switchesLive = 1;
     for (int i = 0; i < 7; ++i) in->swOn[i] = (i == 3) ? -1 : (g_ruleOn[i] ? 1 : 0);
     in->onSwitch = PanelSetRule;
+    // ——— P3：实验台一屏（列表/当前/曲线/反馈），5 秒刷一次文件，避免每秒读 samples.csv ———
+    // 面板打开期间也补采样：--panel2 调试口和"刚开机没等主定时器"都能立刻攒出曲线。
+    if (g_expReady) {
+        static DWORD sampAt = 0;
+        DWORD nowS = GetTickCount();
+        if (!sampAt || nowS - sampAt >= 10000) {
+            sampAt = nowS;
+            if (!g_expSampAt || nowS - g_expSampAt >= 10000) {
+                g_expSampAt = nowS;
+                ExpSample((int)g_led.availMB,
+                          (int)(g_led.standbyNormalMB + g_led.standbyReserveMB),
+                          (int)g_led.freeZeroMB,
+                          (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
+                          (int)g_led.commitMB,
+                          (int)(g_cpuEma + 0.5),
+                          AgentQueue());
+            }
+        }
+    }
+    {
+        static DWORD labAt = 0;
+        DWORD nowL = GetTickCount();
+        if (!labAt || nowL - labAt >= 5000) {
+            labAt = nowL;
+            g_labN = g_expReady ? ExpList(g_labRows, EXP_PROF_MAX) : 0;
+            if (g_expReady) {
+                ExpCurrent(g_labCur, 28);
+                g_labCurveN = ExpCurve(g_labCurve, 64, &g_labApplyIdx);
+                long long ap = ExpAppliedAt();
+                g_labAppliedMin = (ap > 0) ? (int)(((long long)time(NULL) - ap) / 60) : -1;
+            }
+        }
+        in->labLive         = g_expReady ? 1 : 0;
+        in->labRows         = g_labRows;
+        in->labN            = g_labN;
+        memcpy(in->labCur, g_labCur, 28);
+        in->labAppliedMin   = g_labAppliedMin;
+        in->labCurve        = g_labCurve;
+        in->labCurveN       = g_labCurveN;
+        in->labApplyIdx     = g_labApplyIdx;
+        in->labMsgKind      = g_labMsgKind;
+        in->labMsg          = g_labMsg;
+        in->onLab           = LabAct;
+    }
     in->stale = (in->sampleAgeSec > 10 || in->sampleAgeSec < 0) ? 1 : 0;
     if (in->stale && in->sampleAgeSec < 0) in->sampleAgeSec = 0;
     if (in->procN <= 0) in->zeroProc = 1;
@@ -4864,6 +5070,7 @@ static void Pan2Open(void)
 {
     static bool cfgOnce = false;
     if (!cfgOnce) { cfgOnce = true; LoadGuardCfg(); }   // 参数口径先到位，面板才敢标来源
+    LabInit();                                          // 策略库 / samples / 首次体检
     NmPanelOpen(Panel2Pull);
 }
 
@@ -5608,6 +5815,16 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             int prio = GetThreadPriority(GetCurrentThread());
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
             IdleSample();
+            if (g_expReady) {  // 实验闭环：每 10 s 一档落进 samples.csv（16 MB 上限自轮转）
+                g_expSampAt = GetTickCount();
+                ExpSample((int)g_led.availMB,
+                          (int)(g_led.standbyNormalMB + g_led.standbyReserveMB),
+                          (int)g_led.freeZeroMB,
+                          (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
+                          (int)g_led.commitMB,
+                          (int)(g_cpuEma + 0.5),
+                          AgentQueue());
+            }
             SetThreadPriority(GetCurrentThread(), prio);
             AgentTick();
         }
@@ -5918,6 +6135,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     g_tbEmbed = CfgEmbed();
     EnsureDefaultIni();
     LoadGuardCfg();
+    LabInit();                                   // 实验闭环：策略库 + 每 10 s 采样 + 首次体检
     HwLoadCfg();
     HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
     {

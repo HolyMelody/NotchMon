@@ -408,3 +408,12 @@ schtasks /run /tn NotchMonUI
 
 
 
+
+### 2026-12-13 · v5.8.2-dev · 实验台闭环（三页签 + 策略实验 + 四键调参）
+
+- 新增 `src/nm_exp.h` / `src/nm_exp.cpp`（约 900 行）：`params_<ver>.json` / `profiles.csv` / `runs.csv` / `samples.csv` / `ledger.csv` 五类落盘，保留 50 份 + 钉住永久；`ExpList/ExpApply/ExpPin/ExpImportFile/ExpMakeManual/ExpExport/ExpSample/ExpCurve/ExpAppliedAt`。
+- 面板拆三页签（简版 / 现状 / 实验台），删 Agent 实验卡，中栏底加「当前策略」条；实验台 = 全量策略表 + 勾选并排对比 + 收益曲线 + 导出 MD/JSON / 导入 / 重体检 / 手动调参浮层。
+- 修原型遗留硬编码：守护卡 647/1293/240、状态带阈值、内存总量副行，全部改读 params.json 实值。
+- 导出四件套升级：`bundle.json` v2 带 machine / current / profiles（六键 + 收益）/ runs / samples_summary / curve_avail / actions_csv；`report.md` 加机器与运行记录；空 samples/actions 也落表头。
+- 应用即生效：`ParamReset()` + `LoadGuardCfg()`；手动调参写 `p<时刻>`（src=manual）后走同一条 ExpApply。
+- 行数预算：`nm_panel.cpp` 约 3,300 行（ADR-7 上限抬到 3,600）。

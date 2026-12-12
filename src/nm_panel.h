@@ -13,6 +13,7 @@
 #define NM_PANEL_H
 
 #include <windows.h>
+#include "nm_exp.h"      // 实验台的策略行（只读结构，面板不写盘）
 
 #if defined(__GNUC__)
 #define NM_PANEL_EXPORT extern "C" __attribute__((visibility("default")))
@@ -30,6 +31,7 @@ struct NmPanelInput
     // 状态带 12 格
     int      cpuPct, memPct;
     int      availMB, standbyMB, freeMB;
+    int      totalMB;               // 物理内存总量（给"已用/总量"副行用）
     int      hardFaultPerSec;
     int      dpc10;                 // DPC % ×10
     int      queue;
@@ -88,6 +90,25 @@ struct NmPanelInput
     int      cfgOn[3];
     int      barVisible;            // 任务栏条此刻是否真在屏上（判据来自主程序，不猜）
     int    (*onToggle)(int idx, int on);   // 返回改后的真实状态；<0 表示这一项改不动
+
+    // —— 实验台（三页签第三页）：主程序每拍填一次，面板只负责摆 ——
+    int          labLive;           // 1=实验数据层已接（没有就整页写「未接入」）
+    const NmProfile* labRows;       // ExpList 的结果（新的在前）
+    int          labN;
+    char         labCur[28];        // 当前生效的 ver（空=未应用过）
+    int          labAppliedMin;     // 距离上次应用几分钟（-1=从未）
+    const int*   labCurve;          // ExpCurve 的可用内存序列
+    int          labCurveN;
+    int          labApplyIdx;       // 生效点在曲线上的槽位（-1=不在窗口内）
+    int          labMsgKind;        // 0=无 1=成功 2=失败 3=进行中
+    const wchar_t* labMsg;          // 上一动作的反馈（主程序持有生命周期）
+    // act: 0 应用 1 钉住切换 2 导出 MD 3 导出 JSON 4 导入策略 5 重新体检
+    int        (*onLab)(int act, const char* ver);
+
+    // 手动调参浮层：四键的小步进编辑；onTune 生成一份新策略并应用（返回 1=成功）
+    int      tuneLive;              // 1=可写（主程序能写出新版本）
+    int      tuneVals[4];           // 当前 params 的初值：可用/待机/冷却/硬缺页
+    int    (*onTune)(int avail, int standby, int cooldown, int hf);
 };
 
 typedef void (*NmPanelPullFn)(NmPanelInput* in);

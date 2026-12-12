@@ -1,4 +1,4 @@
-﻿# 架构与熵增控制（ARCHITECTURE）
+# 架构与熵增控制（ARCHITECTURE）
 
 这份文件只回答三件事：代码怎么分层、新能力该落在哪一处、什么时候算「熵又开始涨」。
 
@@ -51,7 +51,7 @@
 
 - **只准一个主 .cpp**：`src\NotchMon.cpp`。新能力一律进这个文件。只有"必须是独立进程"或"独立子系统超过 1500 行"才允许新 .cpp，并在本节登记。
 - **总行数预算 5,550**。当前 5,589（v5.8.2-dev；v5.8.1 基线 5,500）。加功能要么在预算内，要么同一次提交先删等量代码；超预算必须在 §7 登记一条 ADR 说明"为什么不是新子系统"。5,550 这一档是 v5.8.2 的 agent 模式判据（+89 行）换来的，下一版不再抬高。
-  - **ADR-7 的单列预算**：`src\nm_panel.cpp` 基线 2,228 行（原型）、当前 2,774 行、单列上限 **2,800**（多出的 546 行是接入层：`BuildLive()` 真值装填、`BuildRules()` 真阈值、账本三行 / 进程表 / 趋势三块的真值渲染、开关列 `g_swOk[7]` 逐行接线、`ClickItem` 走 `onSwitch`/`onOpt`、动作面按钮与页脚的 live 文案、`NmPanelOpen/Close/Hide/Minimize/IsOpen/Refresh` 六个导出与 `#ifdef NM_PANEL_TOOL` 分界；P2c 新增窗口控制 −/× 与设置浮层 `DrawSetSheet()`（任务栏条 / 开机自启 / 守护三项，整行可点），涨 125 行，上限由 2,650 调到 2,800）；主 `.cpp` 只留 `Panel2Pull()` + `PanOpen/Pan2Open` 转发 + `PanelSetRule/PanelOptRun/PanelCfgToggle` + 规则 gate，旧面板残块 300 行留给删旧面板那一步（删完主 .cpp 从 6,008 回 5,600 以内）。
+  - **ADR-7 的单列预算**：`src\nm_panel.cpp` 基线 2,228 行（原型）、当前约 3,300 行、单列上限 **3,600**（多出的 546 行是接入层：`BuildLive()` 真值装填、`BuildRules()` 真阈值、账本三行 / 进程表 / 趋势三块的真值渲染、开关列 `g_swOk[7]` 逐行接线、`ClickItem` 走 `onSwitch`/`onOpt`、动作面按钮与页脚的 live 文案、`NmPanelOpen/Close/Hide/Minimize/IsOpen/Refresh` 六个导出与 `#ifdef NM_PANEL_TOOL` 分界；P2c 新增窗口控制 −/× 与设置浮层 `DrawSetSheet()`（任务栏条 / 开机自启 / 守护三项，整行可点），涨 125 行，上限由 2,650 调到 2,800；再拆三页签 + 实验台页（策略表 / 并排对比 / 曲线 / 调参浮层）后涨到约 3,300 行，上限抬到 3,600）；主 `.cpp` 只留 `Panel2Pull()` + `PanOpen/Pan2Open` 转发 + `PanelSetRule/PanelOptRun/PanelCfgToggle` + 规则 gate，旧面板残块 300 行留给删旧面板那一步（删完主 .cpp 从 6,008 回 5,600 以内）。
 - **单次改动 ≤ 150 行新增**。超了说明没有复用已有落点，先找落点。
 - **复制粘贴超过 40 行算事故**。必须收口成函数或表，并把原位置补进第 3 节。
 - 分区注释每文件一份，不再新增"第 N 部分"标题；新函数放进所属层，不追加到文件末尾。

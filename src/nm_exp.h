@@ -1,0 +1,86 @@
+// ============================================================================
+//  nm_exp.h —— 策略实验闭环的落盘层（profile / run / ledger / samples / 导出）
+//  ---------------------------------------------------------------------------
+//  只做文件 IO，不认识窗口、不认识守护：主程序把每 10 s 的采样交给它，
+//  面板通过主程序拿到列表与窗口收益。这样这一层可以单独编译、单独跑测试。
+//
+//  文件（都在 <root>\data 下，UTF-8，CRLF）：
+//    params_<ver>.json   一份策略（体检/导入各生成一份，永不覆盖）
+//    profiles.csv        ver,src,when,pinned,note —— 元数据（src=probe|hand|import）
+//    runs.csv            run,applied_at,ver,prev —— 每次「应用」一行，追加
+//    samples.csv         t,avail,standby,free,hardfault,commit,cpu,queue —— 10 s 一档
+//    ledger.csv          t,kind,target,ok,mb —— 动作台账（应用/优化/清理）
+//  纪律：窗口只做「等长对比」，样本不足就报「观察中」，负载差太多报「不可比」。
+// ============================================================================
+#ifndef NM_EXP_H
+#define NM_EXP_H
+
+#include <windows.h>
+
+// 观察窗长度：应用后至少 30 分钟才出结论（《内存优化分析》口径）
+#define EXP_WIN_SEC   1800
+#define EXP_WIN_MIN   30
+#define EXP_PROF_MAX  32
+#define EXP_ROWS_MAX  8      // 面板一次只显示最近 8 条，全量走导出
+
+struct NmProfile
+{
+    char ver[28];
+    char src[10];            // probe / hand / import
+    char when[24];           // 2026-12-13 01:14
+    long long created;
+    int  pinned;
+    int  aAvail, aStandby, aCooldown;   // 关键三数，面板一行显示
+    int  applied;                       // 1 = 当前生效
+    int  winSec;                        // 观察窗已跑秒（0 = 未应用）
+    int  classify;                      // 0=观察中 1=更好 2=更差 3=不可比 4=持平
+    int  hasBase;
+    int  availGainMB;                   // 可用低点提升（负=更差）
+    int  standbyCutMB;                  // 待机峰值下降
+    int  hfDeltaPct;                    // 硬缺页变化百分比
+    int  trueSave, rebound;             // 窗口内的真救/回弹次数
+    int  samples;                       // 窗口内样本数
+};
+
+// 初始化：建目录、扫描 params_*.json、补 profiles.csv。返回 1=可用
+int  ExpInit(const wchar_t* root);
+
+// 列表：按时间倒序（新的在前）；返回条数
+int  ExpList(NmProfile* out, int cap);
+
+// 当前生效的 ver（从 runs.csv 最后一行取；没有则取 params.json 的 param_version）
+int  ExpCurrent(char* verOut, int cap);
+
+// 应用：把 params_<ver>.json 复制成 params.json，并追加 runs.csv。
+// 返回 1=已应用；0=失败（msg 里写原因）
+int  ExpApply(const char* ver, wchar_t* msg, int cap);
+
+// 钉住：只改 profiles.csv 的 pinned 位；保留策略：最近 50 份 + 钉住永久
+int  ExpPin(const char* ver, int on);
+int  ExpRetention(void);
+
+// 导入：吃固定 schema（含 avail_low_mb / standby_purge_mb / cooldown_normal_s /
+// hardfault_high_s 四键即可，其余保留本机现值），只生成候选，不自动应用。
+int  ExpImportFile(const wchar_t* path, wchar_t* msg, int cap);
+
+// 手动调参：以当前 params.json 为底稿写出新版本（src=manual），不自动应用；
+// 由调用方再走 ExpApply，保证"应用"只有一条路径。verOut 回填新 ver。
+int  ExpMakeManual(int avail, int standby, int cooldown, int hf,
+                   char* verOut, int cap, wchar_t* msg, int msgCap);
+
+// 导出：report.md / bundle.json / samples.csv / actions.csv 四件套，落到 data\export\ 下
+// 返回 1=成功，outDir 里给出目录
+int  ExpExport(wchar_t* outDir, int cap);
+
+// 采样与台账（主程序按拍调用；内部按文件大小轮转，不无限长）
+void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
+               int commitMB, int cpuPct, int queue);
+void ExpAction(const char* kind, const char* target, int ok, int mb);
+
+// 曲线：最近 cap 档可用内存；applyIdx 回填「生效点」所在槽（-1=不在窗口内）
+int  ExpCurve(int* out, int cap, int* applyIdx);
+
+// 最近一次应用的 unix 秒（0=从未应用）
+long long ExpAppliedAt(void);
+
+#endif // NM_EXP_H

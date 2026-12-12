@@ -4137,12 +4137,12 @@ static void PanPaint(void)
                     wcscat_s(tail, 120, one);
                 }
             }
-            swprintf_s(rows[6].v, 160, L"封装 %.0f℃%ls", g_tempPkg, tail);
-            rows[6].c = (g_tempPkg >= 90) ? RGB(226, 150, 120) : RGB(150, 200, 226);
+            swprintf_s(rows[6].v, 160, L"封装 %.0f℃%ls", pkg, tail);
+            rows[6].c = (pkg >= 90) ? RGB(226, 150, 120) : RGB(150, 200, 226);
         }
         else
         {
-            wcsncpy_s(rows[6].v, 160, L"不可用（HWiNFO 未开 Shared Memory）", _TRUNCATE);
+            wcsncpy_s(rows[6].v, 160, L"不可用（传感器未启动，HWiNFO 也无数据）", _TRUNCATE);
             rows[6].c = RGB(150, 158, 172);
         }
     }

@@ -1,4 +1,4 @@
-# 运行时产物 / 诊断证据，不入库（可随时重新生成）
+﻿# 运行时产物 / 诊断证据，不入库（可随时重新生成）
 diag/
 *.log
 *.log.1
@@ -26,3 +26,8 @@ optimize_progress.txt
 
 # 改前备份（本地留档，不进仓库）
 *.bak-v*
+
+# 打包中间目录：每次出包重建，入库只会污染 diff
+dist/payload/
+dist/portable/
+

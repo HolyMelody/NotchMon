@@ -308,6 +308,14 @@ schtasks /run /tn NotchMonUI
 - **验证**：本机四组——① params 存在 → `配置 | params.json | 可用<647M … 待机>1293M`，ini 同步 647/1293；② 临时改名 params → `配置 | ini | …`（值仍 647/1293，来自上次渲染）；③ 恢复 params → 回到 `params.json`；④ 进程 `Responding=True`、`ui.log` 无 `CRASH`/`ui stall`。行数 5,481 → **5,500**（预算内）；exe 174,592 → 175,616 B（+1 KB）。
 - **回滚**：`git revert` 本提交；ini 旧文本在 `diag\ini_before.bak`，旧 exe 在 `diag\NotchMon_580_prev.exe`。
 
+### 2026-12-12 · v5.8.1-dev · 回放器落实互斥规则 + 补边界样本
+
+- **目标**：把《内存优化分析》24.3 的"回弹 / 真救互斥"从文档写进代码，并补上测不出歧义的那类样本。
+- **文件**：`tools\nm_replay.ps1`（先判是否越过阈值，越过的只算真救；未越过的才判回弹带）、`tools\fixtures\sample_pressure.csv`（+7 行：600 → 640 → 660，commit 96% 走危险区）、`docs\内存优化分析.md`（24.3 / C.3 / §30 / D 表）。
+- **为什么改**：旧实现是 `if 回弹 elseif 真救`，而"动作前 600、动作后 660"同时满足两边（660 正好 +10%，又已 ≥647），会重复归类，回弹率虚高。改后同一份样本从"回弹 2 / 真救 1"变成"回弹 1 / 真救 2"。
+- **验证**：`tools\nm_replay.ps1 -Csv tools\fixtures\sample_pressure.csv -WindowSec 30` → `内存环 触发 3 / 回弹 1 (0.333) / 真救 2 (0.667)`、`CPU 环 触发 4 / 改善 0 / 撤销 0`；87 条样本、时间跨 14 分 20 秒。
+- **回滚**：`git revert` 本提交（两份脚本都是纯读取，回滚不影响运行中的程序）。
+
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

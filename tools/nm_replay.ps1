@@ -77,11 +77,13 @@ for ($i = 0; $i -lt $rows.Count; $i++) {
     $memTrig++
     $lastAction = $t[$i]
 
-    if ([math]::Abs($after - $avail) -le ($ReboundTol * [math]::Max($avail, 1))) {
-        $memRebound++
-    } elseif ($after -ge $availLow) {
-        $memSave++
-    }
+    # 24.3 的互斥规则：先判"是否越过阈值"，越过的只算真救；未越过的才可能算回弹。
+    # 不加这一步，"600 -> 660"（正好 +10% 且正好 >= 647）会同时落进两个类，回弹率虚高。
+    $crossed = ($after -ge $availLow)
+    $improve = (($after - $avail) -ge (0.10 * [math]::Max($avail, 1)))
+    $band    = ([math]::Abs($after - $avail) -le ($ReboundTol * [math]::Max($avail, 1)))
+    if ($crossed) { if ($improve) { $memSave++ } }
+    elseif ($band) { $memRebound++ }
 }
 
 # ---------- CPU 环 ----------

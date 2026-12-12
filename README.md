@@ -499,3 +499,26 @@ nm.exe          27,136 B  84A2F77A...2C0669F7
 包 NotchMon-5.8.0-setup.exe     488,960 B  9262327E...7D58D654
 包 NotchMon-5.8.0-portable.zip  197,483 B  3CC2D3BB...AEDD5DB2
 ```
+
+## v5.8.1（2026-12-12）同一个阈值只剩一套数
+
+**起因。** 上一轮体检发现同一个守护阈值在 `NotchMon.ini [guard]` 里是 800/2000/250/240，而 `data\params.json` 按本机内存算出来是 647/2000/1293/240。两边永远对不上账，评测脚本照着 ini 读，就等于在测一个不存在的配置。
+
+**改了什么。**
+
+1. `data\params.json` 成为唯一权威：启动时读 `avail_low_mb / hardfault_high_s / standby_purge_mb / cooldown_normal_s`，钳位后再把值渲染回 ini（值没变就不写盘）。`diag\guard.log` 的 `配置 |` 行会标出这次用的是 `params.json` 还是 `ini`（后者只在参数文件缺失时出现）。
+2. `EnsureDefaultIni()` 不再内置一套 800/2000/250/240 的默认值，只写 `[ui]` 两项——默认值只能有一个来源。
+3. ini 里那行旧注释会跟渲染值自相矛盾，改成"由 `data\params.json` 渲染，手改本段会被覆盖"。
+
+**回放器同步收口（v3.2 论文口径）。** `nm_replay.ps1` 的内存环改成"先判是否越过可用阈值，越过的只记真救；没越过的才判回弹带"。原因是"动作前 600 MB、动作后 660 MB"同时满足两边（660 正好 +10%，又已 ≥647），旧写法会让回弹率从 33% 虚高到 67%。补了 7 条边界样本后，同一份 87 行构造集给出 `触发 3 / 回弹 1 / 真救 2`。
+
+**实测。** 参数文件在时 `配置 | params.json | 可用<647M 且 硬缺页>2000/s 连续 3 拍，待机>1293M，冷却 240 秒`，ini 同步为 647/2000/1293/240；临时改名后日志变 `配置 | ini |`（沿用上次渲染值），恢复后回到 `params.json`。`nm status` 出 `NotchMon 5.8.1`，进程 `Responding=True`，`ui.log` 无 `CRASH` / `ui stall`。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   175,616 B  3D26BF28...587802BB
+nm.exe          27,136 B  A7BBBF35...C9F1C9A5
+包 NotchMon-5.8.1-setup.exe     491,520 B  509422F8...E5D3085
+包 NotchMon-5.8.1-portable.zip  198,780 B  23DB8B64...EFB6CC
+```

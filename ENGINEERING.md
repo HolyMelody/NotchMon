@@ -366,6 +366,26 @@ schtasks /run /tn NotchMonUI
 - **验证**（144 DPI，真机）：`g++` 联编 `$LASTEXITCODE=0`、exe 时间戳更新；`--panel2` → 840×630，点"专业面板"一次到位 2100×1290，账本 `1.59/0.95 GB`、`1.06/1.20 GB` 与状态带同源；进程表 `WorkBuddy-app.exe 5.25 s 785 MB 在算·W`、`MsMpEng.exe 15.87 s 591 MB`、`audiodg.exe 0.00 s 可降速`，W 集合 36 个；趋势"近 2 分钟"曲线是真档；"返回简版"回到 840×630、简版判"开始紧"。工具版 `--selftest` → 全部通过。行数：主 `.cpp` 5,701 → 5,757，`nm_panel.cpp` 2,533 → 2,632（单列上限同步到 2,650）。
 - **回滚**：`git revert` 本提交；驱动侧无副作用（未改 ini、未写排除、未替换根目录 exe）。
 
+### 2026-12-13 · v5.8.2-dev · 两态面板接入（ADR-7，P2：7 行规则开关改成真 gate）
+
+- **目标**：规则表那 7 个圆点从"摆样子"变成"点了真停动作"。点一下写 `NotchMon.ini` 的 `[rules]`，同一个进程里立刻读到，守卫按开关跳分支；跳过的分支在 `guard.log` 留痕。
+- **文件**：`src\NotchMon.cpp`（`g_ruleOn[7]`、`RULE_KEY[7]`、`RULE_CN[7]`、`RulesLoad()`、`RuleSkipLog()`、`PanelSetRule()`、`GuardStep()` 五处 gate、`AgentTick()` 顶部 gate、`LoadGuardCfg()` 读 `cooldown_danger_s`、`Panel2Pull()` 装 `swOn[7]`/`onSwitch`）、`src\nm_panel.h`（`NmPanelInput` 加 `swOn[7]` 与 `onSwitch`）、`src\nm_panel.cpp`（`g_swOk[7]` 逐行接线标记、`BuildLive()` 按 `swOn` 装 `g_sw[]`、`DrawRules` 开关列按 `g_swLive && g_swOk[i]` 才画、`ClickItem` 开关分支走 `onSwitch` 并按其返回值落 `g_sw[i]`）。
+- **开关口径**：7 行的 key 依次 `r_avail / r_hardfault / r_standby / r_idle / r_queue / r_danger / r_agent`，默认全开；第 4 行（闲置判据）的动作在 `Optimize.ps1` 的分级收页里，本进程无处 gate，`PanelSetRule(3, …)` 直接返回 0，界面这一行照旧写"未接线"、无命中区。总闸是 `r_avail`：关掉它整轮守卫直接 return。`r_danger` 只影响冷却（可用×2 低于阈值时用 `cooldown_danger_s`，否则用常规冷却），不单独拦动作。
+- **留痕**：同一条规则一分钟最多写一条，形如 `规则 | 硬缺页 → 关（面板点击，已写 NotchMon.ini）`；守卫真的跳过一个分支时写 `规则 | X 关闭，跳过…`。
+- **验证**（144 DPI，真机，`diag\NotchMon_p2.exe`）：
+  1. 起 `--panel2` → 840×630，点"专业面板" → 2100×1290；7 行里 1/2/3/5/6/7 画成真开关（青点朝右），第 4 行写"未接线"。
+  2. 点第 2 行（硬缺页）：`diag\NotchMon.ini` 多出 `[rules]` 段、`r_hardfault=0`；`diag\diag\guard.log` 落 `00:38:14 规则 | 硬缺页 → 关（面板点击，已写 NotchMon.ini）`。再点一次：`r_hardfault=1`，日志落 `00:38:35 … → 开`。
+  3. 点第 4 行（未接线）：ini 与日志都不动（无命中区）。
+  4. 点第 5 行（并发护栏）：只多出 `r_queue=0`，`r_hardfault` 不动；日志落 `00:40:26 规则 | 并发护栏 → 关`。再点恢复 `r_queue=1`。
+  5. 工具版 `--selftest` 仍"全部通过"（开关独立 / 命中区回查 PASS）。
+- **新踩的坑**：
+  1. **别拿截图肉眼看坐标**。开关列 `cx[6]` 只 36 宽（`colW[6]`），中心在设计 x≈874、首行 y≈254，行距 52；按截图目测的 1183 连着点了十几次全打空，`ini` 一直没有 `[rules]` 段，白查半小时。截图读回时若被缩放到 2048 宽，还要乘 2100/2048 才回到物理像素。
+  2. `diag\` 里跑的副本，`PathUnder` 以 exe 目录为根：ini 落在 `diag\NotchMon.ini`、日志落在 `diag\diag\guard.log`，不是仓库根的那两份。查"点没点动"要先确认改的是哪一份。
+  3. 工具版单编必须带 `-mwindows -municode`，只给 `-DNM_PANEL_TOOL` 会 `undefined reference to WinMain`。
+- **告警口径**：主程序版加 `-Wall -Wextra` 是 39 条（`-Wmisleading-indentation`、`-Wcast-function-type`、`-Wmissing-field-initializers` 这类旧账，加 `nm_panel.cpp` 里 4 个只给工具版用的函数 / 3 个只给截图模式用的变量未用）。工具版干净。**"零告警"只对工具版成立**，别拿它当主程序的验收口径。
+- **行数**：`nm_panel.cpp` 2,632 → 2,645（单列上限 2,650，只剩 5 行）；主 `.cpp` 5,757 → 5,837（预算 5,550，超 287 行，全部是旧面板 `PanPaintReal/PanPaint/PanProc` 约 300 行的存量，P2 未删）。
+- **回滚**：`git revert` 本提交；ini 里若已生成 `[rules]` 段，删掉该段即回到默认全开。
+
 
 ## 8. 下一个 AI 的开工顺序
 

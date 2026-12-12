@@ -3611,6 +3611,17 @@ static PDH_HCOUNTER g_hDpc = NULL;         // \Processor(_Total)\% DPC Time：�
 static bool g_pdhOk = false, g_pdhInited = false;
 static DWORD g_pdhPrevAt = 0;             // 上一次 PDH 采样的时刻，用来判断速率值是否可信
 static bool g_guardOn = true;
+
+// ---- 规则开关（面板专业页 7 行）----
+// 默认全开 = 现在的行为；值落 NotchMon.ini 的 [rules]。关掉某一行的意思是"这条判据不动作"，
+// 判据本身照算（状态列仍显示），只是不再触发清理/提示，并且每次跳过都写一行 guard.log。
+// 第 4 行（闲置判据）的实际实现不在本进程里（分级收页在 Optimize.ps1），P2b 接脚本时再接。
+static bool g_ruleOn[7] = { true, true, true, true, true, true, true };
+static const wchar_t* RULE_KEY[7] = { L"r_avail", L"r_hardfault", L"r_standby", L"r_idle",
+                                      L"r_queue", L"r_danger", L"r_agent" };
+static const wchar_t* RULE_CN[7]  = { L"可用触底", L"硬缺页", L"待机膨胀", L"闲置判据",
+                                      L"并发护栏", L"危险区放宽", L"Agent 模式" };
+static DWORD g_cfgCooldownDanger = 60000;   // params.json 的 cooldown_danger_s
 static volatile LONG g_refStage = 0;      // 0=空闲 1=PDH 初始化 2=GlobalMemoryStatus 3=GetPerformanceInfo 4=PDH 取值
 static DWORD g_refStartAt = 0;
 static DWORD g_guardLast = 0;
@@ -3629,6 +3640,7 @@ static bool               g_cfgFromParams = false;  // 参数是否真的来自 
 static int g_thrashHits = 0;                       // 连续满足“紧 + 卡”的拍数
 
 static void GuardLog(const wchar_t* fmt, ...);   // 先声明：配置加载时就要写日志
+static void RulesLoad(void);                     // 同上：LoadGuardCfg 末尾要按 ini 装 7 行开关
 
 // 安装包不再内嵌 NotchMon.ini（windres 读 payload 里的 ini 会失败，历史坑）。
 // 改成程序启动时自愈：没有 ini 就在根目录写一份默认值。守护阈值不写死在这里——
@@ -3726,8 +3738,46 @@ static void LoadGuardCfg(void)
     g_cfgStandbyMB = (unsigned long long)stdb;
     g_cfgCooldown  = (DWORD)cd * 1000;
     g_cfgFromParams = fromP;
+
+    // 危险区冷却（可用掉到阈值一半以下时用短冷却）；第 6 行开关关掉就一律走长冷却
+    int cdD = IniGet(L"guard", L"cooldown_danger_s", 60);
+    ParamInt("cooldown_danger_s", &cdD);
+    if (cdD < 30) cdD = 30; if (cdD > 900) cdD = 900;
+    g_cfgCooldownDanger = (DWORD)cdD * 1000;
+
+    RulesLoad();
+
     GuardLog(L"配置 | %s | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
              fromP ? L"params.json" : L"ini", g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
+}
+
+// [rules] 的读与写都在这里：面板只传"哪一行、开还是关"，落盘与判据归主程序
+static void RulesLoad(void)
+{
+    for (int i = 0; i < 7; ++i)
+        g_ruleOn[i] = IniGet(L"rules", RULE_KEY[i], 1) != 0;
+}
+
+// 跳过也要留痕，但不能把 guard.log 灌满：同一条规则一分钟最多一条
+static void RuleSkipLog(int idx, const wchar_t* why)
+{
+    static DWORD last[7] = { 0 };
+    DWORD now = GetTickCount();
+    if (last[idx] && now - last[idx] < 60000) return;
+    last[idx] = now;
+    GuardLog(L"规则 | %ls 关闭，跳过%s", RULE_CN[idx], why ? why : L"");
+}
+
+static int PanelSetRule(int idx, int on)
+{
+    if (idx < 0 || idx > 6) return 0;
+    if (idx == 3) return 0;                     // 闲置判据在 Optimize.ps1，本进程没有可 gate 的路径
+    g_ruleOn[idx] = (on != 0);
+    if (P_INI[0])
+        WritePrivateProfileStringW(L"rules", RULE_KEY[idx], g_ruleOn[idx] ? L"1" : L"0", P_INI);
+    GuardLog(L"规则 | %ls → %ls（面板点击，已写 NotchMon.ini）",
+             RULE_CN[idx], g_ruleOn[idx] ? L"开" : L"关");
+    return g_ruleOn[idx] ? 1 : 0;
 }
 
 static void PdhInit(void)
@@ -3792,6 +3842,7 @@ static int AgentStreams(void)
 
 static void AgentTick(void)
 {
+    if (!g_ruleOn[6]) { RuleSkipLog(6, L"（并发提示也停）"); return; }
     int cores = 8;
     ParamInt("logical_cores", &cores);
     if (cores < 1) cores = 1;
@@ -3977,12 +4028,26 @@ static void GuardStep(void)
     // 扳机不再是“空闲页少”：Windows 拿待机列表当缓存，空闲+零页常年个位数（实测 2 M 时硬缺页才 191/s）。
     // 真卡的状态是“可用内存掉下去 + 硬缺页持续高”，两个条件同时成立并连着 3 拍才动手。
     if (g_led.availMB >= g_cfgAvailMB)      { g_thrashHits = 0; return; }
-    if (g_led.pagesInPerSec < g_cfgPagesIn) { g_thrashHits = 0; return; }
+    // 第 2 行关掉 = 只按"可用掉下去"算，不再要求硬缺页也高（默认开着，两边都成立才动手）
+    if (g_ruleOn[1] && g_led.pagesInPerSec < g_cfgPagesIn) { g_thrashHits = 0; return; }
     g_thrashHits++;
     if (g_thrashHits < 3) return;
-    if (g_led.standbyNormalMB + g_led.standbyReserveMB < g_cfgStandbyMB) return;
+    if (g_ruleOn[2] && g_led.standbyNormalMB + g_led.standbyReserveMB < g_cfgStandbyMB) return;
     if (g_autoHidden) return;                            // 全屏（游戏/演示）时别动
-    if (g_guardLast && now - g_guardLast < g_cfgCooldown) return;
+    // 第 6 行：危险区（可用 < 阈值一半）用短冷却，其余用长冷却；关掉就一律长冷却
+    DWORD cdNeed = (g_ruleOn[5] && g_led.availMB * 2 < g_cfgAvailMB) ? g_cfgCooldownDanger : g_cfgCooldown;
+    if (g_guardLast && now - g_guardLast < cdNeed) return;
+
+    // 第 1 行是总闸：关掉就一次都不清（判据照算，状态列仍显示）
+    if (!g_ruleOn[0]) { RuleSkipLog(0, L"（可用触底已关，这次不清）"); return; }
+
+    // 第 5 行：队列高于 3×核数时不主动动手，只记录（与面板"护栏"徽标同源）
+    if (g_ruleOn[4]) {
+        int cores = 8, factor = 3;
+        ParamInt("logical_cores", &cores); if (cores < 1) cores = 1; if (cores > 64) cores = 64;
+        ParamInt("queue_factor", &factor); if (factor < 1) factor = 1; if (factor > 20) factor = 20;
+        if (AgentQueue() > cores * factor) { RuleSkipLog(4, L"（队列高于 3×核数）"); return; }
+    }
 
     // 空闲页只剩三位数低位（≤100 M）时已经在疯狂换页，没时间先试温和档；
     // 100–300 M 之间仍先清低优先级，12 秒后还见底再升级。
@@ -4611,7 +4676,11 @@ static void Panel2Pull(NmPanelInput* in)
         }
     }
 
-    in->switchesLive = 0;                     // P2 才 gate 真实路径；没接就如实写"未接线"
+    // P2：7 行开关接真实判据。第 4 行（闲置判据）的实现不在本进程里（分级收页在 Optimize.ps1），
+    // 所以它如实报 -1，面板照旧写"未接线"，不给假开关。
+    in->switchesLive = 1;
+    for (int i = 0; i < 7; ++i) in->swOn[i] = (i == 3) ? -1 : (g_ruleOn[i] ? 1 : 0);
+    in->onSwitch = PanelSetRule;
     in->stale = (in->sampleAgeSec > 10 || in->sampleAgeSec < 0) ? 1 : 0;
     if (in->stale && in->sampleAgeSec < 0) in->sampleAgeSec = 0;
     if (in->procN <= 0) in->zeroProc = 1;

@@ -493,7 +493,8 @@ static std::wstring Dp(int x10) { return Fix((double)x10 / 10.0, 1); }
 static NmPanelPullFn g_pull   = nullptr;   // 主程序交进来的取值回调
 static NmPanelInput  g_in;                 // 本拍真值（BuildLive 填，BuildRules 读）
 static bool          g_swLive = true;      // 开关是否已接真实路径；工具版按可点走（自检要能翻），
-                                           // 接入版每拍由 in.switchesLive 覆盖（P2 前恒 0 → 画“未接线”）
+                                           // 接入版每拍由 in.switchesLive 覆盖
+static bool          g_swOk[7] = { true, true, true, true, true, true, true };  // 逐行：这一行接没接
 
 static std::wstring Mm(int mb) { if (mb < 0) return L"—"; return Num(mb); }
 // MB → "1.31 GB"，只取两位小数，不受 locale 小数点影响
@@ -520,6 +521,11 @@ static void BuildLive()
     g_pull(&g_in);
     NmPanelInput& in = g_in;
     g_swLive = (in.switchesLive != 0);
+    // 逐行照实装：swOn[i] < 0 表示这一行还没接线，面板照旧画"未接线"，不给假开关
+    for (int i = 0; i < 7; ++i) {
+        g_swOk[i] = (in.swOn[i] >= 0);
+        if (g_swLive && g_swOk[i]) g_sw[i] = (in.swOn[i] != 0);
+    }
 
     Scen s;
     s.iniFallback = in.iniFallback != 0;
@@ -1378,7 +1384,8 @@ static void DrawRules(HDC dc, int x, int y, int w, int h)
     int px = x + SZ::P_CARD_PAD, pw = w - SZ::P_CARD_PAD * 2;
 
     TxtL(dc, L"规 则", px, y + 10, 120, SZ::P_HDR_H, FS::CARD_H, true, CL::BODY, DT_LEFT);
-    TxtL(dc, g_swLive ? L"开关会真的停动作，不是配色" : L"开关未接线（P2 才 gate 真实路径）",
+    TxtL(dc, g_swLive ? L"开关会真的停动作，改动即写 NotchMon.ini；写着「未接线」的行还没接"
+                      : L"开关未接线（P2 才 gate 真实路径）",
          px, y + 10, pw, SZ::P_HDR_H,
          FS::CELL3, false, CL::DIM, DT_RIGHT);
 
@@ -1443,7 +1450,7 @@ static void DrawRules(HDC dc, int x, int y, int w, int h)
         {
             int swx = cx[6] + (colW[6] - SZ::SW_W) / 2;
             int swy = ry + (SZ::P_RULE_ROW - SZ::SW_H) / 2;
-            if (g_swLive) {
+            if (g_swLive && g_swOk[i]) {
                 SwitchL(dc, swx, swy, g_sw[i], ID_SW + i);
             } else {
                 // 未接线：这一列不摆假开关，直接写"未接线"，点上去也没有命中区
@@ -2056,7 +2063,12 @@ static void ClickItem(int id)
     if (id == ID_TB + 4) { PageGo(PG_SIMPLE); return; }
     if (id >= ID_SW && id < ID_SW + 7) {
         if (!g_swLive) return;                  // 未接线时点击无效，不产生"点了却没用"的假象
-        g_sw[id - ID_SW] = !g_sw[id - ID_SW];   // 每行独立变量：只动这一行
+        int i = id - ID_SW;
+        if (!g_swOk[i]) return;                 // 逐行：这一行没接就不翻，也不闪
+        int want = g_sw[i] ? 0 : 1;
+        // 接入版交给主程序落 ini 并改判据；返回值才是真相，面板按它画
+        if (g_pull && g_in.onSwitch) want = g_in.onSwitch(i, want) ? 1 : 0;
+        g_sw[i] = (want != 0);
         Flash(id);
         return;
     }

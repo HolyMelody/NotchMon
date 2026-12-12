@@ -1,8 +1,8 @@
 # UI 接入 v1：到哪一步了
 
 > 口径：`docs\UI-最终方案.md` 定稿 v1；验收缺口见 `docs\UI-验收-v1.md`。
-> 本轮只做 P0（拆模块、登记 ADR-7）与 P1a（真值装填），动作与开关一律留到 P2。
-> 一句话：**界面能开、数字是真的、没接的地方都写在脸上。**
+> 进度：P0 / P1a / P1b / P2 已落地（P2 = 7 行规则开关接真 gate）；P2b 动作面、P3 台账、P4 出包未做。
+> 一句话：**界面能开、数字是真的、开关真的一按就停、没接的地方都写在脸上。**
 
 ## 1. 改了什么
 
@@ -11,10 +11,10 @@
 | `src\nm_panel.h` | 新增。`NmPanelInput`（面板的全部输入）+ `NmPanelPullFn` + 四个导出函数 |
 | `src\nm_panel.cpp` | 新增。由 `ui\ui_proto.cpp` 接入：`BuildLive()` 把真值装进原 `Scen`，`BuildRules()` 用真阈值；`#ifdef NM_PANEL_TOOL` 才保留 `wWinMain`（截图/自测） |
 | `src\NotchMon.cpp` | 新增 `Panel2Pull()`；`--panel2` 调试口起新版面板；**旧管理页仍是默认入口**（`PanOpen` 原样），避免未接线的版本顶掉日常动作页；`PdhInit` 增 `\Processor(_Total)\% DPC Time`；`LoadGuardCfg` 记 `g_cfgFromParams` |
-| `ARCHITECTURE.md` | ADR-7 + 面板单列预算 2,400 行 |
-| `ENGINEERING.md` | §3 构建命令改成两条；§7 记本轮变更与五个坑 |
+| `ARCHITECTURE.md` | ADR-7 + 面板单列预算（当前 2,645 / 上限 2,650） |
+| `ENGINEERING.md` | §3 构建命令改成两条；§7 记 P0/P1a、P1b、P2 三段变更与各自踩的坑 |
 
-旧 584×488 面板（`PanPaintReal` 起）暂留源码但没有调用点，**P2 删除**（约 300 行）。
+旧 584×488 面板（`PanPaintReal` 起）暂留源码但没有调用点，**P2b 删除**（约 300 行）。
 
 ## 2. 现在是真的
 
@@ -23,23 +23,26 @@
 - 头部：版本取 `NM_VER_STR`（不再写死 5.8.1）；参数来源按 `g_cfgFromParams` 如实标 `params.json` / `NotchMon.ini`；采样过期（>10 s）出黄条。
 - 规则表 7 行的阈值全部来自 `params.json`（读不到才退回 ini）：可用/缺页、待机、闲置判据（`trim_idle_s`、`trim_ws_mb`、`trim_max_per_round`）、护栏（`queue_factor` × `logical_cores`、`freq_floor_pct`）、危险区（`cooldown_normal_s` → `cooldown_danger_s`）。
 - Agent 行改为 ADR-6 口径：`→ 只让路，不降速`（对外 EcoQoS 已砍）。
+- 7 行开关里 6 行是真开关（`[rules]` 段读写 + `GuardStep`/`AgentTick` gate，P2 落地）；第 4 行"闲置判据"仍写"未接线"，见 §3.2。
 
 ## 3. 现在明确没有（界面上也这么写）
 
 | 位置 | 现在显示 | 什么时候接 |
 |---|---|---|
-| 7 行开关 | "未接线"，点击无效 | P2：gate 真实路径 + `guard.log` 留 `规则关闭，跳过` |
+| 7 行开关第 4 行 | "未接线"，无命中区 | P2b：`Optimize.ps1` 分级收页接线后才可打开 |
 | 上次 / 结果列 | "— / 未记账" | P3：撤销台账落地后回填 |
-| 一键优化按钮 | "秒级 · 按钮未接线（P2）"，只闪 200 ms | P2：`Optimize.ps1` 单动作入口 + 进度回传 |
+| 一键优化按钮 | "秒级 · 按钮未接线（P2）"，只闪 200 ms | P2b：`Optimize.ps1` 单动作入口 + 进度回传 |
+| 只清待机 / 只收页 | 卡片有、无单动作入口 | P2b：脚本侧补两个单动作参数 |
 | 撤销可逆动作 | "台账未接" | P3：只把"收页"进撤销台账（清待机物理不可回） |
 | 简版页脚 | "上一轮 — · 救回 — · 未记账" | P3 |
-| 进程表 / 趋势 / Agent 卡 | 进程表与趋势已是真值（P1b 落地）；Agent 卡四组实验仍是示例值 | P2/P3 |
+| 进程表 / 趋势 / Agent 卡 | 进程表与趋势已是真值（P1b 落地）；Agent 卡四组实验仍是示例值 | P2b/P3 |
 
 ## 4. 验证记录（本机 144 DPI）
 
 - 联编 exit 0（主 `.cpp` + 面板两个 TU，`-lmsimg32`）。
 - `diag\NotchMon_p2.exe --panel2` → 窗口 840×630，截图数字与 `nm status` 同源；页脚写"未记账"；进程 `Responding=True`。
-- 行数：主 `.cpp` 5,757（含未删的旧面板约 300 行，P2 回落），面板 2,632（上限 2,650）。
+- 行数：主 `.cpp` 5,837（含未删的旧面板约 300 行，P2b 删完回落），面板 2,645（上限 2,650）。
+- P2 开关实测（144 DPI）：点第 2 行 → `diag\NotchMon.ini` 生成 `[rules] r_hardfault=0`，`diag\diag\guard.log` 落 `00:38:14 规则 | 硬缺页 → 关（面板点击，已写 NotchMon.ini）`；再点 → `r_hardfault=1`、日志 `→ 开`。点第 4 行（未接线）ini 与日志都不动。点第 5 行只写 `r_queue`（`00:40:26 规则 | 并发护栏 → 关`），`r_hardfault` 不动。
 - 验证副本在 `diag\` 时 `params.json` 读不到（`PathUnder` 以 exe 所在目录为根），面板如实显示"ini 回落"——这正好证明了来源标注是活的，不是装饰。
 
 ### 3.1 P1b 落地（2026-12-12 深夜，真机核对）
@@ -56,11 +59,26 @@
 
 顺带修掉一个 P1a 遗留缺陷：工具版 `g_swLive` 默认是 `false`，导致 `--selftest` 的两项（开关独立 / 命中区回查）一直是 FAIL；改成工具版默认 `true`、接入版每拍由 `in.switchesLive` 覆盖后，自检回到"全部通过"。
 
+### 3.2 P2 落地：7 行开关真 gate（2026-12-13 凌晨，真机核对）
+
+| 行 | `[rules]` key | 现在点下去会发生什么 | 证据 |
+|---|---|---|---|
+| 可用触底 | `r_avail` | 总闸。关掉后整轮守卫直接 return，任何动作都不做 | `GuardStep()` 首段 |
+| 硬缺页 | `r_hardfault` | 关掉后"硬缺页 > 2000/s"这条判据不再触发，只剩可用触底 | 点一次 ini 变 `r_hardfault=0`，日志 `规则 | 硬缺页 → 关` |
+| 待机膨胀 | `r_standby` | 关掉后不再拿"待机 < 1293 MB"当附加条件 | `GuardStep()` 第三段 |
+| 闲置判据 | `r_idle` | **未接线**：这一行的动作在 `Optimize.ps1` 的分级收页里，本进程无处 gate；点上去无命中区 | 点第 4 行 ini 与日志都不动 |
+| 并发护栏 | `r_queue` | 关掉后不再因"队列 > 3×8"跳过本轮 | 点一次只多 `r_queue=0`，日志 `规则 | 并发护栏 → 关` |
+| 危险区放宽 | `r_danger` | 只改冷却：关掉后一律用常规 240 s，不再在可用×2 低于阈值时降到 60 s | `LoadGuardCfg()` 读 `cooldown_danger_s`，`cdNeed` 三元 |
+| Agent 模式 | `r_agent` | 关掉后 `AgentTick()` 顶部直接返回，自发动作全停 | `AgentTick()` 首段 |
+
+口径四条：① 写的是 `NotchMon.ini` 的 `[rules]` 段（面板显示"改动即写 NotchMon.ini"不是空话）；② 启动时 `RulesLoad()` 读回，不存在"点完重启又全开"；③ 同一条规则一分钟最多一条日志，守卫真跳过时写 `规则 | X 关闭，跳过…`；④ 第 4 行照旧画"未接线"、不做假开关，这条是 ADR-7 的硬约束。
+
 ## 5. 下一步（按代价从低到高）
 
-1. **P2 动作面**：`g_sw[]` gate `GuardStep` 的七个分支 + 每次跳过写 `guard.log`；一键优化走 `Optimize.ps1` 单动作参数；进度从脚本回传（不伪造）。同时删除旧 `PanPaintReal` 一套。Agent 卡四组实验同时换真值。
+1. **P2b 动作面**：一键优化走 `Optimize.ps1` 单动作参数 + 进度回传（`progText`/`progPct` 现在恒 0，只闪 200 ms）；补"只清待机 / 只收页"两个单动作入口；删旧 `PanPaintReal/PanPaint/PanProc` 约 300 行（删完主 `.cpp` 回 5,400 以内）；第 4 行接脚本后可转真开关；Agent 卡四组实验换真值。
 2. **P3 台账**：`Accept`/`Rebound` 落 `diag\ledger.csv`，面板"上次 / 结果 / 撤销 / 本轮清单 / 私有合计"从 CSV 读；趋势改 6 小时落盘；清待机标"不可回"。
 3. **P4 出包**：版本抬 5.9.0，重编四件套、同步 `src\backup\new\` 与 `restore.ps1`、更新 README 指纹与截图。
+4. **待拍板**：根目录 `NotchMon.exe` 的默认入口是否从旧面板切到新面板（现在新面板只从 `--panel2` 进）。
 
 ## 6. 复现命令
 

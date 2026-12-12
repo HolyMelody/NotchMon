@@ -70,6 +70,7 @@ struct SensData
 
 static int  g_showMode = -1;   // -1=还没定 0=刘海条 1=任务栏 2=都不显示
 static void SetShowMode(int mode, bool save);
+static HWND  g_tb;                 // 任务栏条窗口（定义在文件后半段，设置项要问它是否真可见）
 
 #define BASE_DPI 144          // 设计基线：150% 缩放。所有 BASE_* 都是这个 DPI 下的像素
 #define MAX_W 1400            // 缓冲区上限（覆盖到 300% 缩放）
@@ -3747,6 +3748,13 @@ static void LoadGuardCfg(void)
 
     RulesLoad();
 
+    // 守护开关持久化：[guard] on=0/1。环境变量 NOTCHMON_GUARD=0 仍是最硬的否决，
+    // 调试用一份临时关掉守护时，别被 ini 里那句 on=1 又翻回来。
+    {
+        wchar_t gv[8] = { 0 };
+        bool envOff = (GetEnvironmentVariableW(L"NOTCHMON_GUARD", gv, 8) == 1 && gv[0] == L'0');
+        g_guardOn = envOff ? false : (IniGet(L"guard", L"on", 1) != 0);
+    }
     GuardLog(L"配置 | %s | 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍，待机>%lluM，冷却 %d 秒",
              fromP ? L"params.json" : L"ini", g_cfgAvailMB, g_cfgPagesIn, g_cfgStandbyMB, cd);
 }
@@ -4593,6 +4601,72 @@ static int PanelDpc10(void)
     return (int)(v * 10.0);
 }
 
+// —— P2c：窗口控制与设置项的落点。设置只有三项，改动即时生效并落盘，不另开配置窗 ——
+// 开关值一律回读真实状态：注册表写了没写、条子是否真在屏上，都由这里回给面板画。
+static bool AutoStartGet(void)
+{
+    HKEY k = NULL; bool on = false;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_READ, &k) == ERROR_SUCCESS)
+    {
+        wchar_t v[520] = { 0 };
+        DWORD cb = sizeof(v) - 2, ty = 0;
+        on = RegQueryValueExW(k, L"NotchMon", NULL, &ty, (LPBYTE)v, &cb) == ERROR_SUCCESS
+             && (ty == REG_SZ || ty == REG_EXPAND_SZ) && v[0];
+        RegCloseKey(k);
+    }
+    return on;
+}
+
+static bool AutoStartSet(bool on)
+{
+    HKEY k = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return false;
+    bool ok;
+    if (on)
+    {
+        wchar_t cmd[620];
+        swprintf_s(cmd, L"\"%ls\\NotchMon.exe\" --tray", g_root);
+        ok = RegSetValueExW(k, L"NotchMon", 0, REG_SZ, (const BYTE*)cmd,
+                            (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    }
+    else ok = RegDeleteValueW(k, L"NotchMon") == ERROR_SUCCESS
+              || GetLastError() == ERROR_FILE_NOT_FOUND;
+    RegCloseKey(k);
+    return ok;
+}
+
+static int Panel2Close(void)
+{
+    NmPanelHide();
+    UiLog("panel2: closed by user (tray keeps running)\n");
+    return 1;
+}
+
+static int PanelCfgToggle(int idx, int on)
+{
+    if (idx == 0)                                  // 任务栏条：和托盘菜单里那个「显示位置」同一把闸
+    {
+        SetShowMode(on ? 1 : 2, true);
+        bool vis = (g_showMode == 1 && g_tb && IsWindowVisible(g_tb));
+        GuardLog(L"设置 | 任务栏条 → %ls（面板点击，已写 NotchMon.ini；实际可见=%ls）",
+                 on ? L"开" : L"关", vis ? L"是" : L"否");
+        return vis ? 1 : (on ? -1 : 0);            // 想开却没亮：回 -1，面板按实际画
+    }
+    if (idx == 1)                                  // 开机自启：HKCU Run，只有一份值
+    {
+        bool ok = AutoStartSet(on != 0);
+        GuardLog(L"设置 | 开机自启 → %ls（HKCU Run %ls）",
+                 on ? L"开" : L"关", ok ? (on ? L"已写入" : L"已删除") : L"写失败");
+        return ok ? (AutoStartGet() ? 1 : 0) : -1;
+    }
+    g_guardOn = (on != 0);                         // 守护：改判据本身，不只改显示
+    if (P_INI[0]) WritePrivateProfileStringW(L"guard", L"on", g_guardOn ? L"1" : L"0", P_INI);
+    GuardLog(L"守护 %ls（面板点击）", g_guardOn ? L"开" : L"关");
+    return g_guardOn ? 1 : 0;
+}
+
 static void Panel2Pull(NmPanelInput* in)
 {
     // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
@@ -4695,6 +4769,14 @@ static void Panel2Pull(NmPanelInput* in)
     }
     in->actionLive = 1;
     in->onOpt = PanelOptRun;
+    // 窗口控制 / 设置三项：面板只报"点了哪一项"，值从真实状态回读
+    in->onClose    = Panel2Close;
+    in->cfgLive    = 1;
+    in->onToggle   = PanelCfgToggle;
+    in->cfgOn[0]   = (g_showMode == 1) ? 1 : 0;
+    in->cfgOn[1]   = AutoStartGet() ? 1 : 0;
+    in->cfgOn[2]   = g_guardOn ? 1 : 0;
+    in->barVisible = (g_showMode == 1 && g_tb && IsWindowVisible(g_tb)) ? 1 : 0;
     in->guardOn = g_guardOn ? 1 : 0;
     in->guardActive = (g_thrashHits > 0) ? 1 : 0;
     in->zeroProc = 0;
@@ -5054,7 +5136,6 @@ static void NmSnapPush(void)
 // 任何一步失败自动退回 overlay，不弹窗，只在 ui.log 里留一行原因。
 #define CLS_TB   L"NotchMonTaskBar"
 
-static HWND  g_tb = NULL;
 static HFONT g_tbFont = NULL;
 static int   g_tbW = 0, g_tbH = 26;
 static int   g_tbEmbed = 1;          // 1=嵌进任务栏 0=独立贴窗
@@ -5318,7 +5399,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 DoOptimize();
                 return 0;
             }
-            PanOpen();
+            Pan2Open();
             return 0;
         }
     case WM_RBUTTONUP: ShowTrayMenu(); return 0;
@@ -5576,7 +5657,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_M_SHOW: ToggleVisible(); return 0;
         case ID_M_OPT:  DoOptimize();    return 0;
         case ID_M_POL:  PolOpen();       return 0;
-        case ID_M_PANEL:  PanOpen();     return 0;
+        case ID_M_PANEL:  Pan2Open();    return 0;
         case ID_M_STATUS: ShowStatusBox(); return 0;
         case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");  return 0;
         case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");  return 0;

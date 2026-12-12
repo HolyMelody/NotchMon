@@ -79,6 +79,15 @@ struct NmPanelInput
     // 动作面：真跑起来才算 actionLive；nil / 0 时按钮只闪一下，不摆假进度
     int      actionLive;            // 1=动作按钮已接真实入口（P2b）
     int    (*onOpt)(void);          // 一键优化；返回 1=已启动 / 0=没起来（上一轮在跑、任务起不来）
+
+    // 窗口控制与设置（P2c）：最小化到托盘 / 关闭面板；nil 时对应按钮置灰不响应
+    int    (*onMinimize)(void);     // 收起面板（退回托盘），返回 1=已收
+    int    (*onClose)(void);        // 关面板，返回 1=已关
+    // 设置项真开关：0=任务栏条 1=开机自启 2=守护；-1 = 未接线
+    int      cfgLive;
+    int      cfgOn[3];
+    int      barVisible;            // 任务栏条此刻是否真在屏上（判据来自主程序，不猜）
+    int    (*onToggle)(int idx, int on);   // 返回改后的真实状态；<0 表示这一项改不动
 };
 
 typedef void (*NmPanelPullFn)(NmPanelInput* in);
@@ -86,6 +95,8 @@ typedef void (*NmPanelPullFn)(NmPanelInput* in);
 // 打开/关掉面板。pull 不许为空；重复调用只是把已有窗口抬到前面。
 NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull);
 NM_PANEL_EXPORT void NmPanelClose(void);
+NM_PANEL_EXPORT void NmPanelHide(void);   // 收到托盘：只藏窗口，不销毁（再开秒出）
+NM_PANEL_EXPORT void NmPanelMinimize(void);  // 系统最小化：任务栏按钮留着，点回来复原
 NM_PANEL_EXPORT int  NmPanelIsOpen(void);
 // 外部显式刷新（托盘/守护刚干完活时用；平时靠面板自己的 1 s 定时器）
 NM_PANEL_EXPORT void NmPanelRefresh(void);

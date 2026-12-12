@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 //  nm_panel.cpp — 两态面板（ADR-7：由 ui/ui_proto.cpp 接入主程序）
 //  ---------------------------------------------------------------------------
 //  原始稿是纯界面原型（2,228 行，数值写死、无业务逻辑），验收见
@@ -167,6 +167,9 @@ enum {
     ID_ACT = 30,
     // 进程行（+0..4）
     ID_PROC = 40,
+    // 窗口控制（右上角 − / ×）与设置浮层
+    ID_MIN = 60, ID_CLOSE, ID_SET_BG,
+    ID_SET_ITEM = 70,
     // Agent 卡与底栏
     ID_AGENT_WHY = 50, ID_AGENT_GROUP, ID_BOTTOM_DIR, ID_SUM_UNDO
 };
@@ -223,6 +226,7 @@ static Pg       g_page   = PG_SIMPLE;
 static St       g_state  = ST_NORMAL;
 static Scen     g_scen;
 static bool     g_sw[7]  = { true, true, true, true, true, false, false };
+static bool     g_setOpen = false;    // 设置浮层：点顶栏「设置」开合，不换页
 static int      g_prog   = 0;
 
 static int      g_hot    = ID_NONE;
@@ -777,7 +781,16 @@ static void DrawSimple(HDC dc, int W, int H)
     DiscL(dc, SZ::S_PAD_L + 3, ty + 15, 3, CL::OK);
     TxtL(dc, L"NotchMon", SZ::S_PAD_L + 14, ty, 140, SZ::S_TOP_H,
          FS::BRAND_S, true, CL::TXT, DT_LEFT);
-    int gx = W - SZ::S_PAD_L - SZ::S_GEAR;
+    // 顶行右侧：× / − / 齿轮 依次向左排，互不压字（简版也要能收起、能关掉）
+    int bs2 = 22, by2 = ty + 4;
+    int cxx = W - SZ::S_PAD_L - bs2;
+    TxtL(dc, L"×", cxx, by2, bs2, bs2, FS::SUB, false,
+         StateTxt(ID_CLOSE, CL::SOFT), DT_CENTER);
+    AddHit(ID_CLOSE, cxx - 2, by2 - 2, bs2 + 4, bs2 + 4);
+    int mnx = cxx - bs2 - 6;
+    FillL(dc, mnx + 3, by2 + bs2 / 2 - 1, bs2 - 6, 2, StateTxt(ID_MIN, CL::SOFT));
+    AddHit(ID_MIN, mnx, by2, bs2, bs2);
+    int gx = mnx - 10 - SZ::S_GEAR;
     GearL(dc, gx, ty + 3, SZ::S_GEAR, StateTxt(ID_GEAR, CL::DIM));
     AddHit(ID_GEAR, gx - 4, ty, SZ::S_GEAR + 8, SZ::S_GEAR + 6);
     TxtL(dc, s.meta.c_str(), SZ::S_PAD_L + 148, ty, gx - 10 - (SZ::S_PAD_L + 148),
@@ -951,7 +964,7 @@ static void DrawTopBar(HDC dc, int x, int y, int w, int h)
         widths[i] = TxtW(dc, bt[i], FS::TAG, false) + SZ::P_TB_BTN_PAD * 2;
         if (widths[i] < 46) widths[i] = 46;
     }
-    int rx = x + w;
+    int rx = x + w - 2 * (SZ::P_TB_BTN_H + 4);   // 右侧先留给 − / × 两个方钮
     for (int i = 4; i >= 0; --i) {
         rx -= widths[i];
         bool primary = (i == 4);
@@ -965,6 +978,23 @@ static void DrawTopBar(HDC dc, int x, int y, int w, int h)
              FS::TAG, primary, txt, DT_CENTER);
         AddHit(ID_TB + i, rx, cy + (h - SZ::P_TB_BTN_H) / 2, widths[i], SZ::P_TB_BTN_H);
         rx -= SZ::P_TB_BTN_GAP;
+    }
+
+    // 最小化 / 关闭：和普通窗口一样放在最右上角，走系统那套行为
+    int bs = SZ::P_TB_BTN_H, by = cy + (h - bs) / 2;
+    int wmx = x + w - 2 * (bs + 4) + 4;
+    {
+        COLORREF f1 = StateFill(ID_MIN, CL::GHOST);
+        RoundL(dc, wmx, by, bs, bs, SZ::RAD_BTN, f1, CL::BORD2);
+        FillL(dc, wmx + 8, by + bs / 2 - 1, bs - 16, 2,
+              StateTxt(ID_MIN, CL::SOFT));
+        AddHit(ID_MIN, wmx, by, bs, bs);
+        int cx2 = wmx + bs + 4;
+        COLORREF f2 = StateFill(ID_CLOSE, CL::GHOST);
+        RoundL(dc, cx2, by, bs, bs, SZ::RAD_BTN, f2, CL::BORD2);
+        TxtL(dc, L"×", cx2, by, bs, bs, FS::CARD_H, false,
+             StateTxt(ID_CLOSE, CL::SOFT), DT_CENTER);
+        AddHit(ID_CLOSE, cx2, by, bs, bs);
     }
 }
 
@@ -1799,6 +1829,44 @@ static void DrawPro(HDC dc, int W, int H)
 // ---------------------------------------------------------------------------
 // 17) 渲染入口 / 淡入 / 重绘
 // ---------------------------------------------------------------------------
+// 设置浮层（P2c）：任务栏条 / 开机自启 / 守护，三项都落到真状态；
+// 不换页、不遮全屏，只压一层半透明底 + 一张 520×300 的卡，点卡外即关。
+static void DrawSetSheet(HDC dc, int lw, int lh)
+{
+    const Scen& s = g_scen;
+    AddHit(ID_SET_BG, 0, 0, lw, lh);
+    FillL(dc, 0, 0, lw, lh, RGB(0x07, 0x08, 0x0A));      // 压底（不透明也能看出层级）
+    int w = 520, h = 306;
+    int x = (lw - w) / 2, y = (lh - h) / 2;
+    RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
+    TxtL(dc, L"设 置", x + 24, y + 16, w - 48, 26, FS::CARD_H, true, CL::TXT, DT_LEFT);
+    TxtL(dc, L"改动即时生效，并写回 NotchMon.ini", x + 24, y + 44, w - 48, 20,
+         FS::CELL2, false, CL::DIM, DT_LEFT);
+    static const wchar_t* nm[3] = { L"任务栏条", L"开机自启", L"守护（自动清理）" };
+    static const wchar_t* ds[3] = { L"底部一条常显小条；关掉就只剩托盘图标",
+                                   L"写 HKCU\\…\\Run，登录后自动起一份",
+                                   L"守护线程按阈值清待机/收页；关掉只观察不动手" };
+    int ry = y + 78, rh = 62;
+    for (int i = 0; i < 3; ++i) {
+        TxtL(dc, nm[i], x + 24, ry, 180, 20, FS::KV, true, CL::BODY, DT_LEFT);
+        bool on = (i < 3 && g_in.cfgLive) ? (g_in.cfgOn[i] != 0) : false;
+        int swx = x + w - 24 - SZ::SW_W;
+        SwitchL(dc, swx, ry + 2, on, ID_SET_ITEM + i);
+        // 整行可点：不必非戳中那颗小开关，行内任意处都算这一项
+        AddHit(ID_SET_ITEM + i, x + 12, ry - 8, w - 24, rh - 2);
+        // 第三行补一句「实际可见」，别让开关和屏幕各说各话
+        std::wstring st = ds[i];
+        if (i == 0) st += g_in.barVisible ? L"（此刻可见）" : L"（此刻不可见）";
+        TxtL(dc, st.c_str(), x + 24, ry + 24, w - 48 - 40, 20, FS::CELL3, false,
+             (i == 0 && !g_in.barVisible) ? CL::HINT : CL::DIM, DT_LEFT);
+        HLineL(dc, x + 24, ry + rh - 12, x + w - 24, CL::HAIR);
+        ry += rh;
+    }
+    TxtL(dc, L"Esc 或点空白处关闭", x + 24, y + h - 26, w - 48, 18, FS::CELL3, false,
+         CL::DIM, DT_LEFT);
+    (void)s;
+}
+
 static void RenderPage(HDC dc, int w, int h)
 {
     // w/h 是物理像素；绘制函数内部一律用逻辑像素并各自 D() 换算
@@ -1807,6 +1875,7 @@ static void RenderPage(HDC dc, int w, int h)
     HitClear();
     if (g_page == PG_SIMPLE) DrawSimple(dc, lw, lh);
     else DrawPro(dc, lw, lh);
+    if (g_setOpen && g_page == PG_PRO) DrawSetSheet(dc, lw, lh);
 }
 
 static void SurfDrop(Surf* s)
@@ -2031,13 +2100,19 @@ static int FocusList(int* ids)
 {
     int n = 0;
     if (g_page == PG_SIMPLE) {
+        ids[n++] = ID_MIN; ids[n++] = ID_CLOSE;
         ids[n++] = ID_GEAR;
         ids[n++] = ID_BIG;
         ids[n++] = ID_LINK_PRO;
         ids[n++] = ID_LINK_LAST;
         ids[n++] = ID_UNDO;
     } else {
+        ids[n++] = ID_MIN; ids[n++] = ID_CLOSE;
         for (int i = 0; i < 5; ++i) ids[n++] = ID_TB + i;
+        if (g_setOpen) {
+            for (int i = 0; i < 3; ++i) ids[n++] = ID_SET_ITEM + i;
+            return n;                        // 浮层开着时，底下那层不进 Tab 序列
+        }
         for (int i = 0; i < 7; ++i) ids[n++] = ID_SW + i;
         for (int i = 0; i < 5; ++i) ids[n++] = ID_ACT + i;
         for (int i = 0; i < 5; ++i) ids[n++] = ID_PROC + i;
@@ -2055,6 +2130,38 @@ static void Flash(int id)
 static void ClickItem(int id)
 {
     if (id == ID_NONE) return;
+    // 窗口控制：− 收到托盘，× 关面板；都是真动作，没接线就不响应
+    if (id == ID_MIN) {
+        NmPanelMinimize();                  // 走系统最小化：任务栏按钮还在，点回来就复原
+        return;
+    }
+    if (id == ID_CLOSE) {
+        if (g_pull && g_in.onClose) { g_in.onClose(); return; }
+        NmPanelHide();
+        return;
+    }
+    // 设置浮层：开着就是模态——只认它自己的命中区，点空白/底页一律先关浮层
+    if (g_setOpen) {
+        if (id == ID_SET_BG) { g_setOpen = false; InvalidateRect(g_hwnd, nullptr, FALSE); return; }
+        if (id >= ID_SET_ITEM && id < ID_SET_ITEM + 3) {
+            int i = id - ID_SET_ITEM;
+            if (!g_in.cfgLive || !g_in.onToggle) return;   // 没接线不翻，别留假开关
+            int want = g_in.cfgOn[i] ? 0 : 1;
+            int now = g_in.onToggle(i, want);
+            if (now >= 0) g_in.cfgOn[i] = now;             // 以主程序回的真相为准
+            Flash(id);
+            return;
+        }
+        g_setOpen = false;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
+    // 「设置」按钮开合浮层（顶栏第 4 个）
+    if (id == ID_TB + 3) {
+        g_setOpen = true;
+        InvalidateRect(g_hwnd, nullptr, FALSE);
+        return;
+    }
     // 简版 → 专业面板：链接、“专业调节”按钮、齿轮都进面板（顶栏按钮 0..3 只做高亮）
     if (id == ID_LINK_PRO) { PageGo(PG_PRO); return; }
     if (id == ID_GEAR) { PageGo(PG_PRO); return; }
@@ -2220,6 +2327,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         }
         case VK_ESCAPE:
+            if (g_setOpen) { g_setOpen = false; InvalidateRect(h, nullptr, FALSE); return 0; }
             if (g_page == PG_PRO) PageGo(PG_SIMPLE);
             return 0;
         case VK_RETURN:
@@ -2595,7 +2703,10 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
     if (!pull) return;
     g_pull = pull;
     if (g_hwnd && IsWindow(g_hwnd)) {
-        ShowWindow(g_hwnd, SW_SHOW);
+        // 从托盘/任务栏按钮回来：最小化时先复原，隐藏时直接亮
+        ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
+        g_open = true;
+        SetTimer(g_hwnd, 1, 1000, nullptr);   // NmPanelHide 时把拍子停了，这里续上
         SetForegroundWindow(g_hwnd);
         NmPanelRefresh();
         return;
@@ -2624,6 +2735,20 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
     SetWindowPos(g_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     UpdateWindow(g_hwnd);
     SetTimer(g_hwnd, 1, 1000, nullptr);   // 每秒一拍：重新取值 + 重画
+}
+
+NM_PANEL_EXPORT void NmPanelMinimize(void)
+{
+    if (g_hwnd && IsWindow(g_hwnd)) ShowWindow(g_hwnd, SW_MINIMIZE);
+}
+
+NM_PANEL_EXPORT void NmPanelHide(void)
+{
+    if (g_hwnd && IsWindow(g_hwnd)) {
+        KillTimer(g_hwnd, 1);          // 藏起来就别每秒拉数据
+        ShowWindow(g_hwnd, SW_HIDE);
+    }
+    g_open = false;
 }
 
 NM_PANEL_EXPORT void NmPanelClose(void)

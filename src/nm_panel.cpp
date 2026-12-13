@@ -1058,8 +1058,12 @@ static void DrawSimple(HDC dc, int W, int H)
                     else                   swprintf(cb, 96, L" · CPU %d→%d", g_in.cpuBefore, g_in.cpuAfter);
                 } else if (g_in.cpuBefore >= 0) {
                     swprintf(cb, 96, L" · CPU %d→窗口待测", g_in.cpuBefore);
+                } else if (!g_in.actWindowFull) {
+                    // 这一轮才刚跑完：75 秒窗口还没满，cpu_b/cpu_a 本来就是 -1。
+                    // 旧文案写"未采到"，等于把"还没轮到"说成"采不到"，用户会以为坏了。
+                    wcscpy_s(cb, L" · CPU 待回填（75 秒窗口未满）");
                 } else {
-                    wcscpy_s(cb, L" · CPU 未采到");
+                    wcscpy_s(cb, L" · CPU 未采到（窗口内采样缺失）");
                 }
                 last += cb;
             }

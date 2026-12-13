@@ -675,6 +675,13 @@ schtasks /run /tn NotchMonUI
 - 出包脚本跑时 `installer\Installer.cpp:12` 有一条 `UNICODE redefined`（命令行的 `-DUNICODE` 与源码里的 `#define UNICODE` 重复）——历史写法，不影响产物，未在 5.9.6 动（改安装器要重测 UAC 与卸载，不在"稳定性优先"的窗口里）。
 
 
+## 5.10.1（2026-12-13）M2：压力闸、配额、futile
+
+- `Panel2Pull` 只 `LedgerKick()`，`g_refKick` CAS 单飞；`PdhInit/LedgerRefresh` 留在采集线程。
+- `OptFastThread`：`StandbyLowMB()` 门槛 300 MB；`pressure = cpu≥85 && f1<1200` 时跳过收页；收页配额 `min(sb/4,512)` 下限 64，允许一个进程超标；日志新增 `purge_ms` 与 `pressure`。
+- `FutileTick`：`ExpActLast` 结算后按 `hf1>=hf0` 计数，`ScenAvailLow` 同源的入场门槛按 `1+0.05n` 抬（封顶 1.2）；`data\futile.txt` 读写，启动 `FutileLoad`。
+- 文案：`actWindowFull` 新字段，区分"待回填"与"采样缺失"。
+
 ## 5.10.0（2026-12-13）M1：账本换尺子
 
 **一、动作账 19 列（追加式）**

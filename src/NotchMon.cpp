@@ -230,6 +230,7 @@ static bool     g_optStarted = false;       // 已经看到脚本写出的 state
 static FILETIME g_optStateStamp = { 0, 0 }; // 投递前 optimize_state.txt 的写入时间
 static bool     g_optHasState = false;      // 投递前这个文件是否存在
 static void   OptBaseSnap(void);            // 定义在账本快照之后（那里才拿得到 g_led）
+static int    StandbyLowMB(void);           // 同上：低优先级待机 MB（压力闸门用）
 
 // 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算
 static int AvailPhysMB(void)
@@ -2968,7 +2969,7 @@ static bool OptTrim(DWORD pid)
 }
 
 // 结果卡文件：格式跟脚本写的一模一样（time/head/delta/sub/gain/mute），界面直接照着画
-static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int denied, bool elevated, DWORD ms)
+static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int denied, bool elevated, bool pressure, DWORD ms)
 {
     (void)elevated;                       // 结果卡不再按权限分支：这一栏留着只为调用点语义不变
     char buf[1100];
@@ -2994,12 +2995,14 @@ static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int d
 
     if (denied)
         APP("sub|在常驻进程里直接动手，没起 PowerShell：%lu 毫秒出结果；但这只进程没有管理员权限，待机列表清不了\r\n", (unsigned long)ms);
+    else if (pressure)
+        APP("sub|CPU 已满（≥85%%）且内存仍紧：只清低优先级待机，没碰任何进程的工作集。收页在这种时候是负收益——页刚交出去就被摸回来，每一次都是硬缺页。%lu 毫秒\r\n", (unsigned long)ms);
     else if (purgeMB <= 0 && trims <= 0)
         APP("sub|内存已经够用（可用 %d MB），这一轮什么都没动\r\n", f0);
     else
         APP("sub|在常驻进程里直接动手，全程没起 PowerShell：%lu 毫秒出结果\r\n", (unsigned long)ms);
 
-    if (purgeMB > 0) APP("gain|%d|清空待机列表（standby）\r\n", purgeMB);
+    if (purgeMB > 0) APP("gain|%d|腾出空闲页（待机→空闲）\r\n", purgeMB);
     if (trims > 0)
     {
         int t = gain - purgeMB;
@@ -3027,16 +3030,35 @@ static DWORD WINAPI OptFastThread(LPVOID)
     CardWriteProg(L"清待机", 5, now);
     int denied = 0;
     bool elevated = OptElevated();
-    int purgeMB = OptPurgeStandby(&denied);
+    // 低优先级待机不足 300 MB 时不动手：这一发是同步内核调用，压力大时可能长时间不返回，
+    // 而收益上限就是这点冷页——不划算。这一条也顺手把"点了像没反应"的一半概率掐掉。
+    int sbLowMB = StandbyLowMB();
+    DWORD purgeT0 = GetTickCount();
+    int purgeMB = (sbLowMB >= 300) ? OptPurgeStandby(&denied) : 0;
+    DWORD purgeMs = GetTickCount() - purgeT0;
     int f1 = OptFreeMB();
 
     int trims = 0, cand = 0;
-    if (OptFreeMB() < 2560)                      // 清完已经够用，就别再去动别人的页
+    // 压力闸：CPU 已满且内存仍紧时，收页是负收益 —— 页刚交出去就被立刻摸回来，
+    // 每一次都是一次硬缺页。现场实测（2026-12-13 17:56）：一次快车道后硬缺页 96→532/s，
+    // 等于我们亲手把机器推去读盘。这种时候只清低优先级待机，不碰任何进程的工作集。
+    bool pressure = (g_cpuEma >= 85.0 && f1 < 1200);
+    if (pressure)
+        UiLog("fast lane: pressure skip trims (cpu=%.0f f1=%d)\n", g_cpuEma, f1);
+    if (!pressure && OptFreeMB() < 2560)         // 清完已经够用，就别再去动别人的页
     {
         CardWriteProg(L"收工作集", 8, now);
         DWORD fgPid = 0;
         HWND fg = GetForegroundWindow();
         if (fg) GetWindowThreadProcessId(fg, &fgPid);
+
+        // 配额（纲领 §8 M2）：一轮最多交出去 min(25% 待机, 512 MB)，下限 64 MB。
+        // SystemMemoryListInformation 只能"清整层待机"，没法按 MB 清；所以配额只施加在收页上，
+        // 清待机靠"只清 0 级 + 待机不足 300 MB 不动手"来限定 —— 这是能力边界，不假装能精确控量。
+        int budget = sbLowMB / 4;
+        if (budget > 512) budget = 512;
+        if (budget < 64) budget = 64;
+        int spent = 0;
 
         // 从大到小分三档挑：大的收页收益最大，先动它们；小的一次性最多 12 个，别把时间耗在碎块上
         static const int kMinWs[3] = { 256, 96, 32 };
@@ -3057,12 +3079,14 @@ static DWORD WINAPI OptFastThread(LPVOID)
                 // 有可见窗口的也可以收页，但要更久没动：40 秒（最后 4 档）没碰过才动
                 if (e.actMask & (e.wins > 0 ? 0xF : 0x7)) continue;
                 if (e.ageSec < (e.wins > 0 ? 120 : 30)) continue;
+                if (spent > 0 && spent + e.wsMB > budget) continue;     // 配额用完了，剩下的留给下一轮
                 cand++;
-                if (OptTrim(e.pid)) trims++;
+                if (OptTrim(e.pid)) { trims++; spent += e.wsMB; }
             }
         }
-        UiLog("fast lane: trim candidates=%d done=%d\n", cand, trims);
+        UiLog("fast lane: trim candidates=%d done=%d spent=%d/%d MB\n", cand, trims, spent, budget);
     }
+    else if (!pressure) UiLog("fast lane: trims skipped (free already enough)\n");
 
     int f2 = OptFreeMB();
     DWORD ms = GetTickCount() - t0;
@@ -3075,9 +3099,9 @@ static DWORD WINAPI OptFastThread(LPVOID)
         g_optBaseMB = -1;
     }
 
-    OptWriteResult(f0, f1, f2, purgeMB, trims, denied, elevated, ms);
-    UiLog("fast lane: f0=%d f1=%d f2=%d purge=%d trims=%d ms=%lu elev=%d\n",
-          f0, f1, f2, purgeMB, trims, (unsigned long)ms, (int)elevated);
+    OptWriteResult(f0, f1, f2, purgeMB, trims, denied, elevated, pressure, ms);
+    UiLog("fast lane: f0=%d f1=%d f2=%d purge=%d trims=%d ms=%lu purge_ms=%lu elev=%d pressure=%d\n",
+          f0, f1, f2, purgeMB, trims, (unsigned long)ms, (unsigned long)purgeMs, (int)elevated, (int)pressure);
 
     InterlockedExchange(&g_fastBusy, 0);
     return 0;
@@ -3777,6 +3801,15 @@ static void OptBaseSnap(void)
     g_optBaseSb = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
     g_optBaseFz = (int)g_led.freeZeroMB;
 }
+// 低优先级待机能被清掉多少（MB）。PDH 还没采到细项时退回"可用 - 空闲"粗估，
+// 至少别在明显没料的时候去发一次同步内核调用。
+static int StandbyLowMB(void)
+{
+    int m = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
+    if (m > 0) return m;
+    int est = (int)g_led.availMB - (int)g_led.freeZeroMB;
+    return est > 0 ? est : 0;
+}
 static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
 static PDH_HCOUNTER g_hCpuQ = NULL;        // \System\Processor Queue Length：agent 模式判“机器在压着”用
@@ -4254,6 +4287,71 @@ static DWORD ScenCooldown(bool danger)
 const char* ScenTag(void) { ScenNow(); return kScenTag[g_scen]; }
 const wchar_t* ScenNameW(void) { ScenNow(); return kScenName[g_scen]; }
 
+// ---- futile：清完没让硬缺页降下来，这个情境就别越清越勤（纲领 §8 M2）----
+// 每一档情境单独计数，连续 3 次"未降"就把该情境的硬缺页入场门槛抬 5%，
+// 累计上限 +20%（即 g_futile 封到 4）。任何一次真降就清零——变好就恢复原阈值。
+static int g_futile[SC_N] = { 0, 0, 0 };
+static long long g_futileLast = 0;      // 已结算过的动作 t0，防同一条重复计数
+
+static void FutileLoad(void)
+{
+    wchar_t p[520];
+    swprintf_s(p, 520, L"%s\\data\\futile.txt", g_root);
+    FILE* f = _wfopen(p, L"rb");
+    if (!f) return;
+    int a = 0, b = 0, c = 0;
+    if (fscanf(f, "idle=%d office=%d heavy=%d", &a, &b, &c) == 3)
+    {
+        if (a < 0) a = 0;
+        if (a > 4) a = 4;
+        if (b < 0) b = 0;
+        if (b > 4) b = 4;
+        if (c < 0) c = 0;
+        if (c > 4) c = 4;
+        g_futile[SC_IDLE] = a; g_futile[SC_OFFICE] = b; g_futile[SC_HEAVY] = c;
+    }
+    fclose(f);
+}
+
+static void FutileSave(void)
+{
+    wchar_t p[520];
+    swprintf_s(p, 520, L"%s\\data\\futile.txt", g_root);
+    FILE* f = _wfopen(p, L"wb");
+    if (!f) return;
+    fprintf(f, "idle=%d office=%d heavy=%d\n", g_futile[SC_IDLE], g_futile[SC_OFFICE], g_futile[SC_HEAVY]);
+    fclose(f);
+}
+
+static void FutileTick(void)
+{
+    NmActionRow r;
+    if (!ExpActLast(&r)) return;
+    if (r.t1 <= 0 || r.hf0 <= 0 || r.hf1 <= 0) return;     // 窗口没跑满 / 缺页没采到，不结算
+    if (r.t0 <= g_futileLast) return;
+    g_futileLast = r.t0;
+
+    int si = SC_IDLE;
+    if (strcmp(r.scen, "office") == 0) si = SC_OFFICE;
+    else if (strcmp(r.scen, "heavy") == 0) si = SC_HEAVY;
+
+    bool declined = (r.hf1 >= r.hf0);                        // 降幅不足 = 没有真降
+    if (declined)
+    {
+        if (g_futile[si] < 4) g_futile[si]++;
+        if (g_futile[si] >= 3)
+            GuardLog(L"实验 | 情境 %ls 连续 %d 次清完硬缺页未降（%d→%d/s），该情境入场门槛 +%d%%",
+                     kScenName[si], g_futile[si], r.hf0, r.hf1, g_futile[si] * 5);
+    }
+    else if (g_futile[si] > 0)
+    {
+        GuardLog(L"实验 | 情境 %ls 这次硬缺页真降了（%d→%d/s），futile 计数 %d→0，阈值恢复",
+                 kScenName[si], r.hf0, r.hf1, g_futile[si]);
+        g_futile[si] = 0;
+    }
+    FutileSave();
+}
+
 
 static int AgentStreams(void)
 {
@@ -4458,7 +4556,14 @@ static void GuardStep(void)
     unsigned long long availLow = ScenAvailLow();
     if (g_led.availMB >= availLow)      { g_thrashHits = 0; return; }
     // 第 2 行关掉 = 只按"可用掉下去"算，不再要求硬缺页也高（默认开着，两边都成立才动手）
-    if (g_ruleOn[1] && g_led.pagesInPerSec < g_cfgPagesIn) { g_thrashHits = 0; return; }
+    // futile 补偿：这个情境前几次清完都没让硬缺页降下来，就把"值得清"的门槛往上抬（每次 5%，封顶 20%）
+    unsigned long long needPi = g_cfgPagesIn;
+    {
+        int fv = g_futile[ScenNow()];
+        if (fv > 4) fv = 4;
+        needPi = needPi * (unsigned long long)(100 + 5 * fv) / 100ull;
+    }
+    if (g_ruleOn[1] && g_led.pagesInPerSec < (long long)needPi) { g_thrashHits = 0; return; }
     g_thrashHits++;
     if (g_thrashHits < 3) return;
     if (g_ruleOn[2] && g_led.standbyNormalMB + g_led.standbyReserveMB < ScenStandbyMin()) return;
@@ -4647,11 +4752,28 @@ static void GuardStep(void)
 
 // 账本/守护跑在独立线程：PDH 偶尔会在极端内存压力下卡住，绝不能让它拖住界面线程。
 // 实测：内存只剩 2 MB 时在启动路径里同步调 PDH，进程会卡死在建窗之前（条子起不来）。
+// 5.10.1 补一条：面板的 pull 回调也跑在界面线程上，它以前在这里同步调 LedgerRefresh()——
+// 内存 <1 GB、CPU 99% 时 PDH 一卡，整个窗口就"未响应"，用户点优化像点了块石头。
+// 现在界面只"催一拍"，采集仍在后台线程，读数允许旧 1–3 秒（面板本来就写着"采样 N 秒前"）。
+static volatile LONG g_refKick = 0;          // 1 = 已有一发后台采集在跑，别叠加
+
 static DWORD WINAPI RefreshOnce(LPVOID)
 {
+    if (InterlockedCompareExchange(&g_refKick, 1, 0) != 0) return 0;   // 另一发在跑：直接让路
+    if (!g_refStartAt) g_refStartAt = GetTickCount() ? GetTickCount() : 1;
     LedgerRefresh();
     g_refStartAt = 0;
+    InterlockedExchange(&g_refKick, 0);
     return 0;
+}
+
+// 只允许界面线程调用；起线程就走，绝不 WaitForSingleObject
+static void LedgerKick(void)
+{
+    if (InterlockedCompareExchange(&g_refKick, 0, 0) != 0) return;
+    HANDLE th = CreateThread(NULL, 0, RefreshOnce, NULL, 0, NULL);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(&g_refKick, 0);
 }
 
 static DWORD WINAPI LedgerThread(LPVOID)
@@ -4661,12 +4783,10 @@ static DWORD WINAPI LedgerThread(LPVOID)
     {
         // 用“看门狗 + 一次性线程”的方式采账：PDH 在内存极度紧张时偶尔会长时间不返回，
         // 卡住的是这个刷新线程，界面与守护逻辑都不受影响；卡超过 30 秒就在日志里点名阶段。
-        if (g_refStage == 0 && g_refStartAt == 0)
+        if (g_refStage == 0 && g_refStartAt == 0 && g_refKick == 0)
         {
-            g_refStartAt = GetTickCount() ? GetTickCount() : 1;
             HANDLE th = CreateThread(NULL, 0, RefreshOnce, NULL, 0, NULL);
             if (th) CloseHandle(th);
-            else g_refStartAt = 0;
         }
         else if (g_refStartAt && GetTickCount() - g_refStartAt > 30000)
         {
@@ -5000,8 +5120,10 @@ static void LabTick(void)
 
 static void Panel2Pull(NmPanelInput* in)
 {    // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
-    // 超过 4 秒没有新账本就补一拍，保证"采样 N 秒前"不是一条假数字。
-    if (!g_led.at || (GetTickCount() - g_led.at) > 4000) { PdhInit(); LedgerRefresh(); }
+    // 超过 4 秒没有新账本就催一发后台采集——注意是"催"，不是"等"。
+    // 这一行以前是 PdhInit(); LedgerRefresh();，跑在界面线程里：内存紧的时候 PDH 一卡，
+    // 面板连重绘都进不去，Windows 直接给"未响应"。
+    if (!g_led.at || (GetTickCount() - g_led.at) > 4000) LedgerKick();
     SecureZeroMemory(in, sizeof(*in));
     in->ver = NM_VER_STR;
     in->admin = OptElevated() ? 1 : 0;
@@ -5048,6 +5170,7 @@ static void Panel2Pull(NmPanelInput* in)
             in->cpuBefore  = ar.cpuB;                              // 动作前 60 s 均值（-1=没采到）
             in->cpuAfter   = ar.cpuA;                              // 动作后 15–75 s 均值
             in->cpuPeak    = ar.cpuPeak;
+            in->actWindowFull = (ar.t1 > 0) ? 1 : 0;
             in->availBefore = ar.avail0; in->availAfter = ar.avail1;   // 可用内存 前→后
             in->sbBefore    = ar.sb0;    in->sbAfter    = ar.sb1;      // 待机+零页 前→后
             in->fzBefore    = ar.fz0;    in->fzAfter    = ar.fz1;      // 空闲+零页 前→后（腾出）
@@ -6014,6 +6137,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 if (tp > 0.0 && tp < 125.0) TempRingPush((int)(tp + 0.5));
             }
             ExpActFinalize();          // 动作账回填（内部 5 秒节流；没有待回填的行就只读一次小文件）
+            FutileTick();              // 同一行结算后判"这次到底降了没降"，没降就给该情境记账
 
             // 优化结果落地就弹自绘卡片（脚本写文件 → 这里 1 秒内发现）
             CardPoll();
@@ -6596,6 +6720,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     // 显示位置：默认按 ini 来（新装默认任务栏），失败留给健康拍自愈，不再一失败就降级
     EnsureDefaultIni();
     LoadGuardCfg();
+    FutileLoad();                                // futile 计数：每个情境连续几次清完没降（跨重启保留）
     LabInit();                                   // 实验闭环：策略库 + 每 10 s 采样 + 首次体检
     if (g_expReady)
     {

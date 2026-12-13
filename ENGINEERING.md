@@ -526,3 +526,5 @@ schtasks /run /tn NotchMonUI
   - 点一次一键优化：3 秒内 `1797132451,-1,clean,fast,2328,2048,-1,-1,-1,-1,-1,0,0,0`；80 秒后 `1797132451,1797132526,clean,fast,2328,2048,2260,2148,66,64,84,0,0,75`。
   - 面板实拍 `diag\v594_panel.png`（5.9.4，页脚 `上一轮 · 救回 0 MB · CPU 66→64 · 真救 0 / 回弹待测`）。
 - 版本与包：`NotchMon.exe` 568,832 B（sha `9DDC7A91…`）；`dist\NotchMon-5.9.4-setup.exe` 897,536 B（sha `6DF5DA93…`）、`-portable.zip` 366,239 B（sha `904756B3…`）；`Optimize.ps1` 47,313 B（sha `3D2813D6…`）、`IdleScan.ps1` 34,376 B（sha `30AAB5F6…`）；`src\backup\new\` 已同步，`restore.ps1 -Check` 的 `[new]` 六件全绿。
+
+- 补记（同一轮实测，`slow sample` 已拆段）：静置 8 分钟里 6 条慢采样，`量机器 15/125/203/234 ms`，`落盘 125/328/360/750 ms`——慢的不是 PDH 也不是逐进程内存，而是 `samples.csv` 每次 append 都要过一遍杀毒扫描。候选改法是常开句柄（`FILE_SHARE_READ` + 单行写）；评估后**不做**：句柄常开会让导出/外部读取撞共享冲突，与"稳定性高于优化"冲突，留给下一轮单独验证。

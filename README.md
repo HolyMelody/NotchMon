@@ -1,4 +1,4 @@
-﻿# NotchMon
+# NotchMon
 
 Windows 顶部刘海形态的单行监控条 + 一键内存优化。不常驻 PowerShell、无驱动、免 UAC 提权流程（走 Highest 计划任务）。
 
@@ -745,6 +745,12 @@ Optimize.ps1           47,989 B  ED0F5DDB...CCABC7AA
 IdleScan.ps1           34,376 B  30AAB5F6...57B20738
 包 NotchMon-5.9.8-setup.exe / -portable.zip
 ```
+
+## 文档结构（2026-12-13 起）
+
+- `docs/纲领.md`（v3.0，卷一）：问题定义、度量、机制、控制、情境、不变量、路线图、参考文献。
+- `docs/UI-最终方案.md`（v2.8，卷二）：界面规格、实现细节、验收清单、教训、同行对照。
+- `ENGINEERING.md`：逐版本的"为什么改、怎么改、怎么验、指纹"。
 
 ## v5.9.9（2026-12-13）情境分档、账本带场景、采样成本压到 1/6
 

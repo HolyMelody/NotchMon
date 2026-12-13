@@ -717,3 +717,31 @@ Optimize.ps1           47,989 B  ED0F5DDB...CCABC7AA
 IdleScan.ps1           34,376 B  30AAB5F6...57B20738
 包 NotchMon-5.9.7-setup.exe / -portable.zip
 ```
+
+## v5.9.8（2026-12-13）瞬时收益 ≠ 留存收益：页脚把两个数都写出来
+
+**问题。** 5.9.7 的页脚写 `上一轮 · 救回 1009 MB`。跟动作账一对就露馅：同一行 `avail0=1508, avail1=1699`，也就是 75 秒窗口关掉时净留存只有 **191 MB**，而 `mb` 记的是脚本收尾那一拍的 **1009 MB**——中间那 800 多 MB 是"页被搬走、还没被重新读回"的一段。两个数都是真值，但"救回 1009"会让人以为过了一分钟还剩 1 GB。
+
+**改了什么。**
+
+1. 页脚改成 `上一轮 · 瞬时 1009 · 净 191 MB · CPU 78→76 · 峰 95`：`mb` 叫瞬时（脚本文档里的口径），`avail1-avail0` 叫净（窗口口径）。窗口没跑满（`avail1<=0`）时不估算，退回只写瞬时。
+2. 顺手修掉一个拼串 bug：第一版用 `swprintf(L"瞬时 %s …", Mm(x).c_str())`，mingw 按 MS 语义把 `%s` 当窄串，`wchar_t*` 只读到第一个字符的低字节——`1009` 打成 `1`、`191` 也打成 `1`。改成 `std::wstring` 直接相加。**这个 bug 不崩不报警，只有把截图放大两倍才看出来**，所以验收规矩补了一条：数字类文案必须放大逐字读。
+
+**实测。**
+
+```
+diag/v598_panel.png（840×630，5.9.8，可用 1827 MB · 待机 1039 MB · CPU 95% · 温度 48℃）
+diag/v598_footer.png（页脚 2 倍放大）：上一轮 · 瞬时 1009 · 净 191 MB · CPU 78→76 · 峰 95
+```
+右侧 `GDI 38`、`打开 diag` 没有被挤压。`-Wall -Wextra` 仍为 **0**（面板单元新代码首轮带了一条 `-Wunused-variable`，当场删掉）。
+
+**指纹。**
+
+```
+NotchMon.exe          580,608 B  F801E50B...1A14189
+NotchMonSens.exe       43,008 B  6F50692A...29146C80
+NotchMonGuard.exe      44,032 B  5F9E384B...5DCA1634
+Optimize.ps1           47,989 B  ED0F5DDB...CCABC7AA
+IdleScan.ps1           34,376 B  30AAB5F6...57B20738
+包 NotchMon-5.9.8-setup.exe / -portable.zip
+```

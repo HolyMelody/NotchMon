@@ -1012,8 +1012,21 @@ static void DrawSimple(HDC dc, int W, int H)
             if (g_in.recycledMB < 0) {
                 last = L"上一轮 · 还没跑过（点一键优化，收益会记成一行）";
             } else {
-                last = L"上一轮 · 救回 ";
-                last += Mm(g_in.recycledMB) + L" MB";
+                // 两个数必须分开写：`mb` 是脚本收尾那一刻的可用增量（瞬时），
+                // `avail1-avail0` 是 75 秒窗口关掉时的净留存。实测同一跑 1009 vs 191——
+                // 只写前者，用户看到的是"救了 1 GB"，其实一分钟后只剩 191 MB。
+                // 窗口没跑满（availAfter<=0）时不估算，退回只写瞬时值。
+                const wchar_t* kWord = L"救回 ";
+                int net = (g_in.availBefore > 0 && g_in.availAfter > 0) ? (g_in.availAfter - g_in.availBefore) : -99999;
+                last = L"上一轮 · ";
+                if (net > -99999) {
+                    // 不要用 swprintf 的 %s 拼宽字符串：mingw 走 MS 语义，%s 是窄串，
+                    // 传 wchar 的 c_str() 只会读到首字符（实测把 1009 打成了 "1"）。
+                    // 宽字符世界一律直接拼 std::wstring，别再靠近似格式符。
+                    last += L"瞬时 " + Mm(g_in.recycledMB) + L" · 净 " + Mm(net) + L" MB";
+                } else {
+                    last += kWord + Mm(g_in.recycledMB) + L" MB";
+                }
                 // CPU 维度：前 60 秒均值 → 后 15–75 秒均值，再加窗口峰值。缺数就如实说，不估算
                 wchar_t cb[96];
                 if (g_in.cpuBefore >= 0 && g_in.cpuAfter >= 0) {

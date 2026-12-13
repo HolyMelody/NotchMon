@@ -1,4 +1,4 @@
-﻿# 一条命令出两个产物：
+# 一条命令出两个产物：
 #   dist\NotchMon-5.7.0-setup.exe        薄安装包（内嵌 exe+脚本，装任务/快捷方式/卸载项）
 #   dist\NotchMon-5.7.0-portable.zip     绿色版（解压即用，双击 setup-ui.bat 装任务）
 #
@@ -6,7 +6,7 @@
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Ver  = '5.9.7'
+$Ver  = '5.9.8'
 $Dist = Join-Path $Root 'dist'
 $Pl   = Join-Path $Dist 'payload'
 

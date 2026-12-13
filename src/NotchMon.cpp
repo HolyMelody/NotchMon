@@ -4611,11 +4611,22 @@ static void Panel2Pull(NmPanelInput* in)
     in->userHandles = (int)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
     in->sampleAgeSec = g_led.at ? (int)((GetTickCount() - g_led.at) / 1000) : -1;
 
-    // 台账：本轮回收量与救/回弹还没有落账的地方，宁可传 -1（面板显示"未记账"）
+    // 台账：本轮回收量照抄 ledger.csv 最后一条 clean 行；回弹要跑满一个窗口才算，还是 -1
     in->commitMB = (int)g_led.commitMB;
     in->commitLimitMB = (int)g_led.commitLimitMB;
-    in->recycledMB = -1;
-    in->trueSave = -1;
+    {
+        int lok = 0, lmb = 0; long long lts = 0;
+        if (ExpLastAction("clean", &lok, &lmb, &lts))
+        {
+            in->recycledMB = lmb;                                  // 可用内存增量（脚本口径，已过 100 MB 线才算真）
+            in->trueSave   = (lok && lmb > 0) ? lmb : 0;           // ok=0 时如实写 0，不再写"未记账"
+        }
+        else
+        {
+            in->recycledMB = -1;
+            in->trueSave = -1;
+        }
+    }
     in->rebound = -1;
 
     // 阈值：params.json 优先，读不到才退回 g_cfg*（面板只展示，不改判据）

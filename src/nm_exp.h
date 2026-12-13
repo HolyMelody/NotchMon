@@ -86,6 +86,7 @@ int  ExpExport(wchar_t* outDir, int cap);
 void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
                int commitMB, int cpuPct, int queue);
 void ExpAction(const char* kind, const char* target, int ok, int mb);
+int  ExpLastAction(const char* kind, int* ok, int* mb, long long* ts);   // 1 = 找到该 kind 的最后一条
 
 // 曲线：最近 cap 档可用内存；ts 回填每档的 unix 秒（可为 nullptr，面板靠它判断档）；
 // applyIdx 回填「生效点」所在槽（-1=不在窗口内）

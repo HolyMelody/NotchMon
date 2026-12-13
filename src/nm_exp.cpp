@@ -436,6 +436,59 @@ void ExpAction(const char* kind, const char* target, int ok, int mb)
     AppendLine(p, line, 8LL * 1024 * 1024);
 }
 
+// 台账里最后一条同 kind 的记录——面板的"本轮回收"就照抄它，不再写死 -1。
+// 读整表（正常只有几 KB），按「大小 + 修改时间」缓存：1 秒一调不会变成每秒读盘。
+int ExpLastAction(const char* kind, int* ok, int* mb, long long* ts)
+{
+    if (!s_ready || !kind) return 0;
+    static std::string s_buf;
+    static long long s_size = -1, s_wt = -1;
+    wchar_t p[520]; P(p, 520, L"data\\ledger.csv");
+    long long sz = FileSize(p), wt = 0;
+    {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        if (GetFileAttributesExW(p, GetFileExInfoStandard, &d))
+        {
+            LARGE_INTEGER li;
+            li.LowPart = d.ftLastWriteTime.dwLowDateTime;
+            li.HighPart = d.ftLastWriteTime.dwHighDateTime;
+            wt = li.QuadPart;
+        }
+    }
+    if (sz != s_size || wt != s_wt)
+    {
+        s_buf.clear();
+        ReadAll(p, &s_buf);        // 读不到就当空表：调用方拿 0，面板照旧写空态
+        s_size = sz; s_wt = wt;
+    }
+    if (s_buf.empty()) return 0;
+
+    // 从尾部往前切行，命中 kind 就返回（表的最后一行可能没有换行）
+    size_t end = s_buf.size();
+    while (end > 0)
+    {
+        size_t nl = s_buf.rfind('\n', end - 1);
+        size_t b = (nl == std::string::npos) ? 0 : nl + 1;
+        std::string ln = s_buf.substr(b, end - b);
+        if (!ln.empty() && ln[ln.size() - 1] == '\r') ln.erase(ln.size() - 1);
+        if (!ln.empty())
+        {
+            std::vector<std::string> c;
+            SplitCSV(ln, &c);
+            if (c.size() >= 5 && c[1] == kind)
+            {
+                if (ok) *ok = atoi(c[3].c_str());
+                if (mb) *mb = atoi(c[4].c_str());
+                if (ts) *ts = _atoi64(c[0].c_str());
+                return 1;
+            }
+        }
+        if (nl == std::string::npos) break;   // 第一行之前没有换行：npos 不是 0，写 !nl 会回卷成死循环
+        end = nl;
+    }
+    return 0;
+}
+
 int ExpCurve(int* out, long long* ts, int cap, int* applyIdx)
 {
     if (applyIdx) *applyIdx = -1;

@@ -485,3 +485,12 @@ schtasks /run /tn NotchMonUI
 - 改法五（单键候选派生）：`ExpDerivePair(baseVer)` 以已应用策略为底稿，把 `avail_low_mb` 上下各走 128 MB，生成 `d<tag>_<ts>` 两份候选（`src=derive`、`note="派生±128→新/旧"`），只进策略库、不排队、不自动应用；策略库满（`EXP_PROF_MAX+16`）拒绝生成。应用成功后的提示里会带"已派生 N 份候选（未应用）"。自检口 `--derive=<ver>`（只跑一次，写 `ui.log` 后退出）。
 - 验证：`-O2` 编过，`-Wall -Wextra` 32 条与 5.9.0 持平（无新增）；重启后 `ui.log` 有 `idle thread: started (10 s cadence...)`，12 秒内无 `ui stall` / `slow timer4`；`samples.csv` 正常续写（cpu 列非 0）；`--derive=p20261213031956` 实测 `made=2`，生成 `params_da_*.json` / `params_db_*.json`，`profiles.csv` 两行 `derive`，备注 `派生-128→519/647`、`派生+128→775/647`；自检产物已清理，`profiles.csv` 回到 4 行。面板 840×630 实拍 `5.9.1`（`diag\v591_panel.png`）。
 - 版本与包：`NM_VER_STR` 5.9.0 → **5.9.1**；`NotchMon.exe` 558,080 B（sha `76607380…`）；`dist\NotchMon-5.9.1-setup.exe` 881,152 B（sha `91606508…`）、`-portable.zip` 357,537 B（sha `A2F7BEFF…`）；`src\backup\new` 与 `restore.ps1` 第 31 行已同步，`-Check` `[new]` 六件全绿。
+
+## v5.9.2（2026-12-13）面板"上一轮收益"接上台账；修掉接台账时自己踩的挂死
+
+- 起因：用户在面板上永远看到"救回 —"、"未记账"，于是 4 次版本里"收益 0"读不出是没跑过、还是跑了没救回。
+- 改法：`nm_exp` 新增 `ExpLastAction(kind,ok,mb,ts)`——从 `ledger.csv` 尾部倒着找最后一条同 kind 的记录（按文件大小 + 修改时间缓存，1 Hz 调用不产生每秒读盘）。`Panel2Pull` 用它填 `recycledMB` / `trueSave`；面板页脚改成"上一轮 · 救回 N MB · 真救 N / 回弹待测"，`ok=0` 如实显示 0，没跑过才显示"—"。
+- **踩坑（本轮实测）**：首版 `ExpLastAction` 的倒序切行写成 `if (!nl) break;`。第一行之前没有换行，`rfind` 返回 `npos`，`!npos` 为假 → `end = npos` 回卷 → 循环重来，打开面板时进程直接挂死（`Responding=False`，CPU 累计 17.6 s 且继续涨，`SendMessageTimeout` 8 s 超时）。二分法确认是该调用引起（临时关掉台账读取，面板 4000 ms 内打开、`Responding=True`）；用独立小程序 `diag\t_ledger.cpp` 复现循环，第 7 次迭代 `end=18446744073709551615` 露底。改 `if (nl == std::string::npos) break;` 后：开面板 `send 134 ms`、`panel` 立即存在、`Responding=True`。
+- 顺手：清掉 `profiles.csv` / `ledger.csv` 里的 6 行 + 4 行 `derive` 自检残留（`params_da_*` / `params_db_*` 早已删除），策略库回到 4 条真实记录。
+- 验证：`-O2` 编过；`--panel` 实拍 `5.9.2`（`diag\v592_panel.png`，页脚 `上一轮 · 救回 — · 未记账`）；`ui stall=0`、`slow timer4=0`；`restore.ps1 -Check` 的 `[new]` 六件全绿。
+- 版本与包：`NotchMon.exe` 559,104 B（sha `C38511D8…`）；`dist\NotchMon-5.9.2-setup.exe` 884,224 B（sha `85A2DC10…`）、`-portable.zip` 359,133 B（sha `E24476A5…`）。

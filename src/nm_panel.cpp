@@ -665,10 +665,14 @@ static void BuildLive()
         s.commitTxt = Fix(in.commitMB / 1024.0, 1) + L" / " + Fix(in.commitLimitMB / 1024.0, 1) + L" GB";
         s.commitPct = (in.commitMB * 100) / in.commitLimitMB;
     }
-    s.recycled = (in.recycledMB < 0) ? L"—（台账未接）" : (Mm(in.recycledMB) + L" MB");
+    s.recycled = (in.recycledMB < 0) ? L"—（还没跑过）" : (Mm(in.recycledMB) + L" MB");
     s.ageS = in.sampleAgeSec;
-    if (in.trueSave < 0 || in.rebound < 0) {
+    if (in.trueSave < 0) {
         s.ratio = L"未记账";
+    } else if (in.rebound < 0) {
+        wchar_t b[64];
+        swprintf(b, 64, L"真救 %d / 回弹待测", in.trueSave);
+        s.ratio = b;
     } else {
         wchar_t b[64];
         swprintf(b, 64, L"真救 %d / 回弹 %d", in.trueSave, in.rebound);
@@ -950,7 +954,9 @@ static void DrawSimple(HDC dc, int W, int H)
     {
         std::wstring last;
         if (g_pull) {
-            last = L"上一轮 — · 救回 — · " + g_scen.ratio;   // 没有台账就写"未记账"，不摆示例值
+            last = L"上一轮 · 救回 ";
+            last += (g_in.recycledMB < 0) ? L"—" : (Mm(g_in.recycledMB) + L" MB");
+            last += L" · " + g_scen.ratio;      // 没有台账就写"未记账"，不摆示例值
         } else {
             last = L"上一轮 3 分钟前 · 救回 412 MB · 真救 2 / 回弹 1（33%）";
         }

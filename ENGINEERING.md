@@ -465,3 +465,12 @@ schtasks /run /tn NotchMonUI
   3. `diag\` 只留脚本（`lswin/grab_panel/click_msg/tbtest/zt/q` 等），截图与临时 exe/o/pdb/合成场景目录清掉，体量 19.8 MB → 1.7 MB；`diag` 本就在 .gitignore。
   4. `data\export` 清掉空目录，只留真有内容的 3 份；`data\` 本身不入库。
 - 版本与包：`NM_VER_STR` 5.8.4 → **5.8.5**；`NotchMon.exe` 562,688 B / sha `19328138…`；setup 883,712 B（sha `4B75EE47…`）、portable 358,337 B（sha `3591CF7C…`）；`src\backup\new` 与 `restore.ps1` 同步。
+## v5.9.0（2026-12-13）架构收口：旧管理页删净、托盘提示换载体、工作区归位
+
+- 起因：5.8.5 只改了入口指向，旧管理页实现（`PANEL_CLS`、`PanPaintReal/PanPaint/PanProc/PanOpen/PanFonts/PanSensCount/PanLastRun`、`g_pan*` 与 `PN_*`）仍编译在 exe 里。入口改了不等于实现删了：旧窗口类还在注册表，任何残留调用都会把第二套 UI 带回来。
+- 改法一（删净）：`src\NotchMon.cpp` 删 7 个函数（约 322 行）、`PANEL_CLS`、16 个旧全局、`PN_CLOSE..PN_LOG` 七个宏、`wpan` 与 `--panel` 分支里的 `wq` 两次 `RegisterClassW`、`bPan2`；`--panel` / `--panel2` 统一直接 `Pan2Open()`。
+- 改法二（提示换载体）：`PanToast` 原实现在旧面板底部自绘一行，随旧面板一起失去载体。改为 `Shell_NotifyIconW(NIM_MODIFY)` + `NIF_INFO`/`NIIF_INFO`/`uTimeout=3000`、标题 `NotchMon`，不再依赖任何窗口存活。
+- 改法三（工作区归位）：`ui/` → `docs/archive/ui-proto/`（`git mv`，源码/`build.bat`/23 张 shots 一并留证，不再产出可执行）；根目录清 12 件临时物（`NotchMon.exe.new`、`nm.exe.new`、`*.bak-v564`、`idle_hist.txt`、`optimize.log`、`idlescan.log`、`migrate.log`、`optimize_result.txt/.ack`、`.optstate.json`）；`bin/`（Add-Type 缓存）、`dist\payload`、`dist\portable` 删除；`dist` 只留当前版本两包。
+- 验证：`-O2` 编过；`-Wall -Wextra` 无新增告警（存量 42 条＝主程序 32 + 面板 10，均为历史风格类：`misleading-indentation`、`cast-function-type`、`MemLedger` 聚合初始化缺字段、只在调试入口可达的 `Con/Ratio/SaveBmp/FadeOverlay` 与 4 个 shot/selftest 变量）；向 `NotchMonMsg` 发 `WM_COMMAND 1010`，2 秒内弹出 840×630 面板、标题 `5.9.0`（`diag\v590_panel.png`）；`restore.ps1 -Check` 的 `[new]` 六件全绿（`NotchMon.exe` 553,984 B / sha `BFB369F7…`）。
+- 踩坑（务必遵守）：不要用"行号区间"切 `NotchMon.cpp`——`ReadAllLines` 与 `Get-Content` 的计数不一致（6367 vs 5844），硬编码会整段重复、把文件写坏（本轮之前已两次回滚）。可靠做法：改前 `git checkout`；按 `^static void XXX\(...\)$` 内容锚点 + 花括号配平删除，删前 assert 首尾行内容；pattern 带 `$` 结尾，避免误中前向声明。
+- 版本与包：`NM_VER_STR` 5.8.5 → **5.9.0**；`NotchMon.exe` 553,984 B（sha `BFB369F7…`，比 5.8.5 少 8.7 KB）；`dist\NotchMon-5.9.0-setup.exe` 875,008 B（sha `3A317375…`）、`-portable.zip` 354,415 B（sha `16992073…`）；`src\backup\new\NotchMon.exe` 与 `restore.ps1` 第 31 行 size/sha 已同步。

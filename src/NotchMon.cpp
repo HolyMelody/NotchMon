@@ -1,4 +1,4 @@
-// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
+﻿// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
 // 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
@@ -1221,7 +1221,6 @@ static void CardShowRun(void);
 static void CardWriteProg(const wchar_t* label, int sec, long long startUnix);
 static void CardRunText(void);
 static void CardPaint(void);
-static void PanOpen(void);
 static void Pan2Open(void);   // 新版三页签面板：托盘、任务栏条、热键统一走这一个，别再分叉
 static void RunHidden(const wchar_t* cmd);
 
@@ -3457,96 +3456,23 @@ static void PolOpen(void)
     UiLog("policy window: %d entries, %d cands, %dx%d\n", g_prN, g_pcN, g_polTW, g_polTH);
 }
 
-// ---------------- 窗口过程 ----------------
-// ---------------- 管理页（按需创建，关掉即藏，不占常驻内存） ----------------
-// 与放行名单窗同一套画法：DIB + 圆角抗锯齿 + 淡阴影 + UpdateLayeredWindow。
-// 内容全是“读一次就能算出来”的：权限、内存、采样档数、传感器个数、最近一轮结果。
-#define PANEL_CLS L"NotchMonPanel"
-
-static HWND    g_pan = NULL;
-static GfxFrame g_panf;
-static int     g_panTW = 0, g_panTH = 0;
-static HFONT   g_qfTitle = NULL, g_qfSmall = NULL, g_qfBtn = NULL;
-static int     g_qfDpi = 0;
-
-struct PanHit { RECT rc; int type; };
-static PanHit g_ph[16];
-static int    g_phN = 0;
-
-// 面板上点一下要给回话：4 秒内把底部那行说明换成"刚做了什么"，不然点了没动静像是坏了
-static wchar_t g_panMsg[200] = { 0 };
-static DWORD   g_panMsgAt = 0;
-static int     g_panPress = 0;              // 刚按下的那个按钮，画 400 ms 高亮，点没点上一眼能看出来
-static DWORD   g_panPressAt = 0;
+// 动作反馈：旧管理页退役后改走托盘气泡，不占屏、不抢焦点，也不再多开一个窗口。
 static void PanToast(const wchar_t* s)
 {
-    wcsncpy_s(g_panMsg, 200, s, _TRUNCATE);
-    g_panMsgAt = GetTickCount();
-    if (!g_panMsgAt) g_panMsgAt = 1;
-    char nb[400];
-    int n = WideCharToMultiByte(CP_UTF8, 0, s, -1, nb, (int)sizeof(nb), NULL, NULL);
-    if (n > 0) UiLog("panel toast: %s\n", nb);
+    UiLog("toast: %ls\n", s);
+    if (!g_nid.hWnd || !g_nid.uID) return;
+    NOTIFYICONDATAW nid = g_nid;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    nid.uTimeout = 3000;
+    wcsncpy_s(nid.szInfoTitle, 64, L"NotchMon", _TRUNCATE);
+    wcsncpy_s(nid.szInfo, 256, s, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-#define PN_CLOSE 1
-#define PN_OPT   2
-#define PN_DEEP  3
-#define PN_SON   4
-#define PN_SOFF  5
-#define PN_POL   6
-#define PN_LOG   7
-
-static void PanFonts(void)
-{
-    if (g_qfDpi == g_dpi && g_qfTitle) return;
-    g_qfDpi = g_dpi;
-    MkFont(&g_qfTitle, 138, FW_BOLD,   L"Microsoft YaHei UI");
-    MkFont(&g_qfSmall, 105, FW_NORMAL, L"Microsoft YaHei UI");
-    MkFont(&g_qfBtn,   108, FW_MEDIUM, L"Microsoft YaHei UI");
-}
 
 // 传感器个数：数进程名，够用就行，不引第三方库
-static unsigned long PanSensCount(void)
-{
-    unsigned long n = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
-    PROCESSENTRY32W pe; SecureZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
-    if (Process32FirstW(snap, &pe))
-        do { if (!lstrcmpiW(pe.szExeFile, L"NotchMonSens.exe")) n++; } while (Process32NextW(snap, &pe));
-    CloseHandle(snap);
-    return n;
-}
-
 // 读最近一轮结果的前两行（time / head）
-static void PanLastRun(wchar_t* t, int tcap, wchar_t* h, int hcap)
-{
-    wcsncpy_s(t, tcap, L"—", _TRUNCATE);
-    wcsncpy_s(h, hcap, L"还没有结果", _TRUNCATE);
-    HANDLE f = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    char b[512]; DWORD rd = 0;
-    ReadFile(f, b, sizeof(b) - 1, &rd, NULL);
-    CloseHandle(f);
-    if (!rd) return;
-    b[rd] = 0;
-    wchar_t wb[512];
-    if (MultiByteToWideChar(CP_UTF8, 0, b, (int)rd, wb, 500) <= 0) return;
-    wb[500] = 0;
-    for (wchar_t* p = wb; *p;)
-    {
-        wchar_t* e = p;
-        while (*e && *e != L'\r' && *e != L'\n') e++;
-        wchar_t ln[200]; int len = (int)(e - p); if (len > 190) len = 190;
-        wcsncpy_s(ln, 200, p, len); ln[len] = 0;
-        if (!wcsncmp(ln, L"time|", 5)) wcsncpy_s(t, tcap, ln + 5, _TRUNCATE);
-        if (!wcsncmp(ln, L"head|", 5)) wcsncpy_s(h, hcap, ln + 5, _TRUNCATE);
-        p = e;
-        while (*p == L'\r' || *p == L'\n') p++;
-    }
-}
-
 // ================= 内存账本（PDH 英文计数器，避开系统语言差异） =================
 // 为什么用 PdhAddEnglishCounterW：中文系统上 "\Memory\..." 的计数器名是本地化的，直接按英文名加会失败。
 struct MemLedger
@@ -4289,265 +4215,8 @@ static DWORD WINAPI LedgerThread(LPVOID)
 // 真正画一帧。只在面板可见、或调用方明确要求（打开前先备好位图）时才走。
 // 每拍都要碰整块 DIB（约 1.1 MB），内存吃紧时这些页正是被 trim 的首选，
 // 隐藏状态下再画一次就是白白制造一轮硬缺页。
-static void PanPaintReal(void)
-{
-    PanFonts();
-    HwEnsure(); HwPoll();     // 面板开着时温度跟着走；任务栏模式下这条也够用
-
-    const int M = PX(12), W = PX(560), PAD = PX(24), ROW = PX(30);
-    const int BW = PX(38), BGAP = PX(8);
-    int H = PAD + PX(30) + PX(6) + 7 * ROW + PX(10) + 3 * (BW + BGAP) + PX(22) + PAD;
-    int TW = W + 2 * M, TH = H + 2 * M;
-
-    unsigned char* bits = FrameBegin(&g_panf, W, H, M);
-    if (!bits) return;
-    int L = M, T = M, R = M + W, B = M + H;
-    int x0 = L + PAD, x1 = R - PAD;
-    int y = T + PAD;
-    g_phN = 0;
-
-    RECT rcClose = { x1 - PX(20), y - PX(2), x1, y + PX(22) };
-    CDText(g_panf.dc, g_qfTitle, L"NotchMon 管理", x0, y, W - 2 * PAD - PX(40), PX(30),
-           RGB(232, 238, 248), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    CDText(g_panf.dc, g_qfSmall, L"✕", rcClose.left, rcClose.top, PX(20), PX(24),
-           RGB(122, 130, 144), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    { PanHit& hh = g_ph[g_phN++]; hh.rc = rcClose; hh.type = PN_CLOSE; }
-    y += PX(30) + PX(6);
-
-    MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
-    GlobalMemoryStatusEx(&ms);
-    int freeMB = OptFreeMB();
-    // 权限 / 传感器进程数 / 最近一轮结果这三样每次都要枚举进程、开令牌、读文件，
-    // 数字本身 10 秒才可能变一次；缓存 10 秒，别让 2 秒一拍的绘制替它们反复付账。
-    static bool  cElev = false;
-    static unsigned long cSens = 0;
-    static wchar_t cLt[24] = L"—", cLh[120] = L"还没有结果";
-    static DWORD cAt = 0;
-    DWORD cNow = GetTickCount();
-    if (!cAt || (DWORD)(cNow - cAt) > 10000)
-    {
-        cAt = cNow ? cNow : 1;
-        cElev = OptElevated();
-        cSens = PanSensCount();
-        PanLastRun(cLt, 24, cLh, 120);
-    }
-    bool elev = cElev;
-    unsigned long sens = cSens;
-    const wchar_t* lt = cLt;
-    const wchar_t* lh = cLh;
-
-    struct PanRow { wchar_t k[16]; wchar_t v[160]; COLORREF c; };
-    PanRow rows[7];
-    wcsncpy_s(rows[0].k, 16, L"权限", _TRUNCATE);
-    swprintf_s(rows[0].v, 160, elev ? L"管理员（待机列表能清）" : L"普通（待机列表清不了）");
-    rows[0].c = elev ? RGB(126, 226, 168) : RGB(216, 176, 110);
-
-    wcsncpy_s(rows[1].k, 16, L"内存", _TRUNCATE);
-    swprintf_s(rows[1].v, 160, L"可用 %.2f GB / 共 %.2f GB",
-               (double)ms.ullAvailPhys / (1024.0 * 1024 * 1024),
-               (double)ms.ullTotalPhys / (1024.0 * 1024 * 1024));
-    rows[1].c = COL_MEM;
-
-    wcsncpy_s(rows[2].k, 16, L"常驻采样", _TRUNCATE);
-    swprintf_s(rows[2].v, 160, L"%d 档（约 %d 秒）· %d 个进程", g_idleTicks, g_idleTicks * 10, g_idleN);
-    rows[2].c = RGB(196, 206, 222);
-
-    wcsncpy_s(rows[3].k, 16, L"传感器", _TRUNCATE);
-    swprintf_s(rows[3].v, 160, L"%ls · %lu 个进程", sens ? L"在跑" : L"没跑", sens);
-    rows[3].c = sens ? RGB(196, 206, 222) : RGB(150, 158, 172);
-
-    wcsncpy_s(rows[4].k, 16, L"最近一轮", _TRUNCATE);
-    swprintf_s(rows[4].v, 160, L"%ls  %ls", lt, lh);
-    rows[4].c = RGB(196, 206, 222);
-
-    // 第 6 行：内存账本（账本线程每 10 秒刷一拍，这里只读快照，绝不在界面线程上现采）
-    wcsncpy_s(rows[5].k, 16, L"账本", _TRUNCATE);
-    if (g_led.at == 0)
-    {
-        wcsncpy_s(rows[5].v, 160, L"采样中…", _TRUNCATE);
-    }
-    else
-    {
-        swprintf_s(rows[5].v, 160, L"%.1f/%.1fG · 池%.1fG · 待%.1fG · 闲%lluM",
-                   g_led.commitMB / 1024.0, g_led.commitLimitMB / 1024.0,
-                   (g_led.nonpagedMB + g_led.pagedMB) / 1024.0,
-                   (g_led.standbyNormalMB + g_led.standbyReserveMB) / 1024.0,
-                   g_led.freeZeroMB);
-    }
-    // 空闲页偏少就标黄，让人一眼看出“该清了”
-    rows[5].c = (g_led.freeZeroMB < 300) ? RGB(226, 168, 120) : RGB(150, 200, 226);
-
-    // 第 7 行：温度（HWiNFO 共享内存；没开就明说，不摆假数字）
-    {
-        wcsncpy_s(rows[6].k, 16, L"温度", _TRUNCATE);
-        double cores[16]; int nc = HwReadCores(cores, 16);
-        double pkg = TempDisplay();
-        if (pkg > 0)
-        {
-            wchar_t tail[120] = L"";
-            if (nc > 0)
-            {
-                wcscat_s(tail, 120, L" · 核");
-                for (int ci = 0; ci < nc; ci++)
-                {
-                    wchar_t one[16];
-                    swprintf_s(one, 16, L" %.0f", cores[ci]);
-                    wcscat_s(tail, 120, one);
-                }
-            }
-            swprintf_s(rows[6].v, 160, L"封装 %.0f℃%ls", pkg, tail);
-            rows[6].c = (pkg >= 90) ? RGB(226, 150, 120) : RGB(150, 200, 226);
-        }
-        else
-        {
-            wcsncpy_s(rows[6].v, 160, L"不可用（传感器未启动，HWiNFO 也无数据）", _TRUNCATE);
-            rows[6].c = RGB(150, 158, 172);
-        }
-    }
-
-    for (int i = 0; i < 7; i++)
-    {
-        CDText(g_panf.dc, g_qfSmall, rows[i].k, x0, y, PX(110), ROW,
-               RGB(126, 134, 148), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_panf.dc, g_qfSmall, rows[i].v, x0 + PX(110), y, W - 2 * PAD - PX(110), ROW,
-               rows[i].c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        y += ROW;
-    }
-    y += PX(10);
-
-    const int colW = (W - 2 * PAD - PX(12)) / 2;
-    const wchar_t* btns[3][2] = {
-        { L"一键优化（秒级）", L"深度扫描（慢）" },
-        { L"启动传感器", L"停止传感器" },
-        { L"放行名单", L"打开日志" }
-    };
-    const int types[3][2] = {
-        { PN_OPT, PN_DEEP }, { PN_SON, PN_SOFF }, { PN_POL, PN_LOG }
-    };
-    for (int rI = 0; rI < 3; rI++)
-    {
-        for (int cI = 0; cI < 2; cI++)
-        {
-            RECT rb = { x0 + cI * (colW + PX(12)), y, x0 + cI * (colW + PX(12)) + colW, y + BW };
-            PolBtn(g_panf.dc, &rb, btns[rI][cI],
-                   (rI == 0 && cI == 0) || (g_panPress && types[rI][cI] == g_panPress &&
-                                            GetTickCount() - g_panPressAt < 400), g_qfBtn);
-            { PanHit& hh = g_ph[g_phN++]; hh.rc = rb; hh.type = types[rI][cI]; }
-        }
-        y += BW + BGAP;
-    }
-
-    {
-        wchar_t note[200];
-        DWORD now = GetTickCount();
-        bool fresh = (g_panMsgAt && now - g_panMsgAt < 4000);
-        if (fresh) wcsncpy_s(note, 200, g_panMsg, _TRUNCATE);
-        else       swprintf_s(note, 200, L"不关进程；关进程走深度扫描");
-        CDText(g_panf.dc, g_qfSmall, note, x0, B - PAD - PX(20), W - 2 * PAD, PX(20),
-               fresh ? RGB(150, 210, 255) : RGB(104, 112, 126),
-               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    }
-
-    // 圆角 + 阴影：共用一份实现
-    FrameFinish(&g_panf, PX(18));
-
-    g_panTW = TW; g_panTH = TH;
-    POINT pt = { 0, 0 };
-    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-    pt.x = (wa.right - wa.left - TW) / 2 + wa.left;
-    pt.y = (wa.bottom - wa.top - TH) / 2 + wa.top;
-    FrameBlit(g_pan, &g_panf, pt.x, pt.y);
-    (void)freeMB;
-}
-
 // 统一入口：隐藏状态下直接不动（除非 force，用来在 ShowWindow 之前先把位图备好）。
 // 顺手把耗时记进 ui.log：>150 ms 说明这一拍被换页或 CPU 抢占了，下次卡死能对上时间。
-static void PanPaint(bool force)
-{
-    if (g_pan && !IsWindowVisible(g_pan) && !force) return;
-    DWORD t0 = GetTickCount();
-    g_uiInPaint = 1;
-    PanPaintReal();
-    g_uiInPaint = 0;
-    DWORD dt = GetTickCount() - t0;
-    if (dt > 150) UiLog("panel paint %d ms\n", (int)dt);
-}
-
-static LRESULT CALLBACK PanProc(HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    switch (m)
-    {
-    case WM_TIMER:
-        if (w == 7) { PanPaint(false); return 0; }
-        if (w == 9) { KillTimer(h, 9); g_panPress = 0; PanPaint(false); return 0; }
-        return 0;
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;        // 不抢焦点：第一下点就得算数，不能被"激活"吃掉
-    case WM_LBUTTONDOWN:
-    {
-        POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
-        int hit = 0;
-        for (int i = 0; i < g_phN; i++)
-        {
-            if (!PtInRect(&g_ph[i].rc, pt)) continue;
-            hit = g_ph[i].type;
-            g_panPress = hit;
-            g_panPressAt = GetTickCount();
-            if (!g_panPressAt) g_panPressAt = 1;
-            if (hit != PN_CLOSE) SetTimer(h, 9, 420, NULL);
-            switch (hit)
-            {
-            case PN_CLOSE:
-                KillTimer(h, 7);
-                KillTimer(h, 9);
-                g_panPress = 0;
-                ShowWindow(h, SW_HIDE);
-                FrameFree(&g_panf);      // 关掉就把那 1.1 MB 位图还回去，别让它常驻着被反复 trim
-                return 0;
-            case PN_OPT:
-                DoOptimize();
-                break;
-            case PN_DEEP:
-                g_runStart = GetTickCount(); if (!g_runStart) g_runStart = 1;
-                g_runState = 1; g_runPhase = 0; g_doneStart = 0;
-                StartVisual();
-                CardShowRun();
-                DoOptimizeDeep();
-                break;
-            case PN_SON:
-                RunHidden(L"schtasks.exe /run /tn NotchMonSens");
-                PanToast(L"已请求启动传感器…");
-                break;
-            case PN_SOFF:
-                RunHidden(L"schtasks.exe /end /tn NotchMonSens");
-                PanToast(L"已请求停止传感器…");
-                break;
-            case PN_POL:
-                PanToast(L"打开放行名单…");
-                PolOpen();
-                break;
-            case PN_LOG:
-                PanToast(L"打开日志…");
-                ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL);
-                break;
-            }
-            PanPaint(false);                 // 动作之后数字要立刻跟着变
-            return 0;
-        }
-        UiLog("panel click %d,%d -> no hit (rects=%d)\n", (int)pt.x, (int)pt.y, g_phN);
-        return 0;
-    }
-    case WM_RBUTTONUP:
-        KillTimer(h, 7);
-        KillTimer(h, 9);
-        g_panPress = 0;
-        ShowWindow(h, SW_HIDE);
-        FrameFree(&g_panf);
-        return 0;
-    }
-    return DefWindowProcW(h, m, w, l);
-}
-
 static void HwEnsure(void);
 static void HwPoll(void);
 
@@ -5100,22 +4769,6 @@ static void Pan2Open(void)
     if (!cfgOnce) { cfgOnce = true; LoadGuardCfg(); }   // 参数口径先到位，面板才敢标来源
     LabInit();                                          // 策略库 / samples / 首次体检
     NmPanelOpen(Panel2Pull);
-}
-
-static void PanOpen(void)
-{
-    if (!g_pan)
-    {
-        g_pan = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                                PANEL_CLS, L"NotchMonPanel", WS_POPUP,
-                                0, 0, 1, 1, NULL, NULL, GetModuleHandleW(NULL), NULL);
-        if (!g_pan) { UiLog("panel create failed\n"); return; }
-    }
-    PanPaint(true);                  // 先把位图备好再亮出来：隐藏状态下的普通调用会被守卫跳过
-    ShowWindow(g_pan, SW_SHOWNOACTIVATE);
-    SetWindowPos(g_pan, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    SetTimer(g_pan, 7, 2000, NULL);          // 开着的时候每 2 秒刷一遍数字
-    UiLog("panel: %dx%d\n", g_panTW, g_panTH);
 }
 
 // ================= 温度：读 HWiNFO 共享内存（只读，零驱动） =================
@@ -6104,7 +5757,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     // 调试口：NotchMon.exe --panel 单独开管理页（不挂托盘、不过单实例闸门，用来截图验版式）
     // --panel2 是新版两态面板（ADR-7）：同一套初始化，只是换成 NmPanelOpen
-    bool bPan2 = (wcsstr(GetCommandLineW(), L"--panel2") != NULL);
     if (wcsstr(GetCommandLineW(), L"--panel"))
     {
         HDC dc0 = GetDC(NULL);
@@ -6112,12 +5764,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         if (g_dpi < 96) g_dpi = 96;
         g_dcScreen = GetDC(NULL);
         IdleLoadHist();                      // 单开也把采样历史读进来，截图才是真实数字
-        WNDCLASSW wq; ZeroMemory(&wq, sizeof(wq));
-        wq.lpfnWndProc = PanProc;
-        wq.hInstance = inst;
-        wq.lpszClassName = PANEL_CLS;
-        RegisterClassW(&wq);
-        if (bPan2) Pan2Open(); else PanOpen();
+        Pan2Open();
         MSG mq;
         while (GetMessageW(&mq, NULL, 0, 0))
         {
@@ -6230,12 +5877,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     wpol.hInstance = inst;
     wpol.lpszClassName = CLS_POL;
     RegisterClassW(&wpol);
-
-    WNDCLASSW wpan; ZeroMemory(&wpan, sizeof(wpan));
-    wpan.lpfnWndProc = PanProc;
-    wpan.hInstance = inst;
-    wpan.lpszClassName = PANEL_CLS;
-    RegisterClassW(&wpan);
 
     WNDCLASSW wtb; ZeroMemory(&wtb, sizeof(wtb));
     wtb.lpfnWndProc = TbProc;

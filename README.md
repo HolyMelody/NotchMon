@@ -16,13 +16,14 @@ Windows 顶部刘海形态的单行监控条 + 一键内存优化。不常驻 Po
 | `NotchMonSens.exe` | 传感器：CPU/内存/温度，写共享内存 `Local\NotchMonSens_v1`，由计划任务 `NotchMonSens` 拉起 |
 | `Optimize.ps1` | 一键优化入口：触发一轮评估，结果写 `optimize_result.txt` 交给界面画卡 |
 | `IdleScan.ps1` | 闲置识别与清理：分 A1 / A1g / A2 / B 四级，收工作集、请求关闭、清 standby |
-| `src/NotchMon.cpp` `src/NotchMonSens.cpp` | 全部源码，无第三方依赖（仅 gdi32/user32/shell32/advapi32） |
+| `src/NotchMon.cpp` `src/NotchMonSens.cpp` | 主程序与传感器；主程序另带 `src/nm_panel.cpp`（三页面板）与 `src/nm_exp.cpp`（策略库/采样/对比/导出），无第三方依赖（gdi32/user32/shell32/advapi32/pdh/ole32/oleaut32/psapi/msimg32/comdlg32） |
 | `src/backup/` | 版本备份与 `restore.ps1 -Check / -To old / -To new` |
+| `docs/archive/ui-proto/` | 外包 UI 原型（源码 + 验收截图），只作证据，不参与构建 |
 
 ## 编译
 
 ```bash
-g++ -O2 -s -mwindows -municode -o NotchMon.exe src/NotchMon.cpp -lgdi32 -luser32 -lshell32
+g++ -O2 -s -mwindows -municode -finput-charset=UTF-8 -o NotchMon.exe src/NotchMon.cpp src/nm_panel.cpp src/nm_exp.cpp -lgdi32 -luser32 -lshell32 -lpdh -lole32 -loleaut32 -lpsapi -lmsimg32 -lcomdlg32
 g++ -O2 -s -mwindows -municode '-Wl,--stack,262144' -o NotchMonSens.exe src/NotchMonSens.cpp -ladvapi32
 ```
 
@@ -544,4 +545,22 @@ NotchMon.exe   177,152 B  7210CC86...A0A4F952
 nm.exe          27,136 B  CF1163A3...58981313
 包 NotchMon-5.8.2-setup.exe     495,104 B  E51D44E3...AF5B4348
 包 NotchMon-5.8.2-portable.zip  200,370 B  A7E351AA...CB5DF2D
+```
+## v5.9.0（2026-12-13）只剩一套 UI：旧管理页删净 + 工作区清仓
+
+**起因。** 5.8.5 把四条入口都改调新面板，但旧管理页的代码还在（`PANEL_CLS` + `PanPaintReal` 170 行 + `PanProc` 74 行 + `PanLastRun` 27 行 + 一套 `g_pan*` 全局与 `PN_*` 命中区）。它不再被入口调用，却仍占着注册表里的窗口类和一块内存——只要有人（或旧快捷键、旧消息命令）碰到它，第二个 UI 就回来了。同时托盘提示 `PanToast` 原本画在旧面板底部，旧面板一删，提示就没了载体。
+
+**改法。**
+1. 删除旧管理页全套：7 个函数、`PANEL_CLS`、`g_pan / g_panf / g_panTW/TH / g_qf* / PanHit / g_ph / g_panMsg* / g_panPress*`、`PN_CLOSE..PN_LOG` 七个宏、两处 `RegisterClassW`（含 `--panel` 分支里的那份）；`--panel` 与 `--panel2` 现在都直调 `Pan2Open()`。
+2. `PanToast` 改载体：从"旧面板底部自己画一行字"改成 `Shell_NotifyIconW(NIM_MODIFY)` 托盘气泡（`NIF_INFO` / `NIIF_INFO` / 3 秒），不再依赖任何窗口存活。
+3. 工作区归位：`ui/` 整体 `git mv` 到 `docs/archive/ui-proto/`（源码 + 23 张验收截图留证，根目录不再有第二个 UI 目录）；根目录清掉 `NotchMon.exe.new` / `nm.exe.new` / `*.bak-v564` / `idle_hist.txt` / `optimize.log` / `.optstate.json` 等 12 件临时物；`dist/` 只留 5.9.0 两包（5.8.5 两包已入库，删除）。
+
+**后果（可量）。** 主程序源码少约 322 行；exe 562,688 → **553,984 B**（−8.7 KB）；`-Wall -Wextra` 无新增告警（存量 42 条仍为历史风格类，登记在 `ENGINEERING.md`）。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   553,984 B  BFB369F7...78D9BA3A
+包 NotchMon-5.9.0-setup.exe     875,008 B  3A317375...CA674F80B
+包 NotchMon-5.9.0-portable.zip  354,415 B  16992073...C9259715
 ```

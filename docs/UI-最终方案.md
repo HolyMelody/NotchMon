@@ -182,7 +182,7 @@ v2 的修法（三条，全部实测过）：
 
 待补：
 
-1. 第 4 行"闲置判据"接线（分级收页搬进进程或明确留在脚本）。
+1. 第 4 行"闲置判据"——**决定不做接线**（ADR-9）。分级收页（A1 / A1g / A2 / B）的判据只留在 `Optimize.ps1` 一处；进程内再接一套等于两处判据、两套阈值，正是 §7 第 5 条要避免的事。面板如实标"未接线"，开关画成不可点。
 2. ~~单键候选自动派生~~ **5.9.1 已做**：应用一份策略后，以它为底稿把"可用触底"上下各走一格（±128 MB），生成两份候选进策略库（`ExpDerivePair`，`src=derive`，不排队、不自动应用）；自检口 `--derive=<ver>`。
 3. ~~UI 线程长任务搬走~~ **5.9.1 已做（采样部分）**：`IdleSample` / `ExpSample` 已搬进工作线程（§5.1）。剩下的是"整机饱和时采样自身慢"——那是 CPU 排队，不是界面卡住，界面 stall 探针会继续盯着。
 4. 清理"真回收"的噪声线：见 §4.1。
@@ -210,3 +210,17 @@ v2 的修法（三条，全部实测过）：
 | `docs/archive/ui-proto/` | 外包原型（源码 + 构建脚本 + 23 张验收截图）；只作证据，**不参与构建**，也不再产出可执行文件 |
 | `diag/` | 只放脚本（`lswin` / `grab_panel` / `click_msg` / `tbtest`）；截图与临时 exe/o/pdb 一律不入库 |
 | `dist/` | 只留当前版本 `setup.exe` + `portable.zip` 两份；打包中间目录（`payload` / `portable`）随出包即删 |
+
+## 9. 架构反思（5.9.1 之后）
+
+三个文件各自的体量已经到顶：`NotchMon.cpp` ≈5,5xx 行（窗口、托盘、任务栏条、脚本编排、采样线程、面板输入组装全在里面），`nm_panel.cpp` ≈3,1xx 行（贴 ADR-7 的 3,600 上限），`nm_exp.cpp` ≈1,2xx 行。5.9.1 的采样线程是从"界面里最重的一段"切出来的第一刀，但 `NotchMon.cpp` 仍然是"什么都管"。
+
+下一步的拆法（ADR-9，未开工，只登记方向）：
+
+1. `nm_sampling.cpp/.h`：`IdleSample` / `IdlePublish` / `IdleSnap` / `IdleThreadProc` / `idle_hist` 读写 + `ExpSample` 调用点。理由：它们已经有独立的线程与锁语义，留在主文件里最容易被别人顺手再调一次。
+2. `nm_taskbar.cpp/.h`：`TbMake/TbEnsure/TbCoveredBy/TbRaise/TbTick/TbPaint` 与 z 序守卫。理由：任务栏条的自愈逻辑（§5）是这一版最容易被误改的一坨，独立出来才能单独验收"被盖住 150 ms 回位"。
+3. `nm_optimize.cpp/.h`：`OptFastThread` / `OptPurgeStandby` / `OptTrim` / 结果卡解析。理由：脚本编排与判据口径要和 UI 分开，才谈得上"一次只动一组数"。
+4. 主文件只留 `wWinMain`、消息窗与托盘、定时器编排、面板输入组装（`Panel2Pull`）。
+
+验收口径：拆完 `NotchMon.cpp` ≤2,500 行；`-Wall -Wextra` 告警数不增；开机 12 秒与满载 5 分钟的 `ui.log`（`slow timer4` / `ui stall`）与拆分前持平或更好。
+

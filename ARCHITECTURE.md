@@ -89,6 +89,8 @@
 
 **ADR-7 两态面板单独编译，数据只走一条回调。** UI 定稿（`docs\UI-最终方案.md`）的 2,228 行面板必须进主程序，但主 `.cpp` 有"只准一个 .cpp"的硬约束（ADR-1）。破例理由按 §4 的两条：这是独立子系统且超过 1,500 行；面板本身不采集、不落盘、不认识任何业务全局，天然可单测（`-DNM_PANEL_TOOL` 时自带 `--shot/--selftest`，与 `ui\ui_proto.exe` 同一份源码）。接缝只允许一条：`NmPanelOpen(pull)` 交进 `NmPanelPullFn`，面板每秒调一次拿 `NmPanelInput`，主 `.cpp` 里唯一实现是 `Panel2Pull()`；禁止把 `g_led`、`g_cfg*` 摊成 extern 让面板直接读。开关在未接真实路径前一律写"未接线"并拒绝点击——不许摆一排假开关。旧 584×488 面板（`PanPaintReal` 起约 300 行）在 P2 全部下线，删完主 `.cpp` 回落到 5,400 行以内。
 
-## 8. 体量基线（v5.8.1-dev，改完更新这一行）
+**ADR-9 采样独立成线程 + 发布式快照；`NotchMon.cpp` 的物理拆分登记为下一步。** 5.9.1 把 `IdleSample` / `ExpSample` 搬进 `IdleThreadProc`（10 秒、`BELOW_NORMAL`），采样线程只写工作面 `g_work[]`，扫完整体发布到 `g_idle[]`（`SRWLOCK` 只护一次 `memcpy`），读者一律 `IdleSnap()` 拷副本。理由：`NtQuerySystemInformation` + `EnumWindows` + 96 KB 文件写在满载时 1.3–6.3 秒，挂在界面线程上就是 `ui stall 2078 ms / recovered 10375 ms`。同批定下"第 4 行闲置判据不做进程内接线"：分级判据只留 `Optimize.ps1` 一处，避免两套阈值。物理拆分（`nm_sampling` / `nm_taskbar` / `nm_optimize`）按 `docs\UI-最终方案.md` §9 的口径推进，拆完主文件 ≤2,500 行；ADR-1"单文件不拆"自此收窄为"除已立 ADR 的子系统外不拆"。
 
-`src\NotchMon.cpp` 5,589 行 / 约 137 个顶层函数；`src\nm_status.h` 约 350 行；`nm.cpp`、`NotchMonSens.cpp`、`NotchMonGuard.cpp`、`installer\Installer.cpp` 各自独立编译。常驻开销：UI 工作集 5–15 MB、CPU 约 0.3–0.4% 单核（大头是每 10 秒一次的 129 进程采样，v5.8.2 起该段跑在最低优先级）。安装包 exe 177,152 B（+1.5 KB，来自队列计数器与并发判据；不许再引入 `strtod` 这类重库）。
+## 8. 体量基线（v5.9.1，改完更新这一行）
+
+`src\NotchMon.cpp` 约 5,7xx 行 / 约 140 个顶层函数（含采样线程与发布面）；`src\nm_panel.cpp` 约 3,1xx 行（ADR-7 上限 3,600）；`src\nm_exp.cpp` 约 1,2xx 行。常驻开销：UI 工作集 22 MB 左右（含面板缓存）、12 线程、CPU 约 0.3–0.4% 单核；采样单独一线程后，界面线程只在 1 Hz/10 s 两拍做轻活。exe 558,080 B。

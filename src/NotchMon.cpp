@@ -242,6 +242,7 @@ static int AvailPhysMB(void)
     return (int)(ms.ullAvailPhys / (1024ULL * 1024ULL));
 }
 static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 = 忙）
+static volatile LONG g_fastAt = 0;          // 这一轮什么时候开始的：忙的时候能把'卡了多久'说出来
 
 // 界面线程心跳：每处理一条消息 +1。看门狗线程靠它抓"窗口未响应"的现场，
 // 省得下次再卡只能靠猜（历史上这条只能看到"某个动作之后弹了未响应框"）。
@@ -1327,8 +1328,17 @@ static void DoOptimize(void)
     if (InterlockedCompareExchange(&g_fastBusy, 1, 0) != 0)
     {
         UiLog("fast lane busy\n");
-        wcsncpy_s(g_optNote, 96, L"上一轮还在清（快车道忙），等它收尾", _TRUNCATE); g_optNoteAt = GetTickCount();
-        PanToast(L"上一轮还在清，等它跑完");
+        {
+            LONG at = InterlockedCompareExchange(&g_fastAt, 0, 0);
+            int sec = at ? (int)((GetTickCount() - (DWORD)at) / 1000) : 0;
+            wchar_t note[96];
+            swprintf_s(note, 96, L"上一轮还在清（已 %d 秒），等它收尾", sec);
+            wcsncpy_s(g_optNote, 96, note, _TRUNCATE); g_optNoteAt = GetTickCount();
+            wchar_t toast[112];
+            swprintf_s(toast, 112, L"上一轮还在清（%d 秒），等它跑完", sec);
+            PanToast(toast);
+            UiLog("fast lane busy: %d s\n", sec);
+        }
         CardShowRun();
         return;
     }

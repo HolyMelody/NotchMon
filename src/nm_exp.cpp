@@ -1577,6 +1577,13 @@ static void ExpActFinalizeImpl(void)
     static std::vector<Samp> smp;
     if (smp.size() != 4096) smp.resize(4096);
     int sn = LoadSamples(smp.data(), (int)smp.size());
+    // 文件里最新一档的时间：回填读的就是这份落盘文件，攒 6 档才写一次，
+    // 所以"窗口跑满 t0+75"不等于"文件已经有 t0+75 那一档"。
+    long long tLastSamp = 0;
+    for (int k = 0; k < sn; ++k)
+    {
+        if (smp[k].t > tLastSamp) tLastSamp = smp[k].t;
+    }
 
     bool dirty = false;
     for (size_t i = 1; i < lines.size(); ++i)
@@ -1588,6 +1595,11 @@ static void ExpActFinalizeImpl(void)
         long long t0 = _atoi64(c[0].c_str());
         if (t0 <= 0) continue;
         if (now < t0 + 75) continue;                            // 窗口还没跑满
+        // 文件还没越过窗口末端就不结算。判据用"文件最新一档 >= t0+75"，不用档数：
+        // 慢拍会把 60 秒窗压成 3 档，按档数卡会把正常行也拖住；而截断的真身是"文件落后"。
+        // 现场证据（#8 行 18:42:37）：hf_a 记 6144，按文件 6 档应是 4132；cpu_a 记 83（4 档）
+        // 对 81（6 档）。到 t0+300 仍落后才按现有档结算，不让行永远悬空。
+        if (tLastSamp < t0 + 75 && now < t0 + 300) continue;
 
         int ub = 0, ua = 0;
         int cpuB = ActCpuAvg(smp.data(), sn, t0 - 60, t0, &ub);
@@ -1620,15 +1632,8 @@ static void ExpActFinalizeImpl(void)
                 best0 = smp[k].t; fz0 = smp[k].free;
             }
         }
-        int nb = 0, na = 0;
-        int hfB = ActHfAvg(smp.data(), sn, t0 - 60, t0, &nb);
-        int hfA = ActHfAvg(smp.data(), sn, t0 + 15, t0 + 75, &na);
-        // 后窗档数不足就先不结算。回填读的是落盘的 samples.csv，而采样是攒 6 档才写一次
-        // （5.9.9 起），t0+75 那一刻文件里常常还差最后 1–2 档；少档会把后窗均值算偏。
-        // 现场证据（#8 行 18:42:37）：6 档窗口只算到 4 档，hf_a 记 6144，按文件 6 档应是 4132；
-        // 同一行 cpu_a 记 83，按 4 档 (100+100+74+58)/4=83、按 6 档 81——两列同时指向"只用了 4 档"。
-        // 处理：留 -1 等下一拍（5 s 后再试，文件写齐即自愈）；等到 t0+300 仍不足就按现有档结算，不悬空。
-        if (na < 4 && now < t0 + 300) continue;
+        int hfB = ActHfAvg(smp.data(), sn, t0 - 60, t0, NULL);
+        int hfA = ActHfAvg(smp.data(), sn, t0 + 15, t0 + 75, NULL);
 
         ActSetInt(&c, 1, (int)(t0 + 75));
         ActSetInt(&c, 6, avail1);

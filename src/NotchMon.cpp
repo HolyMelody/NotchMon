@@ -229,6 +229,98 @@ static bool     g_optHasStamp = false;      // 起跑时这个文件是否存在
 static bool     g_optStarted = false;       // 已经看到脚本写出的 state 文件
 static FILETIME g_optStateStamp = { 0, 0 }; // 投递前 optimize_state.txt 的写入时间
 static bool     g_optHasState = false;      // 投递前这个文件是否存在
+
+// ================= 落盘线程（5.10.3）：界面线程不再碰文件，也不再等账本锁 =================
+// 第三次"点优化就未响应"的现场（摘要）：
+//   1) 点击那一刻，界面线程要写进度种子、读进度、读 idle_hist 估时长、写一行 ui.log —— 四趟落盘；
+//   2) 同一秒里 1 Hz 心跳进来，又做动作账回填（读 actions.csv + samples.csv，可能要整表重写）、
+//      futile 记账、结果卡轮询、进度文件读取；
+//   3) 而这些账本操作都在同一个临界区 ActCs 里，快车道线程（点击刚起的那个）也用它写行。
+// 于是慢盘 + 锁竞争一起压在界面线程上；实测这台机器压力下单次落盘 7–9 秒，界面 5 秒不取
+// 消息就被 Windows 判"没有响应"。这不是某一次调用的毛病，是"界面线程承担落盘"这个结构。
+// 所以 5.10.3 把落盘整类搬走：界面只读内存缓存，与文件有关的一切由 IoThread 按拍做。
+#define WM_NM_CARDIO (WM_APP + 2)       // 落盘线程读到新的结果卡 → 叫界面去解析与弹卡
+
+struct NmProgInfo
+{
+    bool     ok;            // 进度文件可解析（脚本在跑）
+    wchar_t  label[40];
+    int      total;
+    long long rem;
+    int      age;           // 进度文件多少秒没更新
+};
+
+static CRITICAL_SECTION* IoCs(void)
+{
+    static CRITICAL_SECTION cs;
+    static bool once = (InitializeCriticalSection(&cs), true);
+    (void)once;
+    return &cs;
+}
+
+static NmProgInfo g_progInfo;               // 进度缓存：落盘线程每拍刷新，界面只读
+static char  g_resBuf[20480];               // 结果卡原文：落盘线程读文件，界面解析
+static DWORD g_resLen = 0;
+static int   g_runEst = 170;                // 整轮时长估计（落盘线程 60 s 刷一次）
+
+static volatile LONG g_ioNeedKill = 0;      // 复位计划任务（原来界面线程起 schtasks 并等 1.5 s）
+static volatile LONG g_ioNeedAck  = 0;      // 给脚本写"卡片已画出来"回执
+static volatile LONG g_ioNeedAbort = 0;     // 撤掉一行永远填不上的待回填行
+static volatile LONG g_ioNeedSeed = 0;      // 写一条进度种子（点下去 / 换阶段）
+static volatile LONG g_ioSeedSec  = 0;
+static long long     g_ioSeedStart = 0;
+static wchar_t       g_ioSeedLabel[40] = L"";
+static volatile LONG g_ioNeedAcc  = 0;      // 收尾记账（数值在界面算，落盘在这里）
+static int           g_accD = 0, g_accCut = 0, g_accOk = 0;
+static wchar_t       g_accHow[32] = L"";
+
+static void ProgGet(NmProgInfo* out)
+{
+    EnterCriticalSection(IoCs()); *out = g_progInfo; LeaveCriticalSection(IoCs());
+}
+
+// 点下去那一刻自己先摆一份"在跑"，卡片才不用等文件；真正的落盘由 IoThread 补上
+static void ProgSet(const wchar_t* label, int total, long long startUnix)
+{
+    NmProgInfo p; ZeroMemory(&p, sizeof(p));
+    p.ok = true;
+    wcsncpy_s(p.label, 40, label ? label : L"", _TRUNCATE);
+    p.total = total;
+    long long el = (long long)time(NULL) - startUnix;
+    if (el < 0) el = 0;
+    p.rem = (long long)total - el;
+    p.age = 0;
+    EnterCriticalSection(IoCs()); g_progInfo = p; LeaveCriticalSection(IoCs());
+}
+
+static int ProgEstGet(void)
+{
+    EnterCriticalSection(IoCs()); int e = g_runEst; LeaveCriticalSection(IoCs()); return e;
+}
+
+static void IoSeedProg(const wchar_t* label, int sec, long long startUnix)
+{
+    EnterCriticalSection(IoCs());
+    wcsncpy_s(g_ioSeedLabel, 40, label ? label : L"", _TRUNCATE);
+    g_ioSeedSec = sec;
+    g_ioSeedStart = startUnix;
+    InterlockedExchange(&g_ioNeedSeed, 1);
+    LeaveCriticalSection(IoCs());
+}
+
+static void IoKillTask(void)     { InterlockedExchange(&g_ioNeedKill, 1); }
+static void IoAckCard(void)      { InterlockedExchange(&g_ioNeedAck, 1); }
+static void IoAbortPending(void) { InterlockedExchange(&g_ioNeedAbort, 1); }
+
+static void IoAccQueue(int d, int cut, int ok, const wchar_t* how)
+{
+    EnterCriticalSection(IoCs());
+    g_accD = d; g_accCut = cut; g_accOk = ok;
+    wcsncpy_s(g_accHow, 32, how ? how : L"?", _TRUNCATE);
+    InterlockedExchange(&g_ioNeedAcc, 1);
+    LeaveCriticalSection(IoCs());
+}
+
 static void   OptBaseSnap(void);            // 定义在账本快照之后（那里才拿得到 g_led）
 static int    StandbyLowMB(void);           // 同上：低优先级待机 MB（压力闸门用）
 
@@ -314,18 +406,119 @@ static void UiLogReset(void)
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
 }
 
-static void UiLog(const char* fmt, ...)
+// ---------------- 诊断日志（5.10.3：界面线程只入队，落盘另起线程） ----------------
+// 事实：这台机器在压力下单次落盘实测 7–9 秒（ui.log: "slow sample 9016 ms（量机器 0 · 落盘 9016）"）。
+// 5.10.2 及以前的 UiLog 每写一行都 CreateFile+WriteFile+Close 一趟，且直接跑在界面线程上：
+// 点优化那一刻要写 "card run: shown"，1 Hz 心跳的自愈分支也会写。撞上一次慢盘就是 5 秒不取
+// 消息——正是 Windows 判"应用程序没有响应"的判据（第三次复发的同一条链）。
+// 现在界面侧只做一次内存拷贝入队（互斥里没有 IO，微秒级），落盘交给 UiLogThread；
+// 崩溃过滤器改用 UiLogSync 直写，保证最后一行不丢。
+#define UILOG_SLOT 512
+static char g_logRing[UILOG_SLOT][512];
+static int  g_logHead = 0, g_logTail = 0, g_logN = 0;
+static volatile LONG g_logDrop = 0;
+static HANDLE g_evLog = NULL;
+static volatile LONG g_logQuit = 0;
+static HANDLE g_thLog = NULL;
+
+static CRITICAL_SECTION* LogCs(void)
 {
+    static CRITICAL_SECTION cs;
+    static bool once = (InitializeCriticalSection(&cs), true);
+    (void)once;
+    return &cs;
+}
+
+static void UiLogWriteRaw(const char* s)
+{
+    if (!s || !s[0]) return;
     HANDLE f = CreateFileW(P_UI_LOG, GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return;
     SetFilePointer(f, 0, NULL, FILE_END);
+    DWORD w = 0;
+    WriteFile(f, s, (DWORD)strlen(s), &w, NULL);
+    CloseHandle(f);
+}
+
+static DWORD WINAPI UiLogThread(LPVOID)
+{
+    char line[512];
+    for (;;)
+    {
+        WaitForSingleObject(g_evLog, 300);
+        for (;;)
+        {
+            bool have = false;
+            EnterCriticalSection(LogCs());
+            if (g_logN > 0)
+            {
+                memcpy(line, g_logRing[g_logTail], sizeof(line));
+                g_logTail = (g_logTail + 1) % UILOG_SLOT;
+                g_logN--;
+                have = true;
+            }
+            LeaveCriticalSection(LogCs());
+            if (!have) break;
+            UiLogWriteRaw(line);
+        }
+        LONG drops = InterlockedExchange(&g_logDrop, 0);
+        if (drops > 0)
+        {
+            char b[80];
+            snprintf(b, sizeof(b), "(ui log dropped %ld lines: 落盘追不上)\n", (long)drops);
+            UiLogWriteRaw(b);
+        }
+        if (InterlockedCompareExchange(&g_logQuit, 0, 0)) break;
+    }
+    return 0;
+}
+
+static void UiLog(const char* fmt, ...)
+{
     char buf[512];
     va_list ap; va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    if (n > 0) { DWORD w = 0; WriteFile(f, buf, (DWORD)n, &w, NULL); }
-    CloseHandle(f);
+    if (n <= 0) return;
+    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
+    EnterCriticalSection(LogCs());
+    if (g_logN >= UILOG_SLOT)
+    {
+        g_logTail = (g_logTail + 1) % UILOG_SLOT;
+        g_logN--;
+        InterlockedIncrement(&g_logDrop);
+    }
+    memcpy(g_logRing[g_logHead], buf, (size_t)n + 1);
+    g_logHead = (g_logHead + 1) % UILOG_SLOT;
+    g_logN++;
+    LeaveCriticalSection(LogCs());
+    if (g_evLog) SetEvent(g_evLog);
+}
+
+// 只在崩溃过滤器里用：不走队列，直接写盘
+static void UiLogSync(const char* fmt, ...)
+{
+    char buf[512];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) UiLogWriteRaw(buf);
+}
+
+static void UiLogStart(void)
+{
+    if (!g_evLog) g_evLog = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_evLog) return;
+    g_thLog = CreateThread(NULL, 0, UiLogThread, NULL, 0, NULL);
+}
+
+static void UiLogStop(void)
+{
+    InterlockedExchange(&g_logQuit, 1);
+    if (g_evLog) SetEvent(g_evLog);
+    if (g_thLog) { WaitForSingleObject(g_thLog, 3000); CloseHandle(g_thLog); g_thLog = NULL; }
+    if (g_evLog) { CloseHandle(g_evLog); g_evLog = NULL; }
 }
 
 // 未处理异常：只在 ui.log 留一行证据（异常码 / 出错地址 / 读写哪块内存）。
@@ -342,7 +535,7 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
         bad = (unsigned long)(uintptr_t)er->ExceptionInformation[1];
         kind = er->ExceptionInformation[0] == 1 ? "write" : "read";
     }
-    UiLog("CRASH code=0x%08lX at=0x%08lX kind=%s bad=0x%08lX\n", code, at, kind, bad);
+    UiLogSync("CRASH code=0x%08lX at=0x%08lX kind=%s bad=0x%08lX\n", code, at, kind, bad);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1357,9 +1550,12 @@ static void DoOptimize(void)
     PanToast(L"已开始一键优化，几秒出结果");
 
     CardShowRun();                               // 卡片立刻亮，倒计时从这一刻算
-    // 立刻把“预计 80–170 秒”改成本轮真实的几秒：不然卡片会先报一个两分钟的假倒计时
+    // 立刻把“预计 80–170 秒”改成本轮真实的几秒：不然卡片会先报一个两分钟的假倒计时。
+    // 5.10.3：只摆内存 + 交给落盘线程写 —— 这一步原来在界面线程上直接写盘，是"点了就未响应"
+    // 的第一趟磁盘操作。
     long long t = (long long)time(NULL);
-    CardWriteProg(L"清待机", 5, t);
+    ProgSet(L"清待机", 5, t);
+    IoSeedProg(L"清待机", 5, t);
     CardRunText();
     CardPaint();
 
@@ -2222,7 +2418,6 @@ static bool    g_cdWaitLeave = false;
 static int     g_cdTicks = 0;                  // 硬上限：鼠标一直压着也不能赖着不走
 static long long g_runStartUnix = 0;           // 这一轮“点下去”的 unix 秒：倒计时只认它，阶段切换不重置
 static int     g_runTotal = 0;                 // 整轮预估秒数（点下去时按采样历史估一次）
-static FILETIME g_resSeen;
 
 static HFONT g_cfTitle = NULL, g_cfBig = NULL, g_cfRow = NULL, g_cfSmall = NULL, g_cfBtnC = NULL;
 static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l);
@@ -2249,13 +2444,14 @@ static void CardFonts(void)
 // 只取 UTF-8 文本里的一行行，按竖线切字段；失败返回 false（文件不在/空/老格式）
 static bool CardLoad(void)
 {
-    HANDLE h = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE) return false;
-
-    char buf[20480]; DWORD n = 0;
-    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
-    CloseHandle(h);
+    // 5.10.3：原文已由落盘线程读进 g_resBuf，这里只解析 —— 界面线程不碰文件句柄
+    char buf[20480];
+    DWORD n = 0;
+    EnterCriticalSection(IoCs());
+    n = g_resLen;
+    if (n > sizeof(buf) - 1) n = sizeof(buf) - 1;
+    if (n) memcpy(buf, g_resBuf, n);
+    LeaveCriticalSection(IoCs());
     if (n == 0) return false;
     buf[n] = 0;
     UiLog("card load: bytes=%lu\n", (unsigned long)n);
@@ -2754,10 +2950,13 @@ static int RunEstimateSec(void)
 static void CardRunText(void)
 {
     wchar_t label[40] = L"静观中";
-    int total = 0;
     long long rem = 0;
     int age = 9999;
-    bool hasProg = CardProgress(label, 40, &total, &rem, &age);
+    // 5.10.3：进度由落盘线程读进缓存，这里只取内存副本（原来每秒开一次文件，慢盘上直接冻界面）
+    NmProgInfo pi;
+    ProgGet(&pi);
+    bool hasProg = pi.ok;
+    if (hasProg && pi.label[0]) { wcsncpy_s(label, 40, pi.label, _TRUNCATE); rem = pi.rem; age = pi.age; }
 
     DWORD el = 0;
     if (g_runStart) { DWORD now = GetTickCount(); el = (now > g_runStart) ? (now - g_runStart) / 1000 : 0; }
@@ -2793,8 +2992,11 @@ static void CardShowRun(void)
     if (!g_card) return;
     g_cardMode = 1;
     g_runStartUnix = (long long)time(NULL);
-    g_runTotal = RunEstimateSec();
-    CardWriteProg(L"准备中", g_runTotal, g_runStartUnix);   // 先把整轮总时长报出来，之后只换阶段名，不重开倒计时
+    // 5.10.3：整轮时长用落盘线程每 60 秒刷新一次的缓存，进度只摆内存一份，
+    // 真正写 optimize_progress.txt 交给落盘线程——点击这一路径上不再有任何文件操作。
+    g_runTotal = ProgEstGet();
+    ProgSet(L"准备中", g_runTotal, g_runStartUnix);          // 先把整轮总时长摆出来，之后只换阶段名，不重开倒计时
+    IoSeedProg(L"准备中", g_runTotal, g_runStartUnix);
     CardRunText();
     CardPaint();
     ShowWindow(g_card, SW_SHOWNOACTIVATE);
@@ -2829,23 +3031,24 @@ static void CardShow(void)
     SetTimer(g_card, 9, 1000, NULL);
     UiLog("card show: rows=%d head=%ls\n", g_cRowsN, g_cHead);
 
-    // 给脚本一个“卡片确实画出来了”的回执，脚本据此决定还要不要弹文本框
-    HANDLE h = CreateFileW(RESULT_ACK, GENERIC_WRITE, FILE_SHARE_READ, NULL,
-                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) { char t[32] = "ok"; DWORD w = 0; WriteFile(h, t, 2, &w, NULL); CloseHandle(h); }
+    // 给脚本一个“卡片确实画出来了”的回执，脚本据此决定还要不要弹文本框。
+    // 5.10.3：写盘挪给落盘线程——这张卡常在"机器最难受"的时刻弹出来，不该在界面线程上再赌一次慢盘
+    IoAckCard();
 }
 
-// 每 1 秒看一次结果文件：时间戳变新就重新加载并弹卡
-static void CardPoll(void)
+// 每 1 秒看一次结果文件 —— 由落盘线程执行。时间戳变新就把原文读进内存，再叫界面去解析、弹卡。
+// 界面线程不再自己做这个 stat + 读文件：这里慢几秒只让卡片晚一点出现，条子和面板照常转。
+static void CardPollIo(void)
 {
     static bool seeded = false;
+    static FILETIME seen = { 0, 0 };
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExW(RESULT_TXT, GetFileExInfoStandard, &fa)) return;
 
     if (!seeded)
     {
         seeded = true;
-        g_resSeen = fa.ftLastWriteTime;
+        seen = fa.ftLastWriteTime;
         // 启动时看到的是「本进程启动之前写的旧结果」才当已消费；本进程启动后新写出来的照常弹。
         // 早先这里无条件 return，把「本轮第一份结果」吞掉了，界面永远不回执。
         FILETIME ct, et, kt, ut;
@@ -2854,10 +3057,23 @@ static void CardPoll(void)
     }
     else
     {
-        if (CompareFileTime(&fa.ftLastWriteTime, &g_resSeen) <= 0) return;
-        g_resSeen = fa.ftLastWriteTime;
+        if (CompareFileTime(&fa.ftLastWriteTime, &seen) <= 0) return;
+        seen = fa.ftLastWriteTime;
     }
-    if (CardLoad()) CardShow();
+
+    char buf[20480];
+    HANDLE h = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD n = 0;
+    ReadFile(h, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(h);
+    if (n == 0) return;
+    EnterCriticalSection(IoCs());
+    memcpy(g_resBuf, buf, n);
+    g_resLen = n;
+    LeaveCriticalSection(IoCs());
+    if (g_note) PostMessageW(g_note, WM_NM_CARDIO, 0, 0);
 }
 
 // ==================== 快车道：在这只常驻进程里直接清 ====================
@@ -5253,7 +5469,11 @@ static void Panel2Pull(NmPanelInput* in)
         long long rem = 0;
         // 一个阶段可能停很久（静观 90 秒只写一次），所以不以「文件多久没更新」判死：
         // 只要文件在、能解析、且年龄不超过总预算 + 60 秒，就算这一轮在跑；脚本收尾会自己删掉它。
-        bool live = CardProgress(label, 128, &total, &rem, &age);
+        // 5.10.3：取落盘线程刷新的内存缓存——面板重绘不再自己开文件（面板拉起即重绘，原本是
+        // 界面线程上的又一趟落盘）。
+        NmProgInfo pi; ProgGet(&pi);
+        bool live = pi.ok;
+        if (live) { wcsncpy_s(label, 128, pi.label, _TRUNCATE); total = pi.total; rem = pi.rem; age = pi.age; }
         if (live && total > 0 && age > total + 60) live = false;
         if (g_proc || live)
         {
@@ -6061,11 +6281,9 @@ static void FinishOptimizeAccounting(const wchar_t* how)
     int fzNow = (int)g_led.freeZeroMB;
     int cut = (sb0 >= 0 && fz0 >= 0) ? ((sb0 + fz0) - (sbNow + fzNow)) : 0;
     int ok = (d >= 100) ? 1 : 0;                 // 噪声线：少于 100 MB 不算救回
-    ExpAction("clean", "optimize", ok, (ok && d > 0) ? d : 0);
-    ExpActEnd(ok, (ok && d > 0) ? d : 0);        // 动作账：ok/mb 落到同一行
-    ExpActFinalize();                            // 窗口没满就先不动，之后由 1 Hz 拍补
-    GuardLog(L"账本 | optimize 收尾(%ls)：可用 %+d MB、待机+零页 %+d MB（%s）",
-             how ? how : L"?", d, cut, ok ? L"记为真回收" : L"未过 100 MB 噪声线，记 0");
+    // 5.10.3：这一处原来在界面线程上写三份账（ExpAction/ExpActEnd/整表回填）+ 一行 guard.log，
+    // 撞上慢盘就是几秒不动。数值在这里算（都是内核计数，快），落盘交给 IoThread。
+    IoAccQueue(d, cut, ok, how);
     g_optBaseMB = -1; g_optBaseSb = -1; g_optBaseFz = -1;
 }
 
@@ -6131,6 +6349,10 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PAINT:
         { PAINTSTRUCT ps; ZeroMemory(&ps, sizeof(ps)); BeginPaint(h, &ps); EndPaint(h, &ps); }
         return 0;
+    case WM_NM_CARDIO:
+        // 落盘线程已把结果卡原文读进内存；GDI 与窗口操作只能在界面这边做，所以解析与弹卡留在这里
+        if (CardLoad()) CardShow();
+        return 0;
     case WM_TIMER:
         g_uiTimer = (LONG)w;            // 停摆时日志能指到具体是哪一拍（1 / 2 / 3 / 4 / 12 / 13）
         if (w == 1)
@@ -6146,12 +6368,10 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 double tp = TempDisplay();
                 if (tp > 0.0 && tp < 125.0) TempRingPush((int)(tp + 0.5));
             }
-            ExpActFinalize();          // 动作账回填（内部 5 秒节流；没有待回填的行就只读一次小文件）
-            FutileTick();              // 同一行结算后判"这次到底降了没降"，没降就给该情境记账
-
-            // 优化结果落地就弹自绘卡片（脚本写文件 → 这里 1 秒内发现）
-            CardPoll();
-
+            // 5.10.3：动作账回填、futile 记账、结果卡轮询（stat + 读文件）、进度读取这四件
+            // 全部搬进落盘线程（IoThreadProc）。界面这一拍里再也不开任何文件句柄，
+            // 也不进账本临界区 ActCs —— 原来这里正是"点优化就未响应"的正面战场。
+            // 结果卡：落盘线程读到新文件后会 PostMessage(WM_NM_CARDIO) 叫界面来解析与弹卡。
             // 进行中卡片每秒刷一次秒表：点了之后马上有东西在动，不用干等两三分钟
             if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
             {
@@ -6159,13 +6379,13 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 // 只要进度文件还在刷新，就说明脚本活着、只是慢（这一轮的真实情况就是慢），别急着判超时
                 bool stillAlive = false;
                 {
-                    wchar_t lbl[40]; int tot = 0; long long rem = 0; int age = 0;
-                    if (CardProgress(lbl, 40, &tot, &rem, &age) && age <= 20) stillAlive = true;
+                    NmProgInfo pi; ProgGet(&pi);       // 内存副本，不再开文件
+                    if (pi.ok && pi.age <= 20) stillAlive = true;
                 }
                 if (el > (stillAlive ? 900u : 300u))
                 {
                     g_cardMode = 2;
-                    KillTaskInstance();                 // 复位，不然任务一直 Running，下次点没反应
+                    IoKillTask();                        // 复位交给落盘线程：起 schtasks 并等 1.5 s 是它的活
                     wcsncpy_s(g_cTitleR, 48, L"超时", _TRUNCATE);
                     wcsncpy_s(g_cSub, 120, stillAlive ? L"脚本还在跑，但已经超过 15 分钟" : L"进度停了，脚本那边没动静", _TRUNCATE);
                     wcsncpy_s(g_cMute, 180, L"已把这场任务复位（/end），可以再点一次；点看日志能看到停在哪一步", _TRUNCATE);
@@ -6224,10 +6444,10 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 {
                     UiLog("optimize task never started in %lu s: fallback to direct script\n", (unsigned long)el);
                     g_optViaTask = false;
-                    KillTaskInstance();
+                    IoKillTask();                       // 复位（schtasks /end）交给落盘线程，界面不等它
                     // 那一行"开头已写"的待回填行撤掉：这一轮根本没跑，不该在账本里留个永远填不上的空行。
                     // 基线不丢：StartScriptDirect 会按同一口径重新记一次，收尾照旧算内存前后差。
-                    if (ExpActAbort()) UiLog("actions: abort pending row (task never started)\n");
+                    IoAbortPending();
                     if (StartScriptDirect(P_OPT_PS1))
                     {
                         if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
@@ -6266,7 +6486,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 {
                     UiLog("optimize task timeout %lu s\n", (unsigned long)el);
                     g_optViaTask = false;
-                    KillTaskInstance();
+                    IoKillTask();                        // 同上：复位动作挪到落盘线程
                     FinishOptimizeAccounting(L"计划任务超时");
                     if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
                     {
@@ -6420,6 +6640,125 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
+}
+
+// ================= 落盘线程（5.10.3） =================
+// 只做界面线程不能做的那一类活：碰文件、进账本临界区。它慢几秒没关系——条子、托盘、
+// 结果卡都不靠它推进；界面那一拍只读内存副本。
+static HANDLE g_thIo = NULL, g_evIo = NULL;
+static volatile LONG g_ioQuit = 0;
+
+static void AckWriteIo(void)
+{
+    HANDLE h = CreateFileW(RESULT_ACK, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    char t[32] = "ok"; DWORD w = 0;
+    WriteFile(h, t, 2, &w, NULL);
+    CloseHandle(h);
+}
+
+static void ProgReadIo(void)
+{
+    NmProgInfo p; ZeroMemory(&p, sizeof(p));
+    wchar_t lbl[40] = L"";
+    int tot = 0; long long rem = 0; int age = 9999;
+    if (CardProgress(lbl, 40, &tot, &rem, &age))
+    {
+        p.ok = true;
+        wcsncpy_s(p.label, 40, lbl, _TRUNCATE);
+        p.total = tot; p.rem = rem; p.age = age;
+    }
+    EnterCriticalSection(IoCs()); g_progInfo = p; LeaveCriticalSection(IoCs());
+}
+
+static void SeedWriteIo(void)
+{
+    wchar_t lb[40] = L"";
+    int sec = 0; long long st = 0;
+    EnterCriticalSection(IoCs());
+    wcscpy_s(lb, 40, g_ioSeedLabel);
+    sec = g_ioSeedSec; st = g_ioSeedStart;
+    LeaveCriticalSection(IoCs());
+    CardWriteProg(lb, sec, st);
+}
+
+static void AccFlushIo(void)
+{
+    int d = 0, cut = 0, ok = 0;
+    wchar_t how[32] = L"?";
+    EnterCriticalSection(IoCs());
+    d = g_accD; cut = g_accCut; ok = g_accOk;
+    wcscpy_s(how, 32, g_accHow);
+    LeaveCriticalSection(IoCs());
+    ExpAction("clean", "optimize", ok, (ok && d > 0) ? d : 0);
+    ExpActEnd(ok, (ok && d > 0) ? d : 0);        // 动作账：ok/mb 落到同一行
+    ExpActFinalize();                            // 窗口没满就先不动，之后由这一拍补
+    GuardLog(L"账本 | optimize 收尾(%ls)：可用 %+d MB、待机+零页 %+d MB（%s）",
+             how[0] ? how : L"?", d, cut, ok ? L"记为真回收" : L"未过 100 MB 噪声线，记 0");
+}
+
+static DWORD WINAPI IoThreadProc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    DWORD lastEst = 0;
+    for (;;)
+    {
+        WaitForSingleObject(g_evIo, 1000);
+        if (InterlockedCompareExchange(&g_ioQuit, 0, 0)) break;
+
+        // 顺序有讲究：先复位任务、再写进度种子、然后才回读进度——回读才不会读到上一轮的尾巴
+        if (InterlockedExchange(&g_ioNeedKill, 0)) KillTaskInstance();
+        if (InterlockedExchange(&g_ioNeedSeed, 0)) SeedWriteIo();
+        ProgReadIo();
+        CardPollIo();
+        if (InterlockedExchange(&g_ioNeedAcc, 0)) AccFlushIo();
+        if (InterlockedExchange(&g_ioNeedAck, 0)) AckWriteIo();
+        if (InterlockedExchange(&g_ioNeedAbort, 0))
+        {
+            if (ExpActAbort()) UiLog("actions: abort pending row (task never started)\n");
+        }
+
+        // 动作账回填 + futile 结算：原来挂在界面 1 Hz 拍上，现在归这条线程。
+        // 两者自带节流（回填 5 秒一次、futile 按行判），放在这里不会把盘刷爆。
+        ExpActFinalize();
+        FutileTick();
+
+        // 整轮时长估计：读 idle_hist.txt，原来在点优化那一刻同步读，现在 60 秒刷一次缓存
+        DWORD now = GetTickCount();
+        if (!lastEst || now - lastEst > 60000)
+        {
+            lastEst = now ? now : 1;
+            int est = RunEstimateSec();
+            EnterCriticalSection(IoCs()); g_runEst = est; LeaveCriticalSection(IoCs());
+        }
+    }
+    return 0;
+}
+
+static void IoThreadStart(void)
+{
+    if (g_thIo) return;
+    g_evIo = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_evIo) { UiLog("io thread: event create failed err=%lu\n", GetLastError()); return; }
+    g_thIo = CreateThread(NULL, 0, IoThreadProc, NULL, 0, NULL);
+    if (!g_thIo)
+    {
+        UiLog("io thread: create failed err=%lu\n", GetLastError());
+        CloseHandle(g_evIo); g_evIo = NULL;
+        return;
+    }
+    UiLog("io thread: started (1 s cadence, below-normal; 界面线程不再落盘)\n");
+}
+
+static void IoThreadStop(void)
+{
+    if (!g_thIo) return;
+    InterlockedExchange(&g_ioQuit, 1);
+    if (g_evIo) SetEvent(g_evIo);
+    WaitForSingleObject(g_thIo, 3000);
+    CloseHandle(g_thIo); g_thIo = NULL;
+    if (g_evIo) { CloseHandle(g_evIo); g_evIo = NULL; }
 }
 
 // ---------------- 入口 ----------------
@@ -6647,6 +6986,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     }
 
     UiLogReset();
+    UiLogStart();                               // 日志落盘线程：此后 UiLog 只入队，界面线程不写盘
     SetUnhandledExceptionFilter(CrashFilter);   // 崩了先在 ui.log 留一行证据，再按系统默认流程结束
 
     // 守护默认开；设 NOTCHMON_GUARD=0 可关（临时排查用）
@@ -6740,6 +7080,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         if (swept) UiLog("actions: swept %d stale row(s) at startup\n", swept);
     }
     IdleThreadStart();                           // 采样工作线程（10 秒一档，最低优先级；界面只读发布面）
+    IoThreadStart();                             // 落盘线程（5.10.3）：账本回填/卡片轮询/进度/复位全归它
     HwLoadCfg();
     HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
     {
@@ -6814,6 +7155,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_nmShm.p) { g_nmShm.p->tick = 0; g_nmShm.p->uiRunning = 0; }
     KillTimer(g_note, 1);    KillTimer(g_note, 2);
     KillTimer(g_note, 3);
+    IoThreadStop();          // 先停落盘线程（它可能在写账本），再停采样线程
     IdleThreadStop();        // 先让采样线程收摊，再拆窗口与 GDI 资源
     UnregisterHotKey(g_msg, ID_HOTKEY);
     UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
@@ -6832,6 +7174,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_proc) CloseHandle(g_proc);
     if (g_sens) UnmapViewOfFile(g_sens);
     if (g_map) CloseHandle(g_map);
+    UiLogStop();             // 最后一步：把队列里剩下的日志写完再收摊
     return 0;
 }
 

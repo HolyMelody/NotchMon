@@ -1,4 +1,4 @@
-# UI 最终方案（v2.10 · 已建成，2026-12-13，对应 5.10.4）
+# UI 最终方案（v2.11 · 已建成，2026-12-13，对应 5.10.5）
 
 > v1（2026-12-12）是"给外包的施工图"；v2 是"已经跑起来的这件东西"的说明书加判据；v2.1（5.9.0）补"只留一套 UI"的收口；v2.2（5.9.1）补"重活搬出界面线程"与"收益真值"；v2.3（5.9.4/5.9.5）补动作账与简版 CPU；v2.4（5.9.6）补"账本怎么不撒谎"；v2.5（5.9.7）补"安全从约定变成不变量"；v2.6（5.9.8）补"瞬时收益 ≠ 留存收益"；**v2.7（5.9.9）补第一性原理那一层**——先把"优化"定义成可证伪的约束优化问题，再按情境（静置 / 办公 / 重载）分档取参，并把采样成本降到原来的 1/6。第 10 章是新写的理论主干，第 11 章是这一轮对同行的调研与"我们缺什么"（**只列证据，不动手**）；前面九章是它们的实现与证据。
 > **卷一是 `docs/纲领.md`（v3.0）**：只讲"问题怎么定义、用什么尺子、动能动哪四根杆、凭什么说有效"；本文是卷二，负责界面、实现与证据。两卷的分工是硬的：卷二里出现的每个指标，都必须先在卷一定义过。
@@ -364,10 +364,10 @@ a^{*}(s)=\arg\max_{a}\ Q(s,a),\qquad Q(s,a)\leftarrow (1-\eta)Q(s,a)+\eta\,R
 三张图，全部由 `samples.csv` + `actions.csv` 生成，**不手绘示意**：
 
 1. **情境 × 前后窗曲线**：横轴时间相对 \(t_0\)，纵轴可用内存与硬缺页；同一 `scen` 的行叠在一起。
-2. **帕累托前沿**：横轴 CPU 增量、纵轴内存净留存（`avail1-avail0`，不是瞬时 `mb`）。
-3. **参数热力图**：三档倍率 × 六种负载特征下的触发率，用来回答"这一档到底该多早动手"。
+2. **帕累托前沿（5.10.5 拍板）**：横轴 `cpu_a-cpu_b`，纵轴 FZ 净留存 `fz1-fz0`（不是瞬时 `mb`，也不是对清待机不敏感的 `avail1-avail0`）；硬缺页下降的点用绿色、未降用红色。`fz/hf/CPU` 任一缺失的行不入图，不许把缺页恶化的动作画成最优点。
+3. **参数热力图（5.10.5 只钉规格，不补造历史数据）**：三档倍率 × 六种负载特征下的触发率。六特征直接取 `samples.csv` 的现有字段：CPU≥85%、队列≥24（本机 3×8 核）、可用<647 MB、待机≥1293 MB、Free&Zero<324 MB、硬缺页>2000/s。一个阳性采样档在其后 10 秒内至少有一次动作，计为一个触发档；触发率=触发档数/该特征阳性档数。`samples.csv` 追加第 9 列 `scen` 后，分情境只使用新采样自带标签的档；旧档没有前台办公证据，情境记未知，绝不反推 office。每格分母 `n<30` 写“样本不足”，不出热力结论。
 
-每张图必须带 `n=` 样本数与日期；`n<30` 时只画点、不画拟合线。
+每张图必须带 `n=` 样本数与日期；`n<30` 时只画点、不画拟合线。图 2 的 `n` 以实际通过上述完整性筛选的点数为准，文案按真实 n 分支。
 
 ### 10.8 可借用的理论（每条都落在代码的一个参数上）
 
@@ -554,4 +554,40 @@ t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,h
 - 压力复测 = `burn2`（8 个忙等线程、CPU 100%）+ 期间 4 次点击（t=8/22/36/50），逐秒 `Responding` 共 55 个采样点：**55/55 True，无 `ui stall`、无 `slow timer1`、无 `slow timer12`、无 `slow msg`、无 `slow optimize`**。四次点击都出 `card run: shown`；其中一次 `blit skipped under pressure (ema 100 inst 100.0)` 说明压力闸在点上确实关上了。
 - 未消除但已定性：`slow sampler 7813 ms`、`slow sample 17297 ms（量机器 17297）`、`fast lane … ms=28063 purge_ms=19641` 全在工作线程，界面不受影响；这是"压力下确实很慢"的客观事实，不是挂起。
 - 已知边界：`UpdateLayeredWindow` 无法设超时，压力下只能不做；代价是压力期间条子与卡片的数字停在上一帧，压力落下后 1 Hz 重绘自动补齐（日志 `blit resumed after N skipped frames`）。
+
+## 15. 5.10.5：工程收口的实施判据与实测结果
+
+### 15.1 本轮基线与新增缺口
+
+未改码的 5.10.4 在本机重跑 `diag\burn2.ps1`，原始输出存 `diag\burn2-5104-baseline-20261213.txt`：55 个逐秒点中 50 个 `Responding=True`，t=37–41 连续 5 点为 False。对应 `diag\ui.log` 是 `slow msg 0x0113 10344 ms（NotchMonBar）`、`ui: recovered after 10500 ms` 与同段 `NotchMonCard` 慢消息；这不是历史验收数字的复写。代码核对发现刘海条的 `PushLayer` 仍直接调 `UpdateLayeredWindow`，绕过了 5.10.4 的 `FrameBlit` 压力闸。因此本轮除交接清单外，必须把刘海推帧纳入同一闸门。
+
+### 15.2 结构与验收判据
+
+1. **不新增常驻线程。** 深度扫描的托盘与面板入口合并为一个 IoThread 后台任务；文件存在性检查、`ScriptGateOK`、`schtasks`、`CreateProcess`、1.5 秒等待、直跑回退和动作账 Begin 全部离开界面线程。脚本授权不得使用预扫缓存：每次实际启动与任务失败后直跑都必须重读当前两个脚本，读失败或后台线程不可用就拒绝，不回退到界面同步执行。
+2. **Panel2Pull 只读发布值。** DPC、队列、情境、权限、自启动、最近动作及 ledger 兜底、任务 state/result/progress 时间戳、实验台列表与曲线都由工作线程发布；删除常驻面板绘制/鼠标日志。实验台写操作不在本轮借机重排。
+3. **所有分层推帧走同一压力判据。** 刘海 `PushLayer` 与卡片 `FrameBlit` 共用 `CpuPressed()` 和跳过/恢复计数；压力下允许旧帧，恢复后由既有 1 Hz 重绘补齐。验收仍为 burn2 全程 Responding=True，界面侧不得新增 `ui stall / slow msg / slow timer1 / slow timer12 / slow optimize / slow cardrun`，工作线程慢行单独列出。
+4. **情境退出也确认 3 拍。** 进入重载的既有 3 拍不变；退出重载必须连续 3 次有效评估满足 CPU<60% 且队列≤2×核，防止 59/60% 单拍抖动直接换参数。面板只读情境缓存，不再为显示而查询前台进程。
+5. **结果卡补 CPU，但不猜归属。** CPU 行来自同一动作 `t0` 的已发布动作行，显示前 60 秒均值→后 15–75 秒均值与峰值；窗口未完写“待回填”，采样缺失写“未采到”。结果文件与动作行关联不上时不显示 CPU，不拿最近一次别的动作充数。
+6. **新动作成功口径按卷一 M1 的 5.10.5 修订执行。** `mb` 保留动作结束瞬时量，不与 75 秒净留存混用；`ok` 等后窗硬缺页回填后联合判定。历史已收尾行不重算。
+7. **采样只追加情境列。** `samples.csv` 从 8 列扩为 9 列 `scen`，旧行迁移时补未知，新档只写采样时已经发布的情境；表头与每行列数必须一致。图 2 按 §10.7 新口径出点，图 3 在真实样本达到门槛前仍写“样本不足”。
+
+### 15.3 实测结果（真机，非推断）
+
+| 项 | 结果 | 证据 |
+|---|---|---|
+| 基线 burn2（5.10.4 未改码） | 50/55 True，t=37–41 连续 5 点 False；`slow msg 0x0113 10344 ms（NotchMonBar）` | `diag\burn2-5104-baseline-20261213.txt`、`diag\ui.log`（已轮转前） |
+| 5.10.5 第一轮 | 54/55（t=8 一点 False）：`slow cardrun 10593 ms（paint=10593）`——压力分支仍做完整绘制后才跳过推帧 | `diag\burn2-5105-20261213.txt` |
+| 5.10.5 第二轮 | 55/55 但 `slow cardpaint 2156 ms（draw=2141）` + `slow msg 0x8002`：压力下“画完不推”仍不够，本地绘制也必须跳过 | `diag\burn2-5105-r2-20261213.txt` |
+| 5.10.5 第三轮（结构改定后） | **55/55 True**，无 `ui stall / slow msg / slow timer1 / slow timer12 / slow optimize / slow cardrun / slow cardpaint`；仅工作线程 `slow sampler`（312–969 ms）、`slow sample`、`watchdog delayed`；第一击 `blit skipped under pressure (ema 87 inst 93.3)`，四次点击均 `card run: shown` | `diag\ui-5105-r3.log`、`diag\burn2-5105-r3-20261213.txt` |
+| 最终部署件 burn2 | **55/55 True**，界面侧零慢行，同上口径；四次点击均 `card run: shown`，其中一次压力闸生效 | `diag\burn2-5105-final-20261214.txt` |
+| 部署件指纹 | `NotchMon.exe` 639,488 B / SHA-256 `8F56400E8030B368C69BCF51B635B50F69C1BF13B4E64F31FF982920AF0EC1C8`；`/status` 首行 `NotchMon 5.10.5 · 任务栏 · 提权` | `diag\status-5105.txt`、`restore.ps1 -Check` 全绿 |
+| 脚本闸门 | 基线 `--gate` PASS（rc=0）；隔离夹具塞入 `Stop-Service` 后 `--gate` REFUSED（rc=2） | 本节实测，夹具已清理 |
+| 动作账联合口径 | 离线单测 PASS：FZ 达标且 hf 下降→`ok=1`；同 FZ 增量但 hf 上升→`ok=0`；samples 9 列迁移旧行补 `-` | `diag\acttest.cpp`（ASSERT 联合判定 + samples scen 迁移） |
+| 深度扫描异步链 | 消息→界面包装→压力闸拒绝：`deep refused: pressure ema=96 inst=100.0`，Responding 保持 True，无动作行残留。**完整任务启动 NOT RUN**——本机长期真实压力（EMA 常驻 90%+），压力闸按设计拒绝；压力窗外复现命令：停任务→起 Medium 同根实例→`EnumWindows` 找 `NotchMonMsg`→`PostMessage(0x0111, 1005)`，或直接在 High 实例托盘菜单点“深度扫描” | `diag\ui.log`（Medium 实例段） |
+| M3 图 2 | 按新口径出图：FZ 净留存 × CPU 增量，hf 下降绿/未降红，完整点 n=59；n≥30 仍只画点 | `data\m3\fig2-pareto.png`、`data\m3\m3-readiness.txt` |
+| M3 图 3 | NOT DRAWN：六特征规格已钉死，但旧采样无 `scen` 列；新列自 5.10.5 起积累，每格不足 30 档前不画 | `data\m3\m3-readiness.txt` |
+
+### 15.4 回滚判据
+
+任一项不满足即不部署：三单元 `-Wall -Wextra` 任一输出、`--gate` 不能拒绝禁句、burn2 出现界面侧慢行或 Responding=False、动作行出现“硬缺页未降却 ok=1”、旧 samples 行被伪造出 office 标签。回滚使用部署前 `src\backup\new\NotchMon.exe` 同版本副本与 5.10.4 提交顶点（`9fb7b12`）；不得用删除账本或日志的方式制造通过。
 

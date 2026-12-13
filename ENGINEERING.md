@@ -708,3 +708,39 @@ schtasks /run /tn NotchMonUI
 - 自愈实测：`params.json` 写成 `{"param_version":"p0",` → 重启后 `diag\guard.log`：`17:53:53 配置 | params.json 损坏或缺失，已从 .bak 恢复`；恢复件与 `.bak` 同哈希 `78703F4AEC30D3A41E70E7910DAAF4A2681CE1183BFD0999B2CE67F2EE20AC99`。
 - 部署：PID 26044，`Responding=True`；`src\backup\new\NotchMon.exe` 已同步。
 - 待补：真实点击一次的端到端行（fz/hf 四数）与页脚截图。
+
+## 5.10.5（2026-12-14）工程收口：界面零系统调用补完 + 动作账联合判定
+
+**目标**：把 5.10.4 交接清单里的残余界面线程调用全部收口，并修复 burn2 基线暴露的刘海条绕闸问题；动作账 `ok` 改为 FZ+硬缺页联合判定。
+
+**一、改了什么**
+
+1. 深度扫描两个入口（托盘 `DoOptimizeDeep` / 面板 `PanelOptRun`）合并为 IoThread 后台任务 `DeepStartIo`：脚本存在性、`ScriptGateOK`（当次重读，不吃缓存）、`KillTaskInstance`、`schtasks /run`+1.5 s 等待、直跑回退全部离开界面线程；界面只收 `WM_NM_DEEPDONE`（接管 `g_proc`/任务状态/错误气泡）。30 秒活体回退同样走后台直跑。无后台线程时拒绝，不回退界面同步。
+2. `Panel2Pull` 只读发布值：DPC/队列缓存（`LedgerRefresh` 唯一现采发布 `g_dpc10Cache/g_queueCache`）、情境缓存（`g_scenPub` + `ScenView()`，面板不再触发 `ScenNow` 的前台进程查询）、权限/自启动/全屏缓存（采样线程刷新）、ledger 兜底 `LegacyCache`、任务时间戳 `OptFileStamps`、实验台快照（IoThread 本地计算后整块发布 `g_labView*`，界面零 CSV 读取）。面板常驻 `shots\paint.log` 与鼠标日志删除（只留 `NM_PANEL_TOOL` 工具构建）。
+3. `LabInit`/启动自愈从界面线程移入 `IoThreadProc`；`LabTickIo` 5 秒节流。托盘菜单深度入口去掉重复动画。
+4. 刘海条 `PushLayer` 纳入 `BlitSkip/BlitResume` 共用压力闸；burn2 复测发现"压力下只摆位置"仍会 `slow cardpaint 2156 ms（draw=2141）`，改为压力下整帧不画（`CardPaint`/`Refresh` 入口即返回，`g_cardDirty` 恢复后补帧）；`AnimStep/AnimHover/NoteApply` 压力下跳过。
+5. 情境退出加 3 拍确认（`s_calmHits`），59/60% 单拍不再翻转参数；日志 CPU 改 `%.1f%%` 消除取整遮蔽。
+6. 动作账：新动作 `mb` = 动作结束瞬时 FZ 增量（`OptFzNow()` 新鲜度判据，无效回退可用差）；`ok` 由 `ExpActFinalizeImpl` 联合判定（`mb≥100 && hf_b>hf_a`，缺数据不判成功）；`ExpActSweepStale` 同口径；`ledger.csv` 待回填行 `ok=-1`，不提前写成功。历史已收尾行不重算。
+7. `samples.csv` 追加第 9 列 `scen`（`SamplesSchema` 迁移旧行补 `-`，断言 9 列）；`ExpSample` 多收 `ScenTagCached()`。图 3 六特征已在卷二 §10.7 钉死，旧采样无情境不反推 office。
+8. 结果卡补 CPU 行（`g_cCpu`）：从 `ActLastCache` 取同 `t0`（±300 s 窗口）动作行，未回填写"75 秒窗待回填"；回填完成由 IoThread `WM_NM_CARDIO wParam=1` 补帧，不重写回执。
+9. 结果卡绘制五段探针 `slow cardpaint（begin/draw/finish/workarea/blit）`；`deep queued/refused` 显式日志（空 toast 不再是唯一线索）。
+
+**二、新踩的坑**
+
+- `Tee-Object` 在 PS 5.1 没有 `-Encoding` 参数（`-Encoding` 是 `Out-File` 的）；压测记录用默认 UTF-16 落盘后需显式转 UTF-8 才能被文本工具读。
+- 压力下 `SetWindowPos` "只摆位置"也会等窗口管理器（`slow cardrun 10593`）；"画完不推"仍不够（`slow cardpaint 2156`，draw 段 2141）——压力闸必须在**本地绘制之前**就返回，不能只在推帧前。
+- Medium→High 的 `PostMessage` 被 UIPI 拦截（`POST_DEEP=-1`），与既有坑一致；Medium 同根实例可送达（`POST_DEEP=1`）。
+- 计划任务 `NotchMonUI` 在进程被杀后会自动重启新实例（LastResult 0x41301）；部署排空要 `schtasks /end` + 长轮询，不能只 `Stop-Process`。
+
+**三、怎么验证**
+
+- 三单元 `-Wall -Wextra` 零输出；最终件 639,488 B / SHA-256 `8F56400E8030B368C69BCF51B635B50F69C1BF13B4E64F31FF982920AF0EC1C8`；`/status` 首行 `NotchMon 5.10.5 · 任务栏 · 提权`；`restore.ps1 -Check` `[new]` 全绿。
+- burn2 对照：5.10.4 基线 50/55（`diag\burn2-5104-baseline-20261213.txt`）→ 5.10.5 最终 **55/55 True**、界面侧零慢行（`diag\burn2-5105-final-20261214.txt`、`diag\ui.log`）；中间两轮 54/55 与 55/55 但有 `slow cardpaint` 的证据保留在 `diag\burn2-5105-20261213.txt` / `-r2-`。
+- 离线：`--gate` PASS(rc=0) / 禁句 REFUSED(rc=2)；`diag\acttest.cpp` 联合判定断言 PASS（hf 下降→ok=1，hf 上升→ok=0）+ samples 9 列迁移断言 PASS。
+- 深度扫描：压力闸拒绝实测 `deep refused: pressure ema=96 inst=100.0`（Responding=True、无残留行）；完整任务启动 **NOT RUN**（机器长期 EMA≥90%，闸门按设计拒绝；复现命令见卷二 §15.3）。
+- M3：图 2 新口径 n=59（`data\m3\fig2-pareto.png`）；图 3 NOT DRAWN（规格已钉、等 scen 列积累）。
+
+**四、怎么回滚**
+
+- 部署件回滚：`powershell -File src\backup\restore.ps1 -To new` 前先 `schtasks /end /tn NotchMonUI` 并排空进程；5.10.4 版本回源码回 `git checkout 9fb7b12 -- src/ tools/`。
+- 数据不回滚：`actions.csv` 新行的联合口径只影响 5.10.5 之后的新动作；`samples.csv` 第 9 列迁移把旧行补 `-`，图 3 分母不会伪造。

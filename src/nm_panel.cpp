@@ -2958,8 +2958,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m) {
     case WM_PAINT: {
+#ifdef NM_PANEL_TOOL
         FILE* f = fopen("shots\\paint.log", "a");
         if (f) { fprintf(f, "WM_PAINT hits=%d full=%d vis=%d\n", (int)g_hits.size(), g_nFull, (int)IsWindowVisible(h)); fclose(f); }
+#endif
         PaintNow();
         return 0;
     }
@@ -3047,7 +3049,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         int x = (int)lround(GET_X_LPARAM(l) / g_sc);
         int y = (int)lround(GET_Y_LPARAM(l) / g_sc);
         g_down = HitTestL(x, y);
+#ifdef NM_PANEL_TOOL
         { FILE* f = fopen("shots\\paint.log","a"); if(f){ fprintf(f,"DOWN x=%d y=%d id=%d hits=%d\n",x,y,g_down,(int)g_hits.size()); fclose(f);} }
+#endif
         if (GetEnvironmentVariableW(L"NM_HITDUMP", nullptr, 0) > 0) {
             FILE* f = fopen("shots\\hits.txt","w");
             if (f) { for (size_t i = 0; i < g_hits.size(); ++i) fprintf(f, "%d %ld %ld %ld %ld\n", g_hits[i].id, g_hits[i].r.left, g_hits[i].r.top, g_hits[i].r.right, g_hits[i].r.bottom); fclose(f); }
@@ -3064,8 +3068,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         int down = g_down;
         g_down = ID_NONE;
         ReleaseCapture();
-        { FILE* f = fopen("shots\\paint.log","a"); if(f){ fprintf(f,"UP x=%d y=%d up=%d down=%d\n",x,y,up,down); fclose(f);} }
-        { FILE* f=fopen("shots\\paint.log","a"); if(f){ fprintf(f,"UP x=%d y=%d up=%d down=%d hits=%d\n",x,y,up,down,(int)g_hits.size()); fclose(f);} }
+#ifdef NM_PANEL_TOOL
+        { FILE* f = fopen("shots\\paint.log","a"); if(f){ fprintf(f,"UP x=%d y=%d up=%d down=%d hits=%d\n",x,y,up,down,(int)g_hits.size()); fclose(f);} }
+#endif
         if (down != ID_NONE && up == down) ClickItem(down);
         InvalidateRect(h, nullptr, FALSE);
         return 0;

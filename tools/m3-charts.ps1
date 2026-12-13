@@ -4,8 +4,8 @@
 #   1. n<30 只画点、不画拟合线；每张图必须带 n= 与日期。
 #   2. 不满足门槛就写"样本不足"，不用示意曲线冒充结论。
 #   3. 三张图的坐标：①情境×前后窗（横轴相对 t0，纵轴可用内存与硬缺页）②帕累托（横轴 CPU 增量，
-#      纵轴内存净留存 avail1-avail0）③参数热力图（三档倍率×六种负载特征触发率）。
-#      第三张所需的"六种负载特征"在卷一/卷二都没有定义，本脚本拒绝出图并落原因，不替真源臆造指标。
+#      纵轴 FZ 净留存 fz1-fz0，hf 下降=绿/未降=红）③参数热力图（三档倍率×六种负载特征触发率）。
+#      第三张的六特征已在卷二 §10.7 定义；旧 samples 无 scen，每格不足 30 档前仍拒绝出图。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\m3-charts.ps1
@@ -65,11 +65,13 @@ for ($i = 0; $i -lt $raw.Count; $i++) {
     }
 }
 
-# 完整行：fz 与 hf 都真回填过（-1 是迁移补列的占位）
-$full  = @($acts | Where-Object { $_.fz0 -ge 0 -and $_.hfB -ge 0 })
+# 完整行：fz 与 hf 前后值都真回填过（-1 是迁移补列的占位）
+$full  = @($acts | Where-Object { $_.fz0 -ge 0 -and $_.fz1 -ge 0 -and $_.hfB -ge 0 -and $_.hfA -ge 0 })
 # 压力窗：与代码里的压力闸同一判据（CPU >= 85 且清完可用 < 1200）
 $press = @($acts | Where-Object { $_.cpuB -ge 85 -and $_.avail0 -ge 0 -and $_.avail0 -lt 1200 })
-$pressFull = @($press | Where-Object { $_.fz0 -ge 0 -and $_.hfB -ge 0 })
+$pressFull = @($press | Where-Object { $_.fz0 -ge 0 -and $_.fz1 -ge 0 -and $_.hfB -ge 0 -and $_.hfA -ge 0 })
+# 图2：被控量必须完整；可用内存不再替代 FZ 净留存
+$prows = @($acts | Where-Object { $_.fz0 -ge 0 -and $_.fz1 -ge 0 -and $_.hfB -ge 0 -and $_.hfA -ge 0 -and $_.cpuB -ge 0 -and $_.cpuA -ge 0 })
 
 # ---------------- 采样 ----------------
 $rawS = @(Import-Csv -Path $smpPath)
@@ -78,7 +80,7 @@ foreach ($r in $rawS) {
     $samp += [pscustomobject]@{
         t = (Num $r.t 0); avail = (Num $r.avail 0); sb = (Num $r.standby 0)
         free = (Num $r.free 0); hf = (Num $r.hardfault 0); cpu = (Num $r.cpu 0)
-        queue = (Num $r.queue 0)
+        queue = (Num $r.queue 0); scen = "$($r.scen)"
     }
 }
 
@@ -136,10 +138,10 @@ $lines += "   压力窗 episode = {0} 段，累计约 {1} 分钟（机器确实�
 $lines += ""
 $lines += "3) 三张图的可画性（卷二 §10.7）："
 $lines += "   图1 情境×前后窗：可画（每情境只用完整行，现 idle={0} office={1} heavy={2}）" -f @($full | Where-Object { $_.scen -eq 'idle' }).Count, @($full | Where-Object { $_.scen -eq 'office' }).Count, @($full | Where-Object { $_.scen -eq 'heavy' }).Count
-$lines += "   图2 帕累托：可画（用 avail1-avail0 与 cpu_a-cpu_b，现 n={0}）" -f @($acts | Where-Object { $_.avail0 -ge 0 -and $_.avail1 -ge 0 }).Count
-$lines += "   图3 参数热力图：NOT DRAWN —— 规格缺口：'六种负载特征'在卷一/卷二均未定义；不替真源臆造指标。"
+$lines += "   图2 帕累托：可画（FZ 净留存 × CPU 增量，hf 着色，完整点 n={0}）" -f $prows.Count
+$lines += "   图3 参数热力图：NOT DRAWN —— 六特征规格已在卷二 §10.7 钉死；旧采样无 scen，新列自满 30 档/格前写样本不足。"
 $lines += ""
-$lines += "4) 结论：n<{0}，三张图都不出拟合线；图1/图2 只画点。" -f $MinN
+$lines += "4) 结论：图1按各情境 n、图2按完整点 n={0} 标注；n<{1} 只画点，不画拟合线。图2当前{2}。" -f $prows.Count, $MinN, $(if ($prows.Count -lt $MinN) { '样本不足' } else { '仍只画点，未做拟合' })
 $readinessPath = Join-Path $OutDir 'm3-readiness.txt'
 [IO.File]::WriteAllText($readinessPath, ($lines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
 $lines | ForEach-Object { Write-Output $_ }
@@ -281,8 +283,7 @@ $p1 = Join-Path $OutDir 'fig1-scen-window.png'
 $img1.Save($p1, [System.Drawing.Imaging.ImageFormat]::Png)
 $img1.Dispose()
 
-# ---------------- 图2：帕累托（CPU 增量 × 内存净留存） ----------------
-$prows = @($acts | Where-Object { $_.avail0 -ge 0 -and $_.avail1 -ge 0 -and $_.cpuB -ge 0 -and $_.cpuA -ge 0 })
+# ---------------- 图2：CPU 增量 × FZ 净留存，硬缺页变化着色 ----------------
 $W2 = 1400; $H2 = 880
 $img2 = New-Object System.Drawing.Bitmap $W2, $H2
 $g2 = [System.Drawing.Graphics]::FromImage($img2)
@@ -290,8 +291,9 @@ $g2.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
 $g2.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
 $g2.Clear([System.Drawing.Color]::White)
 
-Txt $g2 '图2 · 帕累托前沿（横轴 CPU 增量，纵轴内存净留存 avail1-avail0）' 24 16 $fTitle $cInk
-Txt $g2 ("数据 data\actions.csv n={0} · 生成于 {1} · 只画点，不画拟合线（n<{2}）；fz/hf 为空的行不入图1，但留存是它们自己的数" -f $prows.Count, $now, $MinN) 24 46 $fBody $cSub
+Txt $g2 '图2 · 帕累托前沿（CPU 增量 × FZ 净留存；硬缺页下降=绿，未降=红）' 24 16 $fTitle $cInk
+$fig2Note = if ($prows.Count -lt $MinN) { "样本不足（n<$MinN），只画点" } else { "n>=$MinN；本轮仍只画点，未做拟合" }
+Txt $g2 ("数据 data\actions.csv n={0} · 生成于 {1} · {2}；fz/hf/CPU 任一缺失均不入图" -f $prows.Count, $now, $fig2Note) 24 46 $fBody $cSub
 
 $bx1 = 130; $bx2 = 1330; $by1 = 110; $by2 = 760
 $g2.DrawRectangle($cAxis, $bx1, $by1, ($bx2 - $bx1), ($by2 - $by1))
@@ -308,7 +310,7 @@ $xAbs = 20
 foreach ($r in $prows) { $d = [math]::Abs($r.cpuA - $r.cpuB); if ($d -gt $xAbs) { $xAbs = $d } }
 $xAbs = $xAbs + 4
 $yLo = 0; $yHi = 0
-foreach ($r in $prows) { $v = $r.avail1 - $r.avail0; if ($v -lt $yLo) { $yLo = $v }; if ($v -gt $yHi) { $yHi = $v } }
+foreach ($r in $prows) { $v = $r.fz1 - $r.fz0; if ($v -lt $yLo) { $yLo = $v }; if ($v -gt $yHi) { $yHi = $v } }
 $yLo = $yLo - 60; $yHi = $yHi + 120
 
 $xOf2 = { param($d) return [single]($bx1 + (($d + $xAbs) / (2 * $xAbs)) * ($bx2 - $bx1)) }
@@ -321,18 +323,19 @@ Txt $g2 'CPU 降 ←' ($bx1 + 4) ($by2 + 6) $fAxis $cSub
 $t2 = '→ CPU 升'
 $sz3 = $g2.MeasureString($t2, $fAxis)
 Txt $g2 $t2 ($bx2 - $sz3.Width) ($by2 + 6) $fAxis $cSub
-Txt $g2 ("纵轴 内存留存 {0}…{1} MB　0 线处＝没留存" -f $yLo, $yHi) $bx1 ($by1 - 16) $fAxis $cSub
-Txt $g2 '左上＝两维都赚（留存正且 CPU 降）' ($bx1 + 8) ($by1 + 8) $fSmall $cSub
+Txt $g2 ("纵轴 FZ 净留存 {0}…{1} MB　0 线处＝没留存" -f $yLo, $yHi) $bx1 ($by1 - 16) $fAxis $cSub
+Txt $g2 '位置只看 CPU×FZ；颜色另看 hf，红点即使位于左上也不算改善' ($bx1 + 8) ($by1 + 8) $fSmall $cSub
 
 foreach ($r in $prows) {
     $dx = $r.cpuA - $r.cpuB
-    $dyv = $r.avail1 - $r.avail0
+    $dyv = $r.fz1 - $r.fz0
+    $dhf = $r.hfA - $r.hfB
     $px = & $xOf2 $dx
     $py = & $yOf2 $dyv
-    $br = if ($dyv -gt 0) { New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(46, 134, 87)) } else { New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(192, 57, 43)) }
+    $br = if ($dhf -lt 0) { New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(46, 134, 87)) } else { New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(192, 57, 43)) }
     $g2.FillEllipse($br, ($px - 5), ($py - 5), 10, 10)
     $br.Dispose()
-    $lab = "#{0} {1} ΔCPU{2}{3} 留存{4}{5}" -f $r.idx, (TsShort $r.t0), $(if ($dx -ge 0) { '+' } else { '' }), $dx, $(if ($dyv -ge 0) { '+' } else { '' }), $dyv
+    $lab = "#{0} {1} ΔCPU{2}{3} FZ{4}{5} Δhf{6}{7}" -f $r.idx, (TsShort $r.t0), $(if ($dx -ge 0) { '+' } else { '' }), $dx, $(if ($dyv -ge 0) { '+' } else { '' }), $dyv, $(if ($dhf -ge 0) { '+' } else { '' }), $dhf
     Txt $g2 $lab ($px + 8) ($py - 7) $fSmall $cInk
 }
 
@@ -341,13 +344,11 @@ $p2 = Join-Path $OutDir 'fig2-pareto.png'
 $img2.Save($p2, [System.Drawing.Imaging.ImageFormat]::Png)
 $img2.Dispose()
 
-# ---------------- 图3：拒绝出图（规格缺口） ----------------
+# ---------------- 图3：样本不足，不伪造 office 情境 ----------------
 Write-Output ''
 Write-Output '图3 参数热力图：NOT DRAWN'
-Write-Output '  原因：卷二 §10.7 只写了"三档倍率 × 六种负载特征下的触发率"，没说这六种特征是哪六个；'
-Write-Output '        卷一 §2.2 只允许 Free&Zero / 硬缺页 / 待机三张计数器进结论。缺定义时不替真源臆造指标。'
-Write-Output '  待补：在卷二 §10.7 里写定六个特征的判据（例：cpu>=85、cpu<60、queue>=3×核、queue<=2、avail<avail_low、avail>=avail_low），'
-Write-Output '        写定后本脚本按同一判据再加一张图。'
+Write-Output '  六特征判据已按卷二 §10.7 固定；samples.csv 第 9 列 scen 从 5.10.5 开始积累。'
+Write-Output '  旧档没有前台证据，情境为未知，绝不反推 office；每格分母不足 30 档前只写样本不足。'
 Write-Output ''
 Write-Output ("产出：{0}" -f $p1)
 Write-Output ("      {0}" -f $p2)

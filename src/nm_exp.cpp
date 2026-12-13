@@ -407,6 +407,47 @@ static int LoadSamples(Samp* out, int cap)
     return n;
 }
 
+static const char* SAMP_HEADER = "t,avail,standby,free,hardfault,commit,cpu,queue,scen";
+
+// 第 9 列只追加情境；旧行没有前台证据，补 "-"，绝不反推 office。
+static void SamplesSchema(void)
+{
+    static bool once = false;
+    if (once || !s_ready) return;
+    wchar_t p[520]; P(p, 520, L"data\\samples.csv");
+    if (!Exists(p))
+    {
+        if (WriteAll(p, std::string(SAMP_HEADER) + "\r\n")) once = true;
+        return;
+    }
+    std::string text;
+    if (!ReadAll(p, &text)) return;
+    size_t he = text.find('\n');
+    std::string head = text.substr(0, he);
+    if (head.find("scen") != std::string::npos) { once = true; return; }
+
+    std::string out = std::string(SAMP_HEADER) + "\r\n";
+    size_t pos = (he == std::string::npos) ? text.size() : he + 1;
+    while (pos < text.size())
+    {
+        size_t e = text.find('\n', pos);
+        if (e == std::string::npos) e = text.size();
+        std::string line = text.substr(pos, e - pos);
+        if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        if (!line.empty())
+        {
+            std::vector<std::string> c; SplitCSV(line, &c);
+            if (c.size() < 8) return;             // 畸形行不删、不猜，整份保留到下次人工核查
+            while (c.size() < 9) c.push_back("-");
+            if (c.size() != 9) return;            // 加列断言：不允许静默写出两种行宽
+            for (size_t i = 0; i < c.size(); ++i) { if (i) out += ","; out += c[i]; }
+            out += "\r\n";
+        }
+        pos = e + 1;
+    }
+    if (WriteAll(p, out)) once = true;
+}
+
 // 采样缓冲（文件级静态：ExpSample 攒、ExpSampleFlush 落，两者共用同一份）
 static std::string s_sampPend;
 static int         s_sampN = 0;
@@ -415,9 +456,10 @@ static long long   s_sampAt = 0;
 void ExpSampleFlush(void)
 {
     if (!s_ready || s_sampN == 0) return;
+    SamplesSchema();
     wchar_t p[520]; P(p, 520, L"data\\samples.csv");
     if (!Exists(p)) {
-        std::string h = "t,avail,standby,free,hardfault,commit,cpu,queue\r\n";
+        std::string h = std::string(SAMP_HEADER) + "\r\n";
         WriteAll(p, h);
     }
     // 16 MB 上限：到这里已经能覆盖 50 小时以上；满了就不再长，导出会把明细取走
@@ -428,14 +470,15 @@ void ExpSampleFlush(void)
 }
 
 void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
-               int commitMB, int cpuPct, int queue)
+               int commitMB, int cpuPct, int queue, const char* scen)
 {
     if (!s_ready) return;
     // 攒批：10 s 一档、攒满 6 档（≈1 分钟）或超过 60 秒才开关一次文件。
     // 代价：进程被硬杀时最多丢 60 秒；动作账的前窗只要 6 档，召回不受影响。
-    char line[120];
-    _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%d,%d,%d,%d,%d,%d,%d\r\n",
-                Now(), availMB, standbyMB, freeMB, hardfault, commitMB, cpuPct, queue);
+    char line[160];
+    _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%d,%d,%d,%d,%d,%d,%d,%s\r\n",
+                Now(), availMB, standbyMB, freeMB, hardfault, commitMB, cpuPct, queue,
+                (scen && scen[0]) ? scen : "-");
     if (s_sampN == 0) s_sampAt = Now();
     s_sampPend += line;
     ++s_sampN;
@@ -1327,7 +1370,7 @@ int ExpExport(wchar_t* outDir, int cap)
         P(from, 520, L"data\\samples.csv");
         _snwprintf_s(to, 520, _TRUNCATE, L"%s\\samples.csv", dir);
         std::string s;
-        if (!ReadAll(from, &s)) s = "t,avail,standby,free,hardfault,commit,cpu,queue\r\n";
+        if (!ReadAll(from, &s)) s = std::string(SAMP_HEADER) + "\r\n";
         WriteAll(to, s);
         P(from, 520, L"data\\ledger.csv");
         _snwprintf_s(to, 520, _TRUNCATE, L"%s\\actions.csv", dir);
@@ -1541,9 +1584,11 @@ static int ExpActSweepStaleImpl(int minAge)
         int d = -1;
         if (fz0 >= 0 && fz1 >= 0) d = fz1 - fz0;
         else if (a0 > 0 && a1 > 0) d = a1 - a0;
-        int ok = (d >= 100) ? 1 : 0, mb = ok ? d : 0;
+        int hf0 = (c.size() >= 19) ? atoi(c[17].c_str()) : -1;
+        int hf1 = (c.size() >= 19) ? atoi(c[18].c_str()) : -1;
+        int ok = (d >= 100 && hf0 >= 0 && hf1 >= 0 && hf1 < hf0) ? 1 : 0;
         ActSetInt(&c, 11, ok);
-        ActSetInt(&c, 12, mb);
+        ActSetInt(&c, 12, d);
         lines[i] = ActRowOf(c);
         ++fixed;
     }
@@ -1634,6 +1679,12 @@ static void ExpActFinalizeImpl(void)
         }
         int hfB = ActHfAvg(smp.data(), sn, t0 - 60, t0, NULL);
         int hfA = ActHfAvg(smp.data(), sn, t0 + 15, t0 + 75, NULL);
+        if (atoi(c[11].c_str()) < 0)
+        {
+            int mb = atoi(c[12].c_str());
+            int ok = (mb >= 100 && hfB >= 0 && hfA >= 0 && hfA < hfB) ? 1 : 0;
+            ActSetInt(&c, 11, ok);              // FZ 达标但停顿没变差，仍然不算成功
+        }
 
         ActSetInt(&c, 1, (int)(t0 + 75));
         ActSetInt(&c, 6, avail1);

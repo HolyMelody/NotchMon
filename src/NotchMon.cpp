@@ -160,6 +160,31 @@ static bool CpuPressed(void)
     }
     return false;
 }
+
+static void UiLog(const char* fmt, ...);
+static int g_blitSkip = 0;
+static DWORD g_blitSkipLog = 0;
+static bool BlitSkip(void)
+{
+    if (!CpuPressed()) return false;
+    if (g_blitSkip++ == 0)
+    {
+        DWORD now = GetTickCount();
+        if (!g_blitSkipLog || now - g_blitSkipLog > 30000)
+        {
+            g_blitSkipLog = now;
+            UiLog("blit skipped under pressure (ema %.0f inst %.1f)\n", g_cpuEma,
+                  (double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0);
+        }
+    }
+    return true;
+}
+static void BlitResume(void)
+{
+    if (!g_blitSkip) return;
+    UiLog("blit resumed after %d skipped frames\n", g_blitSkip);
+    g_blitSkip = 0;
+}
 static double g_temp = 0, g_freq = 0;
 // 温度的"最近一分钟区间"：MSR 只有 1℃ 粒度，空载时 46/47 来回跳，只显示一个数会像是假的。
 // 采样在心跳那一拍推进（每秒一次），面板据此画 46–47℃ 或单值。
@@ -259,6 +284,8 @@ static bool     g_optHasState = false;      // 投递前这个文件是否存在
 // 消息就被 Windows 判"没有响应"。这不是某一次调用的毛病，是"界面线程承担落盘"这个结构。
 // 所以 5.10.3 把落盘整类搬走：界面只读内存缓存，与文件有关的一切由 IoThread 按拍做。
 #define WM_NM_CARDIO (WM_APP + 2)       // 落盘线程读到新的结果卡 → 叫界面去解析与弹卡
+#define WM_NM_DEEPDONE (WM_APP + 3)     // 深度扫描后台投递结束 → 界面接管进程句柄/任务状态
+#define WM_NM_LABHINT (WM_APP + 4)      // 实验台窗口期满 → 界面统一发托盘提示
 
 struct NmProgInfo
 {
@@ -281,6 +308,24 @@ static NmProgInfo g_progInfo;               // 进度缓存：落盘线程每拍
 static char  g_resBuf[20480];               // 结果卡原文：落盘线程读文件，界面解析
 static DWORD g_resLen = 0;
 static int   g_runEst = 170;                // 整轮时长估计（落盘线程 60 s 刷一次）
+struct OptFileStamps
+{
+    bool res, state, prog;
+    FILETIME resAt, stateAt, progAt;
+};
+static OptFileStamps g_optFiles;
+static void OptFilesGet(OptFileStamps* out)
+{
+    EnterCriticalSection(IoCs()); *out = g_optFiles; LeaveCriticalSection(IoCs());
+}
+
+static volatile LONG g_ioNeedDeep = 0, g_ioDeepDirect = 0, g_deepPending = 0;
+static HANDLE g_thIo = NULL, g_evIo = NULL;
+static HANDLE g_deepProc = NULL;            // IoThread → WM_NM_DEEPDONE → g_proc，跨线程只交接一次
+static bool g_deepViaTask = false;
+static DWORD g_deepTaskAt = 0;
+static int g_deepStatus = 0;                // 0=拒绝/失败 1=任务已投递 2=脚本直跑
+static wchar_t g_deepMsg[160] = L"";
 
 static volatile LONG g_ioNeedKill = 0;      // 复位计划任务（原来界面线程起 schtasks 并等 1.5 s）
 static volatile LONG g_ioNeedAck  = 0;      // 给脚本写"卡片已画出来"回执
@@ -341,6 +386,7 @@ static void IoAccQueue(int d, int cut, int ok, const wchar_t* how)
 }
 
 static void   OptBaseSnap(void);            // 定义在账本快照之后（那里才拿得到 g_led）
+static int    OptFzNow(void);               // 同一份新鲜度判据，FZ 无效时才回退可用差
 static int    StandbyLowMB(void);           // 同上：低优先级待机 MB（压力闸门用）
 
 // 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算。
@@ -1184,6 +1230,8 @@ static void DrawFrame(void)
 
 static void PushLayer(void)
 {
+    if (BlitSkip()) return;       // 刘海与结果卡同一道闸：压力下保留上一帧，恢复后 1 Hz 补齐
+    BlitResume();
     POINT pt = { g_posX, 0 };
     SIZE  sz = { g_w, g_h };
     POINT src = { 0, 0 };
@@ -1229,12 +1277,14 @@ static void Refresh(void)
         SetTimer(g_note, 2, 25, NULL);           // 只在动画期间开 25ms 定时器
     }
 
+    if (CpuPressed()) { (void)BlitSkip(); return; }  // 压力拍不画、不推；下一拍按最新缓存补
     DrawFrame();
     PushLayer();
 }
 
 static void AnimStep(void)
 {
+    if (CpuPressed()) return;      // 不为旧帧动画占 CPU；压力落下后按同一时间轴补帧
     if (!g_animating) { KillTimer(g_note, 2); return; }
 
     DWORD el = GetTickCount() - g_animStart;
@@ -1252,6 +1302,7 @@ static void AnimStep(void)
 // 悬停淡入 / 触发亮边 / 运行中扫光 / 结束对勾的推进（20ms 一帧，只在需要时开着）
 static void AnimHover(void)
 {
+    if (CpuPressed()) return;      // 扫光不是必须帧：压力下不画、不推，定时器保留到恢复
     bool dirty = false;
     DWORD now = GetTickCount();
     double target = ((g_hoverIn || g_forceHover) && !g_runState) ? 1.0 : 0.0;
@@ -1291,8 +1342,9 @@ static void AnimHover(void)
 
 static void StartVisual(void) { SetTimer(g_note, 3, 20, NULL); }
 
-// ---------------- 全屏检测（前台全屏就自动藏起来） ----------------
-static bool IsFullscreenForeground(void)
+// ---------------- 全屏检测（采样线程现采，界面只读发布值） ----------------
+static volatile LONG g_fullscreenOn = 0;
+static bool FullscreenProbe(void)
 {
     HWND fg = GetForegroundWindow();
     if (!fg || fg == g_note || fg == g_msg) return false;
@@ -1327,6 +1379,10 @@ static bool IsFullscreenForeground(void)
     if (style & WS_CAPTION) return false;
     return true;
 }
+static bool IsFullscreenForeground(void)
+{
+    return InterlockedCompareExchange(&g_fullscreenOn, 0, 0) != 0;
+}
 
 static void TbShow(void);      // 定义在文件后半段，这里先声明（切换形态要用）
 static void TbHide(void);
@@ -1336,7 +1392,7 @@ static void TbHide(void);
 // 谁都不看 g_showMode —— 任务栏形态下刘海条会被 auto show 反复拉出来（v5.7.8 修的就是这个）。
 static void NoteApply(void)
 {
-    if (!g_note) return;
+    if (!g_note || CpuPressed()) return;  // 外壳窗口管理也让到压力之后；下一拍按同一状态补齐
     bool want = (g_showMode == 0) && g_visible && !g_autoHidden;
     bool shown = IsWindowVisible(g_note) ? true : false;
     if (want)
@@ -1639,20 +1695,20 @@ static bool FileStampOf(const wchar_t* p, FILETIME* out)
 // 中途只写进度文件，所以这个信号不会提前触发。
 static bool OptResultFresh(void)
 {
-    FILETIME now; ZeroMemory(&now, sizeof(now));
-    if (!FileStampOf(P_RESULT, &now)) return false;
+    OptFileStamps fs; OptFilesGet(&fs);
+    if (!fs.res) return false;
     if (!g_optHasStamp) return true;                     // 起跑前没有 → 现在有，就是这一轮写的
-    return CompareFileTime(&now, &g_optResStamp) > 0;
+    return CompareFileTime(&fs.resAt, &g_optResStamp) > 0;
 }
 
 // state 文件被重写 = 脚本真的进门了（脚本第一件事就是写它）。这是"投递成功"之外的独立证据：
 // 任务里卡着旧实例时 schtasks /run 照样回 0，只有这个信号能区分"跑起来了"和"根本没跑"。
 static bool OptStateFresh(void)
 {
-    FILETIME now; ZeroMemory(&now, sizeof(now));
-    if (!FileStampOf(P_STATE, &now)) return false;
+    OptFileStamps fs; OptFilesGet(&fs);
+    if (!fs.state) return false;
     if (!g_optHasState) return true;
-    return CompareFileTime(&now, &g_optStateStamp) > 0;
+    return CompareFileTime(&fs.stateAt, &g_optStateStamp) > 0;
 }
 
 // ---------------- 运行时安全闸：代码行里不许出现停/重启系统服务的语句 ----------------
@@ -1757,63 +1813,50 @@ static bool ScriptGateOK(void)
     return true;
 }
 
-// 深度扫描：真的拉起脚本去逐个审进程。慢，但会关掉闲进程。
-static void DoOptimizeDeep(void)
+static void DeepFinishIo(int status, const wchar_t* msg)
+{
+    g_deepStatus = status;
+    wcsncpy_s(g_deepMsg, 160, msg ? msg : L"", _TRUNCATE);
+    if (g_note) PostMessageW(g_note, WM_NM_DEEPDONE, 0, 0);
+    else
+    {
+        // --panel 调试口没有主消息窗：只交接状态，不在后台碰 GDI。
+        g_optViaTask = g_deepViaTask;
+        if (g_deepViaTask) g_optTaskAt = g_deepTaskAt;
+        if (g_deepProc) { g_proc = g_deepProc; g_deepProc = NULL; }
+        InterlockedExchange(&g_deepPending, 0);
+    }
+}
+
+static bool DeepQueue(int direct)
+{
+    if (!g_evIo || !g_thIo) return false;
+    InterlockedExchange(&g_ioDeepDirect, direct ? 1 : 0);
+    InterlockedExchange(&g_ioNeedDeep, 1);
+    SetEvent(g_evIo);
+    return true;
+}
+
+// IoThread 独占：所有脚本读取、进程创建与等待都只允许落在这条后台路径。
+static void DeepStartIo(void)
 {
     const wchar_t* kScript = P_OPT_PS1;
-
-    // 压力闸（5.10.4）：这一条路是界面线程直接 CreateProcess（schtasks /run 加 1.5 秒等待），
-    // 还要先读两个脚本过安全闸。整机已经算满的时候按下去，等于拿界面线程去换一次更长的停顿。
-    // 而且深度扫描会关闲进程，本来就该在压力之外做：忙的时候拒绝比硬上更符合这套工具的目的。
-    if (CpuPressed())
-    {
-        UiLog("deep scan refused: cpu=ema %.0f inst %.1f busy\n", g_cpuEma,
-              (double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0);
-        PanToast(L"机器正忙（CPU≥85%），深度扫描只会更慢；等压力落下去再点");
-        return;
-    }
+    bool directOnly = InterlockedExchange(&g_ioDeepDirect, 0) != 0;
+    g_deepViaTask = false;
 
     if (GetFileAttributesW(kScript) == INVALID_FILE_ATTRIBUTES)
     {
         UiLog("optimize missing script\n");
-        wchar_t mb[600];
-        swprintf_s(mb, 600, L"找不到 %s，\n优化脚本还没放到这个目录。", kScript);
-        MessageBoxW(g_msg, mb, L"NotchMon", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        DeepFinishIo(0, L"找不到 Optimize.ps1，优化脚本还没放到这个目录");
         return;
     }
 
     if (!ScriptGateOK())
     {
-        PanToast(L"脚本里出现停/重启系统服务的语句，已拒绝运行");
+        DeepFinishIo(0, L"脚本里出现停/重启系统服务的语句，已拒绝运行");
         return;
     }
-
-    // 先把动画点亮再拉起脚本：脚本可能几十秒才出汇总框，双击后必须先有反馈
-    g_runStart = GetTickCount();
-    if (!g_runStart) g_runStart = 1;
-    g_runState = 1;
-    g_runPhase = 0;
-    g_doneStart = 0;
-    StartVisual();
-
-    if (g_proc || g_optViaTask)                  // 上一轮还在跑：动画照给，脚本不叠第二次
-    {
-        UiLog("optimize already running\n");
-        PanToast(L"上一轮还在跑，等它结束");
-        CardShowRun();                           // 上一轮还没收尾，把进度牌重新亮出来
-        return;
-    }
-
-    DWORD now2 = GetTickCount();
-    if (g_lastDeep && now2 - g_lastDeep < 60000)   // 一分钟内重复按：只重放动画，不再跑脚本
-    {
-        UiLog("deep cool 60s\n");
-        PanToast(L"刚跑过一轮，60 秒后再深度扫描");
-        return;
-    }
-    g_lastDeep = now2 ? now2 : 1;
-    PanToast(L"深度扫描已启动（会关闲进程）");
-    CardShowRun();                               // 立刻给反馈：卡片先当秒表，结果出来再换内容
+    if (directOnly) { StartScriptDirect(kScript); return; }
 
     // 1) 优先走最高权限计划任务：任务以 Highest 运行，脚本里的管理员动作（关别的用户的闲进程、
     //    清系统待机列表）才有权限，全程不弹 UAC。任务没装时 schtasks 返回非 0，落到下面的直跑路径。
@@ -1852,9 +1895,10 @@ static void DoOptimizeDeep(void)
                 ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());
                 g_optHasStamp = FileStampOf(P_RESULT, &g_optResStamp);
                 if (!g_optHasStamp) ZeroMemory(&g_optResStamp, sizeof(g_optResStamp));
-                g_optViaTask = true;
-                g_optTaskAt = GetTickCount();
-                if (!g_optTaskAt) g_optTaskAt = 1;
+                g_deepViaTask = true;
+                g_deepTaskAt = GetTickCount();
+                if (!g_deepTaskAt) g_deepTaskAt = 1;
+                DeepFinishIo(1, L"深度扫描已投递计划任务");
                 return;
             }
             UiLog("optimize task missing rc=%lu, fallback\n", (unsigned long)rc);
@@ -1873,7 +1917,7 @@ static bool StartScriptDirect(const wchar_t* kScript)
     // 任务路径失效时的回退也会走到这里，所以闸门在这里再守一道（同样的判据，不多一套）
     if (!ScriptGateOK())
     {
-        PanToast(L"脚本里出现停/重启系统服务的语句，已拒绝运行");
+        DeepFinishIo(0, L"脚本里出现停/重启系统服务的语句，已拒绝运行");
         return false;
     }
     wchar_t cmd[600];
@@ -1890,20 +1934,78 @@ static bool StartScriptDirect(const wchar_t* kScript)
     if (!ok)
     {
         DWORD err = GetLastError();
-        wchar_t msg[220];
-        wsprintfW(msg, L"启动优化脚本失败（CreateProcess 错误 %lu）。", err);
-        MessageBoxW(g_msg, msg, L"NotchMon", MB_OK | MB_ICONERROR | MB_TOPMOST);
+        wchar_t msg[160];
+        swprintf_s(msg, 160, L"启动优化脚本失败（CreateProcess 错误 %lu）", err);
+        DeepFinishIo(0, msg);
         UiLog("optimize exec failed err=%lu\n", err);
         return false;
     }
 
     CloseHandle(pi.hThread);
-    g_proc = pi.hProcess;
+    g_deepProc = pi.hProcess;
     g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
     OptBaseSnap();                             // 再记一份（待机+零页），见 OptBaseSnap 的实现
     ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());   // 动作账：先落一行，后段等窗口跑满再回填
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
+    DeepFinishIo(2, L"深度扫描已改走脚本直跑");
     return true;
+}
+
+// 界面只接受请求并立刻反馈；真正的文件与进程工作全部在 DeepStartIo。
+static void DoOptimizeDeep(void)
+{
+    if (CpuPressed())
+    {
+        UiLog("deep refused: pressure ema=%.0f inst=%.1f\n", g_cpuEma,
+              (double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0);
+        wcsncpy_s(g_optNote, 96, L"机器正忙（CPU≥85%），等压力落下再深度扫描", _TRUNCATE);
+        g_optNoteAt = GetTickCount();
+        PanToast(g_optNote);
+        return;
+    }
+    if (InterlockedCompareExchange(&g_deepPending, 0, 0) || g_proc || g_optViaTask)
+    {
+        UiLog("deep refused: already running\n");
+        wcsncpy_s(g_optNote, 96, L"上一轮深度扫描还在跑，等它结束", _TRUNCATE);
+        g_optNoteAt = GetTickCount();
+        PanToast(g_optNote);
+        CardShowRun();
+        return;
+    }
+    DWORD now = GetTickCount();
+    if (g_lastDeep && now - g_lastDeep < 60000)
+    {
+        UiLog("deep refused: cooldown 60 s\n");
+        wcsncpy_s(g_optNote, 96, L"刚跑过一轮，60 秒后再深度扫描", _TRUNCATE);
+        g_optNoteAt = GetTickCount();
+        PanToast(g_optNote);
+        return;
+    }
+    if (!g_evIo || !g_thIo)
+    {
+        UiLog("deep refused: io thread unavailable\n");
+        wcsncpy_s(g_optNote, 96, L"后台落盘线程不可用，已拒绝启动", _TRUNCATE);
+        g_optNoteAt = GetTickCount();
+        PanToast(g_optNote);
+        return;
+    }
+
+    g_lastDeep = now ? now : 1;
+    InterlockedExchange(&g_deepPending, 1);
+    g_runStart = now ? now : 1;
+    g_runState = 1; g_runPhase = 0; g_doneStart = 0;
+    StartVisual();
+    CardShowRun();
+    PanToast(L"深度扫描已排队（先查脚本安全闸，会关闲进程）");
+    UiLog("deep queued\n");
+    if (!DeepQueue(0))
+    {
+        InterlockedExchange(&g_deepPending, 0);
+        UiLog("deep queue failed: event or thread missing\n");
+        wcsncpy_s(g_optNote, 96, L"后台任务投递失败，未启动", _TRUNCATE);
+        g_optNoteAt = GetTickCount();
+        PanToast(g_optNote);
+    }
 }
 
 static void PolOpen(void);
@@ -1945,11 +2047,6 @@ static void ShowTrayMenu(void)
     case ID_M_SHOW: ToggleVisible(); break;
     case ID_M_OPT:  DoOptimize();    break;
     case ID_M_DEEP:
-        // 深度扫描走旧脚本：先点亮动画，再拉计划任务/脚本
-        g_runStart = GetTickCount(); if (!g_runStart) g_runStart = 1;
-        g_runState = 1; g_runPhase = 0; g_doneStart = 0;
-        StartVisual();
-        CardShowRun();
         DoOptimizeDeep();
         break;
     case ID_M_POL:  PolOpen();       break;
@@ -2479,9 +2576,12 @@ static CardRow g_cRows[CARD_ROWS];
 static int     g_cRowsN = 0;
 static wchar_t g_cHead[80] = L"", g_cDelta[28] = L"", g_cSub[120] = L"";
 static wchar_t g_cMute[180] = L"", g_cTime[24] = L"";
+static wchar_t g_cCpu[120] = L"";
 static wchar_t g_cTitleL[32] = L"本次优化", g_cTitleR[48] = L"";
+static int ActLastCache(NmActionRow* out);
 static int     g_cDeltaKind = 0;
 static int     g_cardMode = 0;   // 0=结果卡 1=进行中 2=跑完但没拿到结果
+static bool    g_cardDirty = false; // 压力下整帧未画，结果卡也要在恢复后补一帧
 
 static HWND    g_card = NULL;
 static GfxFrame g_cdf;
@@ -2585,6 +2685,22 @@ static bool CardLoad(void)
 
         p = e;
         while (*p == L'\r' || *p == L'\n') p++;
+    }
+
+    g_cCpu[0] = 0;
+    NmActionRow ar;
+    if (g_runStartUnix > 0 && ActLastCache(&ar) &&
+        ar.t0 >= g_runStartUnix && ar.t0 <= g_runStartUnix + 300)
+    {
+        if (ar.t1 <= 0) wcscpy_s(g_cCpu, 120, L"CPU 75 秒窗待回填");
+        else if (ar.cpuB >= 0 && ar.cpuA >= 0)
+        {
+            if (ar.cpuPeak >= 0)
+                swprintf_s(g_cCpu, 120, L"CPU %d→%d%% · 峰 %d%%", ar.cpuB, ar.cpuA, ar.cpuPeak);
+            else
+                swprintf_s(g_cCpu, 120, L"CPU %d→%d%% · 峰 —", ar.cpuB, ar.cpuA);
+        }
+        else wcscpy_s(g_cCpu, 120, L"CPU 窗口内未采到");
     }
     return (g_cHead[0] != 0);
 }
@@ -2714,37 +2830,18 @@ static void FrameFinish(GfxFrame* f, int rad)
     }
 }
 
-static int g_blitSkip = 0;          // 压力下跳过推帧的次数（5.10.4）
-static DWORD g_blitSkipLog = 0;
-
 static void FrameBlit(HWND hw, GfxFrame* f, int x, int y)
 {
     if (!hw) return;
     // 压力闸（5.10.4）：UpdateLayeredWindow 不是本地拷贝，它要把像素交给 DWM 合成。
-    // 整机算满时这一步会等合成线程，实测同一张结果卡：平时 312 ms，满载那一刻 27390 ms
-    //（ui.log: slow cardrun … paint=312 / slow optimize … card=27390）。界面线程被这一句按住，
-    // Windows 就画“应用程序没有响应”。压力下只摆位置、不推像素：屏幕停在上一帧，
-    // 等压力落下去的那一拍自己补上（窗口都带 1 Hz 重绘定时器，不需要谁来催）。
-    if (CpuPressed())
+    // 整机算满时这一步会等合成线程，实测同一张结果卡：平时 312 ms，满载那一刻 27390 ms。
+    // 5.10.5 起刘海 PushLayer 也复用同一计数，不能再从旁路把合成调用送进界面线程。
+    if (BlitSkip())
     {
-        if (g_blitSkip++ == 0)
-        {
-            DWORD now = GetTickCount();
-            if (!g_blitSkipLog || now - g_blitSkipLog > 30000)
-            {
-                g_blitSkipLog = now;
-                UiLog("blit skipped under pressure (ema %.0f inst %.1f)\n", g_cpuEma,
-                      (double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0);
-            }
-        }
-        SetWindowPos(hw, NULL, x, y, f->tw, f->th, SWP_NOZORDER | SWP_NOACTIVATE);
+        // 5.10.5 复测：连“只摆位置”也可能等窗口管理器。压力下沿用上一矩形，恢复后一起补。
         return;
     }
-    if (g_blitSkip)
-    {
-        UiLog("blit resumed after %d skipped frames\n", g_blitSkip);
-        g_blitSkip = 0;
-    }
+    BlitResume();
     POINT pt = { x, y }, src = { 0, 0 };
     SIZE sz = { f->tw, f->th };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
@@ -2761,6 +2858,13 @@ static void FrameFree(GfxFrame* f)
 
 static void CardPaint(void)
 {
+    if (CpuPressed())
+    {
+        g_cardDirty = true;
+        (void)BlitSkip();
+        return;                       // 不只做“画完不推”：压力下连本地整帧绘制也不承担
+    }
+    DWORD cp0 = GetTickCount(), cpBegin = cp0, cpDraw = cp0, cpFinish = cp0, cpArea = cp0;
     CardFonts();
 
     int M = PX(CD_SHADOW);
@@ -2776,7 +2880,8 @@ static void CardPaint(void)
         muteH = (TextW(g_cdMeas, g_cMute) > (W - 2 * PX(CD_PAD))) ? PX(46) : PX(26);
     }
 
-    int bodyH = PX(CD_PAD) + PX(CD_TITLE_H) + PX(CD_HEAD_H) + (g_cSub[0] ? PX(CD_SUB_H) : 0) + PX(6);
+    int bodyH = PX(CD_PAD) + PX(CD_TITLE_H) + PX(CD_HEAD_H) + (g_cSub[0] ? PX(CD_SUB_H) : 0) +
+                (g_cCpu[0] ? PX(CD_SUB_H) : 0) + PX(6);
     if (gains > 0) bodyH += PX(CD_SEC_H) + gains * PX(CD_ROW_H) + PX(6);
     if (drops > 0) bodyH += PX(CD_SEC_H) + drops * PX(CD_ROW_H) + PX(6);
     if (muteH > 0) bodyH += muteH;
@@ -2786,6 +2891,7 @@ static void CardPaint(void)
 
     unsigned char* bits = FrameBegin(&g_cdf, W, H, M);
     if (!bits) return;
+    cpBegin = GetTickCount();
     int L = M, T = M, R = M + W, B = M + H;
     int rad = PX(18);
 
@@ -2838,6 +2944,12 @@ static void CardPaint(void)
     if (g_cSub[0])
     {
         CDText(g_cdf.dc, g_cfSmall, g_cSub, x0, y, W - 2 * PX(CD_PAD), PX(CD_SUB_H),
+               RGB(132, 142, 158), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += PX(CD_SUB_H);
+    }
+    if (g_cCpu[0])
+    {
+        CDText(g_cdf.dc, g_cfSmall, g_cCpu, x0, y, W - 2 * PX(CD_PAD), PX(CD_SUB_H),
                RGB(132, 142, 158), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         y += PX(CD_SUB_H);
     }
@@ -2938,14 +3050,25 @@ static void CardPaint(void)
                btn[i].primary ? COL_CPU : RGB(176, 186, 200), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
+    cpDraw = GetTickCount();
     FrameFinish(&g_cdf, rad);
+    cpFinish = GetTickCount();
 
     // 推到屏幕（右下角，避开任务栏）
     RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    cpArea = GetTickCount();
     int px0 = wa.right - TW - PX(18);
     int py0 = wa.bottom - TH - PX(18);
     if (px0 < wa.left) px0 = wa.left;
+    DWORD cpBlit = GetTickCount();
     FrameBlit(g_card, &g_cdf, px0, py0);
+    DWORD cpDone = GetTickCount();
+    g_cardDirty = CpuPressed();
+    if (cpDone - cp0 >= 300)
+        UiLog("slow cardpaint %lu ms（begin=%lu draw=%lu finish=%lu workarea=%lu blit=%lu pressed=%d）\n",
+              (unsigned long)(cpDone - cp0), (unsigned long)(cpBegin - cp0),
+              (unsigned long)(cpDraw - cpBegin), (unsigned long)(cpFinish - cpDraw),
+              (unsigned long)(cpArea - cpFinish), (unsigned long)(cpDone - cpBlit), (int)CpuPressed());
     UiLog("card paint: %dx%d at %d,%d\n", TW, TH, px0, py0);
 }
 
@@ -3102,6 +3225,7 @@ static void CardRunText(void)
     wcsncpy_s(g_cMute, 180, L"任务没结束前这张卡不会自己消失", _TRUNCATE);
     g_cDelta[0] = 0;
     g_cRowsN = 0;
+    g_cCpu[0] = 0;
     g_cDeltaKind = 1;
 }
 
@@ -3251,16 +3375,23 @@ static int OptFreeMB(void)
     return (int)(ms.ullAvailPhys / (1024 * 1024));
 }
 
+static volatile LONG g_elevatedOn = 0;
 static bool OptElevated(void)
 {
+    return InterlockedCompareExchange(&g_elevatedOn, 0, 0) != 0;
+}
+static void OptElevatedRefresh(void)
+{
     HANDLE tok = NULL;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
-    TOKEN_ELEVATION te; SecureZeroMemory(&te, sizeof(te));
-    DWORD got = 0;
     bool r = false;
-    if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &got)) r = (te.TokenIsElevated != 0);
-    CloseHandle(tok);
-    return r;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))
+    {
+        TOKEN_ELEVATION te; SecureZeroMemory(&te, sizeof(te));
+        DWORD got = 0;
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &got)) r = (te.TokenIsElevated != 0);
+        CloseHandle(tok);
+    }
+    InterlockedExchange(&g_elevatedOn, r ? 1 : 0);
 }
 
 static bool OptPriv(const wchar_t* nm)
@@ -3474,9 +3605,10 @@ static DWORD WINAPI OptFastThread(LPVOID)
     DWORD ms = GetTickCount() - t0;
 
     {
-        int d = f2 - f0;                          // 快车道 0.2 秒级，可用内存往往只涨几十 MB；噪声线照旧
-        int ok = (d >= 100 && denied <= 0) ? 1 : 0;
-        ExpActEnd(ok, (ok && d > 0) ? d : 0);
+        int fzNow = OptFzNow();
+        int d = (g_optBaseFz >= 0 && fzNow >= 0) ? (fzNow - g_optBaseFz) : (f2 - f0);
+        // mb 是动作结束瞬时 FZ 增量；ok 等 75 秒窗硬缺页回填后联合判定，不能在这里提前记成功。
+        ExpActEnd(denied > 0 ? 0 : -1, d);
         ExpActFinalize();
         g_optBaseMB = -1;
     }
@@ -3529,6 +3661,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (w == 9)
         {
             if (g_cardMode == 1) { CardRunText(); CardPaint(); return 0; }   // 进行中：每秒刷倒计时，永不自动收
+            if (g_cardDirty && !CpuPressed()) CardPaint();                  // 结果卡恢复后也补帧
             g_cdTicks++;
             if (g_cdTicks >= 45) { KillTimer(h, 9); ShowWindow(h, SW_HIDE); return 0; }   // 40 秒硬上限
             if (g_cdHover) return 0;                 // 鼠标压在上面就暂停倒计时
@@ -4180,8 +4313,18 @@ static MemLedger g_led = {};              // 全零初始化：每个字段都�
 // 起跑点（托盘 / 面板）都只是调用它，不直接摸 g_led。
 static void OptBaseSnap(void)
 {
+    if (!g_led.at || (DWORD)(GetTickCount() - g_led.at) >= 30000)
+    {
+        g_optBaseSb = -1;
+        g_optBaseFz = -1;
+        return;
+    }
     g_optBaseSb = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
     g_optBaseFz = (int)g_led.freeZeroMB;
+}
+static int OptFzNow(void)
+{
+    return (g_led.at && (DWORD)(GetTickCount() - g_led.at) < 30000) ? (int)g_led.freeZeroMB : -1;
 }
 // 低优先级待机能被清掉多少（MB）。PDH 还没采到细项时退回"可用 - 空闲"粗估，
 // 至少别在明显没料的时候去发一次同步内核调用。
@@ -4196,6 +4339,7 @@ static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
 static PDH_HCOUNTER g_hCpuQ = NULL;        // \System\Processor Queue Length：agent 模式判“机器在压着”用
 static PDH_HCOUNTER g_hDpc = NULL;         // \Processor(_Total)\% DPC Time：面板状态带第 7 格
+static volatile LONG g_dpc10Cache = 0, g_queueCache = 0;  // LedgerRefresh 唯一现采，其他线程只读
 static bool g_pdhOk = false, g_pdhInited = false;
 static DWORD g_pdhPrevAt = 0;             // 上一次 PDH 采样的时刻，用来判断速率值是否可信
 static bool g_guardOn = true;
@@ -4445,61 +4589,20 @@ static int PanelSetRule(int idx, int on)
 // 没装就直跑脚本并带 -NoElevate（需要管理员的步骤只记一笔跳过）。进度不编，脚本自己写 optimize_progress.txt。
 static bool OptBusyByProgress(void)
 {
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(PROGRESS_TXT, GetFileExInfoStandard, &fa)) return false;
+    OptFileStamps fs; OptFilesGet(&fs);
+    if (!fs.prog) return false;
     FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
     ULARGE_INTEGER a, b;
-    a.LowPart = fa.ftLastWriteTime.dwLowDateTime; a.HighPart = fa.ftLastWriteTime.dwHighDateTime;
-    b.LowPart = nowFt.dwLowDateTime;              b.HighPart = nowFt.dwHighDateTime;
-    // 脚本一轮的预算是 300 s（见 Optimize.ps1 的 BudgetSec），收尾时会删掉进度文件；
-    // 因此「文件在且没超过预算」就等于这一轮还在跑，不按「多久没更新」判——静观 90 s 只写一次。
-    return (b.QuadPart - a.QuadPart) / 10000000ULL < 330;
+    a.LowPart = fs.progAt.dwLowDateTime; a.HighPart = fs.progAt.dwHighDateTime;
+    b.LowPart = nowFt.dwLowDateTime;     b.HighPart = nowFt.dwHighDateTime;
+    // 文件在且没超过预算就算在跑；时间戳由 IoThread 现采，界面不再 stat。
+    return b.QuadPart >= a.QuadPart && (b.QuadPart - a.QuadPart) / 10000000ULL < 330;
 }
 
 static int PanelOptRun(void)
 {
-    if (g_proc || OptBusyByProgress()) return 0;            // 上一轮还在跑：不叠第二次
-    STARTUPINFOW si; ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
-
-    wchar_t tcmd[160];
-    wsprintfW(tcmd, L"schtasks.exe /run /tn NotchMonOptimize");
-    if (CreateProcessW(NULL, tcmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_root, &si, &pi))
-    {
-        WaitForSingleObject(pi.hProcess, 1500);   // 面板上点的那条也跑在界面线程，不等 5 秒
-        DWORD rc = 1;
-        GetExitCodeProcess(pi.hProcess, &rc);
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-        if (rc == 0)
-        {
-            GuardLog(L"动作 | 一键优化（面板点击，已投递计划任务 NotchMonOptimize）");
-            return 1;
-        }
-        GuardLog(L"动作 | 计划任务不存在 rc=%lu，改直跑脚本", (unsigned long)rc);
-    }
-
-    wchar_t ps1[520];
-    swprintf_s(ps1, 520, L"%s\\Optimize.ps1", g_root);
-    if (GetFileAttributesW(ps1) == INVALID_FILE_ATTRIBUTES)
-    {
-        GuardLog(L"动作 | 一键优化失败：找不到 Optimize.ps1");
-        return 0;
-    }
-    wchar_t cmd[700];
-    swprintf_s(cmd, 700, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe -NoElevate", ps1);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, g_root, &si, &pi))
-    {
-        GuardLog(L"动作 | 一键优化失败：起不来 powershell");
-        return 0;
-    }
-    CloseHandle(pi.hThread);
-    g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
-    g_optBaseMB = AvailPhysMB();                            // 记账基线（同上）
-    OptBaseSnap();
-    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());   // 动作账（面板直跑这条路）
-    GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
-    return 1;
+    DoOptimizeDeep();
+    return (InterlockedCompareExchange(&g_deepPending, 0, 0) || g_proc || g_optViaTask) ? 1 : 0;
 }
 
 // 面板「一键优化」= 快车道（和托盘菜单同一条路径）：点完立刻出卡，不再投递 2 分钟的计划任务。
@@ -4553,10 +4656,7 @@ static DWORD g_agentHintAt = 0;     // 上次气泡时刻；1 小时最多一次
 
 static int AgentQueue(void)
 {
-    PdhInit();
-    if (!g_pdhQ || !g_hCpuQ) return 0;
-    if (PdhCollectQueryData(g_pdhQ) != ERROR_SUCCESS) return 0;
-    return (int)PdhLL(g_hCpuQ);
+    return (int)InterlockedCompareExchange(&g_queueCache, 0, 0);
 }
 
 // ================= 情境识别（5.9.9） =================
@@ -4569,7 +4669,9 @@ static const wchar_t* kScenName[SC_N] = { L"静置", L"办公", L"重载" };
 static const char*    kScenTag[SC_N]  = { "idle", "office", "heavy" };
 
 static int  g_scen = SC_IDLE;
+static volatile LONG g_scenPub = SC_IDLE;   // 后台评估，面板与 samples 只读，不再为显示现采前台进程
 static DWORD g_scenAt = 0;
+static int ScenView(void) { return (int)InterlockedCompareExchange(&g_scenPub, 0, 0); }
 
 // 前台是不是"文档类"：Word/Excel/PPT/WPS/PDF/编辑器。只认 exe 名，不猜窗口标题。
 static bool FgIsOfficeApp(void)
@@ -4609,28 +4711,31 @@ static int ScenNow(void)
     if (cores < 1) cores = 1;
     if (cores > 64) cores = 64;
 
-    // 迟滞：进「重载」要连中 3 拍（CPU>70 或 队列>3×核）；出「重载」要 CPU<60 且队列≤2×核。
-    // 没这一层，编译/杀毒那几分钟里情境会两秒翻一次、阈值跟着抖，比不分档更糟。
-    static int s_heavyHits = 0;
+    // 进、出都确认 3 拍：59/60% 的单拍穿越不再直接换一整套参数。
+    static int s_heavyHits = 0, s_calmHits = 0;
     bool heavyRaw = (g_cpuEma > 70.0 || q > cores * 3);
+    bool calmRaw = (g_cpuEma < 60.0 && q <= cores * 2);
     if (heavyRaw) { if (s_heavyHits < 3) ++s_heavyHits; }
     else s_heavyHits = 0;
+    if (calmRaw) { if (s_calmHits < 3) ++s_calmHits; }
+    else s_calmHits = 0;
 
     int s;
     if (g_scen == SC_HEAVY)
-        s = (g_cpuEma < 60.0 && q <= cores * 2) ? (FgIsOfficeApp() ? SC_OFFICE : SC_IDLE) : SC_HEAVY;
+        s = (s_calmHits >= 3) ? (FgIsOfficeApp() ? SC_OFFICE : SC_IDLE) : SC_HEAVY;
     else if (s_heavyHits >= 3) s = SC_HEAVY;
     else if (FgIsOfficeApp())  s = SC_OFFICE;
     else                       s = SC_IDLE;
 
     if (s != g_scen)
     {
-        GuardLog(L"情境 | %ls → %ls（CPU %.0f%% · 队列 %d · 阈值×%.2f/冷却×%.2f）",
+        GuardLog(L"情境 | %ls → %ls（CPU %.1f%% · 队列 %d · 阈值×%.2f/冷却×%.2f）",
                  kScenName[g_scen], kScenName[s], g_cpuEma, q,
                  (s == SC_OFFICE) ? 1.15 : (s == SC_HEAVY ? 0.80 : 1.00),
                  (s == SC_OFFICE) ? 0.80 : (s == SC_HEAVY ? 1.50 : 1.00));
     }
     g_scen = s;
+    InterlockedExchange(&g_scenPub, s);
     g_scenAt = now ? now : 1;
     return s;
 }
@@ -4641,14 +4746,14 @@ static int ScenNow(void)
 static unsigned long long ScenAvailLow(void)
 {
     static const double k[SC_N] = { 1.00, 1.15, 0.80 };
-    double v = (double)g_cfgAvailMB * k[ScenNow()];
+    double v = (double)g_cfgAvailMB * k[ScenView()];
     return (unsigned long long)(v + 0.5);
 }
 
 static unsigned long long ScenStandbyMin(void)
 {
     static const double k[SC_N] = { 1.00, 1.00, 0.80 };
-    double v = (double)g_cfgStandbyMB * k[ScenNow()];
+    double v = (double)g_cfgStandbyMB * k[ScenView()];
     return (unsigned long long)(v + 0.5);
 }
 
@@ -4659,15 +4764,16 @@ static DWORD ScenCooldown(bool danger)
     double v;
     if (danger)
     {
-        v = (double)g_cfgCooldownDanger * kDanger[ScenNow()];
+        v = (double)g_cfgCooldownDanger * kDanger[ScenView()];
         return (DWORD)v;
     }
-    v = (double)g_cfgCooldown * kNormal[ScenNow()];
+    v = (double)g_cfgCooldown * kNormal[ScenView()];
     return (DWORD)v;
 }
 
 const char* ScenTag(void) { ScenNow(); return kScenTag[g_scen]; }
-const wchar_t* ScenNameW(void) { ScenNow(); return kScenName[g_scen]; }
+static const char* ScenTagCached(void) { return kScenTag[ScenView()]; }
+const wchar_t* ScenNameW(void) { return kScenName[ScenView()]; }
 
 // ---- futile：清完没让硬缺页降下来，这个情境就别越清越勤（纲领 §8 M2）----
 // 每一档情境单独计数，连续 3 次"未降"就把该情境的硬缺页入场门槛抬 5%，
@@ -4814,6 +4920,11 @@ static void LedgerRefresh(void)
         g_led.standbyNormalMB   = PdhLL(g_hStbN)   / (1024ull * 1024);
         g_led.standbyReserveMB  = PdhLL(g_hStbR)   / (1024ull * 1024);
         g_led.freeZeroMB        = PdhLL(g_hFreeZ)  / (1024ull * 1024);
+        double dpc = PdhD(g_hDpc);
+        if (dpc < 0.0) dpc = 0.0;
+        if (dpc > 100.0) dpc = 100.0;
+        InterlockedExchange(&g_dpc10Cache, (LONG)(dpc * 10.0));
+        InterlockedExchange(&g_queueCache, (LONG)PdhLL(g_hCpuQ));
         // 速率型计数器只有两次采样之间的差才有意义：间隔不到 2 秒（含首拍）一律当“未知”，
         // 否则会拿一个瞬时垃圾值当硬缺页率（实测首拍报过 217473/s，物理上不可能）。
         if (g_pdhPrevAt && pcNow - g_pdhPrevAt >= 2000)
@@ -4934,7 +5045,8 @@ static void GuardStep(void)
 
     // 扳机不再是“空闲页少”：Windows 拿待机列表当缓存，空闲+零页常年个位数（实测 2 M 时硬缺页才 191/s）。
     // 真卡的状态是“可用内存掉下去 + 硬缺页持续高”，两个条件同时成立并连着 3 拍才动手。
-    // 阈值按当前情境取：三档倍率写在 ScenAvailLow/ScenStandbyMin/ScenCooldown 里，单一口径。
+    // 阈值按当前情境取：后台守护是唯一周期评估者，面板与采样只读发布值。
+    (void)ScenNow();
     unsigned long long availLow = ScenAvailLow();
     if (g_led.availMB >= availLow)      { g_thrashHits = 0; return; }
     // 第 2 行关掉 = 只按"可用掉下去"算，不再要求硬缺页也高（默认开着，两边都成立才动手）
@@ -5201,18 +5313,13 @@ static void HwPoll(void);
 
 static int PanelDpc10(void)
 {
-    PdhInit();
-    if (!g_pdhQ || !g_hDpc) return 0;
-    if (PdhCollectQueryData(g_pdhQ) != ERROR_SUCCESS) return 0;
-    double v = PdhD(g_hDpc);
-    if (v < 0.0) v = 0.0;
-    if (v > 100.0) v = 100.0;
-    return (int)(v * 10.0);
+    return (int)InterlockedCompareExchange(&g_dpc10Cache, 0, 0);
 }
 
 // —— P2c：窗口控制与设置项的落点。设置只有三项，改动即时生效并落盘，不另开配置窗 ——
 // 开关值一律回读真实状态：注册表写了没写、条子是否真在屏上，都由这里回给面板画。
-static bool AutoStartGet(void)
+static volatile LONG g_autoStartOn = 0;
+static void AutoStartRefresh(void)
 {
     HKEY k = NULL; bool on = false;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
@@ -5224,7 +5331,11 @@ static bool AutoStartGet(void)
              && (ty == REG_SZ || ty == REG_EXPAND_SZ) && v[0];
         RegCloseKey(k);
     }
-    return on;
+    InterlockedExchange(&g_autoStartOn, on ? 1 : 0);
+}
+static bool AutoStartGet(void)
+{
+    return InterlockedCompareExchange(&g_autoStartOn, 0, 0) != 0;
 }
 
 static bool AutoStartSet(bool on)
@@ -5236,14 +5347,34 @@ static bool AutoStartSet(bool on)
     if (on)
     {
         wchar_t cmd[620];
-        swprintf_s(cmd, L"\"%ls\\NotchMon.exe\" --tray", g_root);
+        swprintf_s(cmd, L"\"%ls\\NotchMon.exe\"", g_root);   // --tray 从未被解析，是死参数；自启一律靠 NotchMonUI 计划任务
         ok = RegSetValueExW(k, L"NotchMon", 0, REG_SZ, (const BYTE*)cmd,
                             (DWORD)((wcslen(cmd) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
     }
     else ok = RegDeleteValueW(k, L"NotchMon") == ERROR_SUCCESS
               || GetLastError() == ERROR_FILE_NOT_FOUND;
     RegCloseKey(k);
+    if (ok) InterlockedExchange(&g_autoStartOn, on ? 1 : 0);
     return ok;
+}
+
+// 本机实测 FindWindow(类名) 返回 0（AGENTS 坑位），找自家窗口一律 EnumWindows + 类名。
+static HWND g_enumTarget = NULL;
+static BOOL CALLBACK EnumWndByClassProc(HWND h, LPARAM lp)
+{
+    wchar_t cls[64] = { 0 };
+    if (GetClassNameW(h, cls, 64) && !wcscmp(cls, (const wchar_t*)lp)) { g_enumTarget = h; return FALSE; }
+    return TRUE;
+}
+static void FlashOwnWindow(const wchar_t* cls)
+{
+    g_enumTarget = NULL;
+    EnumWindows(EnumWndByClassProc, (LPARAM)cls);
+    if (!g_enumTarget) return;
+    FLASHWINFO fi; ZeroMemory(&fi, sizeof(fi));
+    fi.cbSize = sizeof(fi); fi.hwnd = g_enumTarget;
+    fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG; fi.uCount = 3;
+    FlashWindowEx(&fi);
 }
 
 static int Panel2Close(void)
@@ -5288,12 +5419,24 @@ static long long g_labCurveT[96];
 static int       g_labCurveN = 0, g_labApplyIdx = -1;
 static wchar_t   g_labMsg[200] = L"";
 static int       g_labMsgKind = 0;
+static wchar_t   g_labHint[240] = L"";
+// IoThread 写 g_lab*，界面只持有这一份视图；LabAct 也只读视图，不与后台刷新抢数组。
+static NmProfile g_labViewRows[EXP_PROF_MAX];
+static int       g_labViewN = 0, g_labViewAppliedMin = -1;
+static char      g_labViewCur[28] = { 0 };
+static int       g_labViewCurve[96];
+static long long g_labViewCurveT[96];
+static int       g_labViewCurveN = 0, g_labViewApplyIdx = -1;
+static wchar_t   g_labViewMsg[200] = L"";
+static int       g_labViewMsgKind = 0;
 static DWORD     g_expSampAt = 0;          // 上一次落 samples 的 tick（主定时器与面板共用，避免重复档）
 
 static void LabMsgSet(int kind, const wchar_t* msg)
 {
+    EnterCriticalSection(IoCs());
     g_labMsgKind = kind;
     wcsncpy_s(g_labMsg, 200, msg ? msg : L"", _TRUNCATE);
+    LeaveCriticalSection(IoCs());
 }
 
 static void A2Wv(const char* s, wchar_t* out, int cap)
@@ -5364,9 +5507,9 @@ static int LabAct(int act, const char* ver)
         return 1;
     }
     if (act == 1) {                                  // 钉住切换
-        for (int i = 0; i < g_labN; ++i) {
-            if (strcmp(g_labRows[i].ver, ver) == 0) {
-                int want = g_labRows[i].pinned ? 0 : 1;
+        for (int i = 0; i < g_labViewN; ++i) {
+            if (strcmp(g_labViewRows[i].ver, ver) == 0) {
+                int want = g_labViewRows[i].pinned ? 0 : 1;
                 if (!ExpPin(ver, want)) { LabMsgSet(2, L"钉住写不进 profiles.csv"); return 0; }
                 A2Wv(ver, vw, 40);
                 LabMsgSet(1, want ? L"已钉住：保留策略不会删它" : L"已取消钉住：回到最近 50 份滚动");
@@ -5440,20 +5583,37 @@ static int LabTune(int av, int st, int cd, int hf)
 
 // 实验闭环的两件"没人看着也要做"的事：到点提醒评估、7 天自动体检。
 // 挂在主定时器 10 s 那一档，所以面板不开也照走；不碰界面，只弹一次托盘气泡。
-static void LabTick(void)
+static void LabTickIo(void)
 {
     if (!g_expReady) return;
 
-    // 列表 30 秒刷一次（面板没开时 g_labRows 也要是新的，提醒才有依据）
+    // 文件读取只发生在 IoThread；先算本地快照，再一次发布，界面绝不读写到一半的数组。
     static DWORD listAt = 0;
     DWORD nowL = GetTickCount();
-    if (!listAt || nowL - listAt >= 30000) {
+    bool refreshed = false;
+    if (!listAt || nowL - listAt >= 5000) {
         listAt = nowL;
-        g_labN = ExpList(g_labRows, EXP_PROF_MAX);
-        ExpCurrent(g_labCur, 28);
+        refreshed = true;
+        NmProfile rows[EXP_PROF_MAX]; ZeroMemory(&rows, sizeof(rows));
+        int curve[96] = { 0 }, applyIdx = -1, n = 0, appliedMin = -1;
+        long long curveT[96] = { 0 };
+        char cur[28] = { 0 };
+        n = ExpList(rows, EXP_PROF_MAX);
+        ExpCurrent(cur, 28);
+        int curveN = ExpCurve(curve, curveT, 96, &applyIdx);
         long long ap0 = ExpAppliedAt();
-        g_labAppliedMin = (ap0 > 0) ? (int)(((long long)time(NULL) - ap0) / 60) : -1;
+        appliedMin = (ap0 > 0) ? (int)(((long long)time(NULL) - ap0) / 60) : -1;
+        EnterCriticalSection(IoCs());
+        memcpy(g_labRows, rows, sizeof(rows));
+        g_labN = n;
+        memcpy(g_labCur, cur, sizeof(cur));
+        g_labAppliedMin = appliedMin;
+        memcpy(g_labCurve, curve, sizeof(curve));
+        memcpy(g_labCurveT, curveT, sizeof(curveT));
+        g_labCurveN = curveN; g_labApplyIdx = applyIdx;
+        LeaveCriticalSection(IoCs());
     }
+    if (!refreshed) return;       // 列表/提醒/体检共用 5 秒节流，不在 IoThread 每秒重读 CSV
 
     // 1) 到点提醒：窗口满 + 有结论 → 托盘气泡一次（按应用时刻去重）
     static long long notifiedAt = 0;
@@ -5477,7 +5637,8 @@ static void LabTick(void)
                          L"%s 已跑满 %d 分钟：%s（可用 %+d MB / 待机 %+d MB）。打开实验台看收益，有 ★ 就点「采纳」。",
                          g_labCur, EXP_WIN_MIN, ct,
                          g_labRows[i].availGainMB, g_labRows[i].standbyCutMB);
-            TrayHintText(L"策略窗口已满", b);
+            wcsncpy_s(g_labHint, 240, b, _TRUNCATE);
+            if (g_note) PostMessageW(g_note, WM_NM_LABHINT, 0, 0);
             LabMsgSet(3, b);
             GuardLog(L"实验 | 窗口满，提醒评估 %s", g_labCur);
             break;
@@ -5512,6 +5673,18 @@ static void ActLastPublish(const NmActionRow* r, int ok)
     g_actLast = *r;
     InterlockedExchange(&g_actLastOk, ok ? 1 : 0);
     InterlockedIncrement(&g_actLastSeq);
+}
+
+static int g_legacyOk = 0, g_legacyMb = 0;
+static long long g_legacyTs = 0;
+static bool g_legacyValid = false;
+static int LegacyCache(int* ok, int* mb, long long* ts)
+{
+    EnterCriticalSection(IoCs());
+    *ok = g_legacyOk; *mb = g_legacyMb; *ts = g_legacyTs;
+    int valid = g_legacyValid ? 1 : 0;
+    LeaveCriticalSection(IoCs());
+    return valid;
 }
 
 static int ActLastCache(NmActionRow* out)
@@ -5575,7 +5748,7 @@ static void Panel2Pull(NmPanelInput* in)
         if (ActLastCache(&ar) && ar.t0 > 0)                        // 缓存行，由落盘线程每秒刷新
         {
             in->recycledMB = ar.mb;                                // 腾出量（fz 差优先，已过 100 MB 线才算真）
-            in->trueSave   = (ar.ok == 1 && ar.mb > 0) ? ar.mb : 0;
+            in->trueSave   = (ar.ok < 0) ? -1 : ((ar.ok == 1 && ar.mb > 0) ? ar.mb : 0);
             in->cpuBefore  = ar.cpuB;                              // 动作前 60 s 均值（-1=没采到）
             in->cpuAfter   = ar.cpuA;                              // 动作后 15–75 s 均值
             in->cpuPeak    = ar.cpuPeak;
@@ -5585,7 +5758,7 @@ static void Panel2Pull(NmPanelInput* in)
             in->fzBefore    = ar.fz0;    in->fzAfter    = ar.fz1;      // 空闲+零页 前→后（腾出）
             in->hfBefore    = ar.hf0;    in->hfAfter    = ar.hf1;      // 硬缺页 前→后（回灌）
         }
-        else if (ExpLastAction("clean", &lok, &lmb, &lts))
+        else if (LegacyCache(&lok, &lmb, &lts))
         {
             in->recycledMB = lmb;
             in->trueSave   = (lok && lmb > 0) ? lmb : 0;
@@ -5764,30 +5937,28 @@ static void Panel2Pull(NmPanelInput* in)
     // 这里原来也调 ExpSample，结果是"同一档被写两次"以及界面线程被文件 IO 拖住。
     (void)0;
     {
-        static DWORD labAt = 0;
-        DWORD nowL = GetTickCount();
-        if (!labAt || nowL - labAt >= 5000) {
-            labAt = nowL;
-            g_labN = g_expReady ? ExpList(g_labRows, EXP_PROF_MAX) : 0;
-            if (g_expReady) {
-                ExpCurrent(g_labCur, 28);
-                g_labCurveN = ExpCurve(g_labCurve, g_labCurveT, 96, &g_labApplyIdx);
-                long long ap = ExpAppliedAt();
-                g_labAppliedMin = (ap > 0) ? (int)(((long long)time(NULL) - ap) / 60) : -1;
-            }
-            LabTick();                       // 到点提醒 / 定期体检（面板开着也照走）
-        }
+        EnterCriticalSection(IoCs());
+        memcpy(g_labViewRows, g_labRows, sizeof(g_labViewRows));
+        g_labViewN = g_labN;
+        memcpy(g_labViewCur, g_labCur, sizeof(g_labViewCur));
+        g_labViewAppliedMin = g_labAppliedMin;
+        memcpy(g_labViewCurve, g_labCurve, sizeof(g_labViewCurve));
+        memcpy(g_labViewCurveT, g_labCurveT, sizeof(g_labViewCurveT));
+        g_labViewCurveN = g_labCurveN; g_labViewApplyIdx = g_labApplyIdx;
+        g_labViewMsgKind = g_labMsgKind;
+        wcsncpy_s(g_labViewMsg, 200, g_labMsg, _TRUNCATE);
+        LeaveCriticalSection(IoCs());
         in->labLive         = g_expReady ? 1 : 0;
-        in->labRows         = g_labRows;
-        in->labN            = g_labN;
-        memcpy(in->labCur, g_labCur, 28);
-        in->labAppliedMin   = g_labAppliedMin;
-        in->labCurve        = g_labCurve;
-        in->labCurveT       = g_labCurveT;
-        in->labCurveN       = g_labCurveN;
-        in->labApplyIdx     = g_labApplyIdx;
-        in->labMsgKind      = g_labMsgKind;
-        in->labMsg          = g_labMsg;
+        in->labRows         = g_labViewRows;
+        in->labN            = g_labViewN;
+        memcpy(in->labCur, g_labViewCur, 28);
+        in->labAppliedMin   = g_labViewAppliedMin;
+        in->labCurve        = g_labViewCurve;
+        in->labCurveT       = g_labViewCurveT;
+        in->labCurveN       = g_labViewCurveN;
+        in->labApplyIdx     = g_labViewApplyIdx;
+        in->labMsgKind      = g_labViewMsgKind;
+        in->labMsg          = g_labViewMsg;
         in->onLab           = LabAct;
     }
     in->stale = (in->sampleAgeSec > 10 || in->sampleAgeSec < 0) ? 1 : 0;
@@ -5799,10 +5970,7 @@ static void Panel2Pull(NmPanelInput* in)
 // 避免"开关还没接线"的版本顶掉用户天天用的动作页。
 static void Pan2Open(void)
 {
-    static bool cfgOnce = false;
-    if (!cfgOnce) { cfgOnce = true; LoadGuardCfg(); }   // 参数口径先到位，面板才敢标来源
-    LabInit();                                          // 策略库 / samples / 首次体检
-    NmPanelOpen(Panel2Pull);
+    NmPanelOpen(Panel2Pull);   // 配置与实验数据均由启动路径/IoThread 备好，打开面板不再落盘
 }
 
 // ================= 温度：读 HWiNFO 共享内存（只读，零驱动） =================
@@ -6521,15 +6689,13 @@ static void FinishOptimizeAccounting(const wchar_t* how)
         return;
     }
     int avNow = AvailPhysMB();
-    int d = (avNow >= 0) ? (avNow - g_optBaseMB) : 0;
     int sb0 = g_optBaseSb, fz0 = g_optBaseFz;
     int sbNow = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
-    int fzNow = (int)g_led.freeZeroMB;
-    int cut = (sb0 >= 0 && fz0 >= 0) ? ((sb0 + fz0) - (sbNow + fzNow)) : 0;
-    int ok = (d >= 100) ? 1 : 0;                 // 噪声线：少于 100 MB 不算救回
-    // 5.10.3：这一处原来在界面线程上写三份账（ExpAction/ExpActEnd/整表回填）+ 一行 guard.log，
-    // 撞上慢盘就是几秒不动。数值在这里算（都是内核计数，快），落盘交给 IoThread。
-    IoAccQueue(d, cut, ok, how);
+    int fzNow = OptFzNow();
+    int d = (fz0 >= 0 && fzNow >= 0) ? (fzNow - fz0) : ((avNow >= 0) ? (avNow - g_optBaseMB) : 0);
+    int cut = (sb0 >= 0 && fz0 >= 0 && fzNow >= 0) ? ((sb0 + fz0) - (sbNow + fzNow)) : 0;
+    // ok=-1 是“等硬缺页后窗”，不是失败；联合成功判据只在 ExpActFinalize 里落地。
+    IoAccQueue(d, cut, -1, how);
     g_optBaseMB = -1; g_optBaseSb = -1; g_optBaseFz = -1;
 }
 
@@ -6595,9 +6761,43 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_PAINT:
         { PAINTSTRUCT ps; ZeroMemory(&ps, sizeof(ps)); BeginPaint(h, &ps); EndPaint(h, &ps); }
         return 0;
+    case WM_NM_LABHINT:
+        TrayHintText(L"策略窗口已满", g_labHint);
+        return 0;
+    case WM_NM_DEEPDONE:
+        g_optViaTask = g_deepViaTask;
+        if (g_optViaTask) g_optTaskAt = g_deepTaskAt;
+        if (g_deepProc) { g_proc = g_deepProc; g_deepProc = NULL; }
+        InterlockedExchange(&g_deepPending, 0);
+        if (g_deepStatus == 0)
+        {
+            g_runState = 0;
+            wcsncpy_s(g_optNote, 96, g_deepMsg, _TRUNCATE);
+            g_optNoteAt = GetTickCount();
+            PanToast(g_deepMsg);
+            if (g_cardMode == 1 && g_card)
+            {
+                g_cardMode = 2;
+                wcsncpy_s(g_cTitleR, 48, L"未启动", _TRUNCATE);
+                wcsncpy_s(g_cSub, 120, g_deepMsg, _TRUNCATE);
+                g_cdLeft = 20; g_cdTicks = 0;
+                CardPaint();
+            }
+        }
+        else if (g_deepStatus == 2 && g_cardMode == 1 && g_card)
+        {
+            wcsncpy_s(g_cSub, 120, g_deepMsg, _TRUNCATE);
+            CardPaint();
+        }
+        NmPanelRefresh();
+        return 0;
     case WM_NM_CARDIO:
-        // 落盘线程已把结果卡原文读进内存；GDI 与窗口操作只能在界面这边做，所以解析与弹卡留在这里
-        if (CardLoad()) CardShow();
+        // w=0：新结果弹卡；w=1：同一动作 75 秒窗回填，只补 CPU 行，不重写回执/倒计时。
+        if (CardLoad())
+        {
+            if (w) CardPaint();
+            else CardShow();
+        }
         return 0;
     case WM_TIMER:
         g_uiTimer = (LONG)w;            // 停摆时日志能指到具体是哪一拍（1 / 2 / 3 / 4 / 12 / 13）
@@ -6693,21 +6893,11 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     // 那一行"开头已写"的待回填行撤掉：这一轮根本没跑，不该在账本里留个永远填不上的空行。
                     // 基线不丢：StartScriptDirect 会按同一口径重新记一次，收尾照旧算内存前后差。
                     IoAbortPending();
-                    if (StartScriptDirect(P_OPT_PS1))
+                    InterlockedExchange(&g_deepPending, 1);
+                    if (!DeepQueue(1)) InterlockedExchange(&g_deepPending, 0);
+                    if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
                     {
-                        if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
-                        {
-                            wcsncpy_s(g_cSub, 120, L"计划任务没起来，已改走脚本直跑", _TRUNCATE);
-                            CardPaint();
-                        }
-                    }
-                    else if (g_cardMode == 1 && g_card && IsWindowVisible(g_card))
-                    {
-                        g_cardMode = 2;
-                        wcsncpy_s(g_cTitleR, 48, L"没跑成", _TRUNCATE);
-                        wcsncpy_s(g_cSub, 120, L"计划任务和脚本直跑都没起来", _TRUNCATE);
-                        wcsncpy_s(g_cMute, 180, L"看 diag\\ui.log 和 optimize.log 的报错行", _TRUNCATE);
-                        g_cdLeft = 20; g_cdTicks = 0;
+                        wcsncpy_s(g_cSub, 120, L"计划任务没起来，直跑请求已交给后台", _TRUNCATE);
                         CardPaint();
                     }
                 }
@@ -6772,16 +6962,18 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
                 // 自愈：该显示却不显示（被外部 SW_HIDE、被系统收走、被全屏判定误杀），一拍内拉回来并记账。
                 // 任务栏条早就有这条；刘海条以前没有，于是“条没了”只能靠重开程序。
-                if (!IsWindowVisible(h))
+                if (!CpuPressed())
                 {
-                    ShowWindow(h, SW_SHOWNOACTIVATE);
-                    UiLog("note: bar was hidden, re-show\n");
+                    if (!IsWindowVisible(h))
+                    {
+                        ShowWindow(h, SW_SHOWNOACTIVATE);
+                        UiLog("note: bar was hidden, re-show\n");
+                    }
+                    static int n = 0;
+                    if (++n % 10 == 0)           // 每 10 秒重申置顶，压力拍不调外壳
+                        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
-
-                static int n = 0;
-                if (++n % 10 == 0)               // 每 10 秒重申置顶，防止被别的置顶窗口压住
-                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             _mG = GetTickCount();
 
@@ -6808,7 +7000,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             // 到点提醒、7 天体检、并发提示。它们只读文件与发布面快照，正常都是个位数毫秒。
             // 仍留一条探针：万一哪天又有东西塞进来，ui.log 会照实写出来，不会悄悄变卡。
             DWORD _t4 = GetTickCount();
-            if (g_expReady) LabTick();          // 面板不开也要提醒 / 定期体检
+            // 实验台文件与进程工作已归 IoThread；这里只保留轻量提示状态。
             AgentTick();
             DWORD _d4 = GetTickCount() - _t4;
             if (_d4 >= 200) UiLog("slow timer4 %lu ms（主循环被这段卡住）\n", _d4);
@@ -6865,10 +7057,6 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");  return 0;
         case ID_M_LOG:     ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL); return 0;
         case ID_M_DEEP:
-            g_runStart = GetTickCount(); if (!g_runStart) g_runStart = 1;
-            g_runState = 1; g_runPhase = 0; g_doneStart = 0;
-            StartVisual();
-            CardShowRun();
             DoOptimizeDeep();
             return 0;
         case ID_M_QUIT:
@@ -6904,7 +7092,6 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 // ================= 落盘线程（5.10.3） =================
 // 只做界面线程不能做的那一类活：碰文件、进账本临界区。它慢几秒没关系——条子、托盘、
 // 结果卡都不靠它推进；界面那一拍只读内存副本。
-static HANDLE g_thIo = NULL, g_evIo = NULL;
 static volatile LONG g_ioQuit = 0;
 
 static void AckWriteIo(void)
@@ -6915,6 +7102,15 @@ static void AckWriteIo(void)
     char t[32] = "ok"; DWORD w = 0;
     WriteFile(h, t, 2, &w, NULL);
     CloseHandle(h);
+}
+
+static void OptFilesReadIo(void)
+{
+    OptFileStamps fs; ZeroMemory(&fs, sizeof(fs));
+    fs.res = FileStampOf(P_RESULT, &fs.resAt);
+    fs.state = FileStampOf(P_STATE, &fs.stateAt);
+    fs.prog = FileStampOf(P_PROG, &fs.progAt);
+    EnterCriticalSection(IoCs()); g_optFiles = fs; LeaveCriticalSection(IoCs());
 }
 
 static void ProgReadIo(void)
@@ -6950,16 +7146,23 @@ static void AccFlushIo(void)
     d = g_accD; cut = g_accCut; ok = g_accOk;
     wcscpy_s(how, 32, g_accHow);
     LeaveCriticalSection(IoCs());
-    ExpAction("clean", "optimize", ok, (ok && d > 0) ? d : 0);
-    ExpActEnd(ok, (ok && d > 0) ? d : 0);        // 动作账：ok/mb 落到同一行
+    ExpAction("clean", "optimize", ok, d);       // 旧 ledger 只能表达“待回填”，不能提前写成联合成功
+    ExpActEnd(ok, d);                            // mb 保留 signed 瞬时 FZ 差，ok 由后窗结算
     ExpActFinalize();                            // 窗口没满就先不动，之后由这一拍补
-    GuardLog(L"账本 | optimize 收尾(%ls)：可用 %+d MB、待机+零页 %+d MB（%s）",
-             how[0] ? how : L"?", d, cut, ok ? L"记为真回收" : L"未过 100 MB 噪声线，记 0");
+    GuardLog(L"账本 | optimize 收尾(%ls)：FZ/回退可用 %+d MB、待机+零页 %+d MB（%s）",
+             how[0] ? how : L"?", d, cut, L"瞬时量已记，等硬缺页后窗联合判定");
 }
 
 static DWORD WINAPI IoThreadProc(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    (void)ScenNow();             // 第一档 samples 之前先发布真实情境初态
+    LabInit();
+    if (g_expReady)
+    {
+        int swept = ExpActSweepStale(60);
+        if (swept) UiLog("actions: swept %d stale row(s) at startup\n", swept);
+    }
     DWORD lastEst = 0;
     for (;;)
     {
@@ -6969,6 +7172,7 @@ static DWORD WINAPI IoThreadProc(LPVOID)
         // 顺序有讲究：先复位任务、再写进度种子、然后才回读进度——回读才不会读到上一轮的尾巴
         if (InterlockedExchange(&g_ioNeedKill, 0)) KillTaskInstance();
         if (InterlockedExchange(&g_ioNeedSeed, 0)) SeedWriteIo();
+        OptFilesReadIo();
         ProgReadIo();
         CardPollIo();
         if (InterlockedExchange(&g_ioNeedAcc, 0)) AccFlushIo();
@@ -6977,6 +7181,8 @@ static DWORD WINAPI IoThreadProc(LPVOID)
         {
             if (ExpActAbort()) UiLog("actions: abort pending row (task never started)\n");
         }
+        if (InterlockedExchange(&g_ioNeedDeep, 0)) DeepStartIo();
+        LabTickIo();
 
         // 动作账回填 + futile 结算：原来挂在界面 1 Hz 拍上，现在归这条线程。
         // 两者自带节流（回填 5 秒一次、futile 按行判），放在这里不会把盘刷爆。
@@ -6986,9 +7192,19 @@ static DWORD WINAPI IoThreadProc(LPVOID)
         // 面板的“最近一条动作”：原来是 Panel2Pull 在界面线程里读 actions.csv，
         // 现在由这条线程每秒读一次、发布成缓存（5.10.4）。
         {
-            NmActionRow ar; ZeroMemory(&ar, sizeof(ar));
+            NmActionRow before, ar; ZeroMemory(&ar, sizeof(ar));
+            int had = ActLastCache(&before);
             int ok = ExpActLast(&ar);
             ActLastPublish(&ar, ok && ar.t0 > 0);
+            if (ok && ar.t1 > 0 && (!had || before.t0 != ar.t0 || before.t1 <= 0) && g_note)
+                PostMessageW(g_note, WM_NM_CARDIO, 1, 0);
+        }
+        {
+            int ok = 0, mb = 0; long long ts = 0;
+            int valid = ExpLastAction("clean", &ok, &mb, &ts);
+            EnterCriticalSection(IoCs());
+            g_legacyOk = ok; g_legacyMb = mb; g_legacyTs = ts; g_legacyValid = valid != 0;
+            LeaveCriticalSection(IoCs());
         }
 
         // 整轮时长估计：读 idle_hist.txt，原来在点优化那一刻同步读，现在 60 秒刷一次缓存
@@ -7054,6 +7270,13 @@ static DWORD WINAPI SampleThreadProc(LPVOID)
         DWORD t0 = GetTickCount();
         SampleCpu(); SampleMem(); ReadSens();
         HwEnsure(); HwPoll();                      // MSR 驱动 IOCTL 与 HWiNFO 映射，别再让界面等
+        OptElevatedRefresh();
+        InterlockedExchange(&g_fullscreenOn, FullscreenProbe() ? 1 : 0);
+        {
+            static DWORD cfgAt = 0;
+            DWORD nowCfg = GetTickCount();
+            if (!cfgAt || nowCfg - cfgAt >= 10000) { cfgAt = nowCfg; AutoStartRefresh(); }
+        }
         {
             double tp = TempDisplay();
             if (tp > 0.0 && tp < 125.0) TempRingPush((int)(tp + 0.5));
@@ -7137,7 +7360,7 @@ static DWORD WINAPI IdleThreadProc(LPVOID)
                       (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
                       (int)g_led.commitMB,
                       (int)(g_cpuEma + 0.5),
-                      AgentQueue());
+                      AgentQueue(), ScenTagCached());
         }
         DWORD d = GetTickCount() - t0;
         if (d >= 200)
@@ -7271,9 +7494,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         if (g_dpi < 96) g_dpi = 96;
         g_dcScreen = GetDC(NULL);
         IdleLoadHist();                      // 单开也把采样历史读进来，截图才是真实数字
-        LabInit();                           // 实验台数据层：没有它面板只能画空表
+        LoadGuardCfg();                      // 调试口没有正常启动段，这里先建参数缓存
         IdleThreadStart();                   // 单开调试口也走同一个采样线程（否则进程表永远是空的）
         SampleThreadStart();                 // 面板要的那几个数（CPU/内存/温度/句柄）也归采样线程
+        IoThreadStart();                     // 实验台/最近动作缓存与深度任务都走同一后台通道
         Pan2Open();
         MSG mq;
         while (GetMessageW(&mq, NULL, 0, 0))
@@ -7292,32 +7516,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         {
             FILE* f = _wfopen(P_UI_LOG, L"a, ccs=UTF-8");
             if (f) { fwprintf(f, L"second instance blocked, exiting\n"); fclose(f); }
-            // 双击第二下不再是“毫无反应”：把已经在跑的那只条子提到最前并闪一下，
-            // 让人一眼看出“它开着”，而不是以为程序坏了。
-            // 注意：闪光也要认形态 —— 任务栏形态下闪的是任务栏那条，别把刘海条拉出来。
-            if (CfgShowMode() != 0)
-            {
-                HWND tb = FindWindowW(CLS_TB, NULL);
-                if (tb)
-                {
-                    FLASHWINFO fi; ZeroMemory(&fi, sizeof(fi));
-                    fi.cbSize = sizeof(fi); fi.hwnd = tb;
-                    fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG; fi.uCount = 3;
-                    FlashWindowEx(&fi);
-                }
-                return 0;
-            }
-            HWND bar = FindWindowW(CLS_NOTE, NULL);
-            if (bar)
-            {
-                ShowWindow(bar, SW_SHOW);
-                SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-                SetWindowPos(bar, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                FLASHWINFO fi; ZeroMemory(&fi, sizeof(fi));
-                fi.cbSize = sizeof(fi); fi.hwnd = bar;
-                fi.dwFlags = FLASHW_ALL | FLASHW_TIMERNOFG; fi.uCount = 3;
-                FlashWindowEx(&fi);
-            }
+            // 双击第二下不再是“毫无反应”：闪一下已经在跑的那只条子。
+            // 只闪，绝不代它改可见性——ShowWindow 只准走运行中进程的 NoteApply() 一道闸门
+            //（5.7.8 教训；这里旧代码直接 ShowWindow 刘海条，是开机“刘海跳回来”的嫌疑通路）。
+            FlashOwnWindow(CLS_TB);
+            FlashOwnWindow(CLS_NOTE);
             return 0;
         }
     }
@@ -7440,14 +7643,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     EnsureDefaultIni();
     LoadGuardCfg();
     FutileLoad();                                // futile 计数：每个情境连续几次清完没降（跨重启保留）
-    LabInit();                                   // 实验闭环：策略库 + 每 10 s 采样 + 首次体检
-    if (g_expReady)
-    {
-        // 自愈：上次进程如果死在优化中途，账本里会留一条 ok=-1 的行。
-        // 启动时按已有数据（窗口已跑满）把它结掉，判据与收尾同一条：可用增量 ≥100 MB 才算真救。
-        int swept = ExpActSweepStale(60);
-        if (swept) UiLog("actions: swept %d stale row(s) at startup\n", swept);
-    }
     IdleThreadStart();                           // 采样工作线程（10 秒一档，最低优先级；界面只读发布面）
     IoThreadStart();                             // 落盘线程（5.10.3）：账本回填/卡片轮询/进度/复位全归它
     HwLoadCfg();
@@ -7456,6 +7651,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         int mode = CfgShowMode();
         if (mode != 0 && mode != 2) mode = 1;
         g_showMode = mode;
+        UiLog("boot show mode=%d（ini [ui] mode）\n", mode);   // 开机取证：下次再“跳刘海”，ui.log.old 第一现场就在这行
         g_visible = true;
         g_autoHidden = false;
         if (mode == 1) TbShow();

@@ -19,7 +19,8 @@ param(
     [int]$ObserveSec = 90,       # 空闲扫描的观察时长，10–180 秒
     [switch]$NoPurge,            # 不想要“清 standby 待机内存”就加这个（默认在管理员身份下会做）
     [string]$ServiceStep = '',
-    [string]$ResultFile  = ''
+    [string]$ResultFile  = '',
+    [switch]$SelfCheck          # 只做安全自检（扫自己有没有停/重启系统服务的语句），然后退出
 )
 
 $ErrorActionPreference = 'Continue'
@@ -65,6 +66,58 @@ function Trace-Span([string]$name, [scriptblock]$body) {
 }
 
 function Say([string]$s) { Write-Host $s }
+
+# ---------------- 安全边界（2026-12-13 音频事故之后加） ----------------
+# 5.9.3 的规矩：优化器只碰"自己有把握、失败可恢复"的对象。
+# 系统服务（svchost 宿主）、音频引擎、桌面壳、安全进程，一律不碰：连试都不试。
+$script:Protected = @(
+    'svchost','csrss','winlogon','wininit','smss','services','lsass','dwm','audiodg',
+    'doubao','doubaoime','imeinput','notchmon','notchmonsens','notchmonguard',
+    'powershell','pwsh','wmiprvse','taskhostw','sihost','ctfmon','searchhost'
+)
+function Test-Protected([string]$name) {
+    $n = ([string]$name).ToLowerInvariant()
+    if ($n -like '*doubao*') { return $true }        # 豆包系（含输入法）与音频/语音直接用同一套栈，永远不碰
+    if ($n -like '*notchmon*') { return $true }
+    return ($script:Protected -contains $n)
+}
+
+# 音频服务只观察不动作：每次跑之前记一笔状态，跑完再核对一次
+function Get-AudioState {
+    try { return (Get-Service -Name Audiosrv -ErrorAction Stop).Status } catch { return 'Unknown' }
+}
+
+# ---------------- 自检：脚本里不许再出现停/重启系统服务的语句 ----------------
+# 这不是"保险"，是防回归：那条 Stop-Service 已经害整机没声音一次，注释里留着没事，代码里不许再出现。
+function Invoke-SelfCheck {
+    $bad = @()
+    foreach ($f in @($PSCommandPath, (Join-Path $Root 'IdleScan.ps1'))) {
+        if (-not (Test-Path -LiteralPath $f)) { continue }
+        foreach ($ln in (Get-Content -LiteralPath $f -Encoding UTF8)) {
+            $t = $ln.Trim()
+            if ($t.StartsWith('#')) { continue }
+            if ($t -match '^\s*Stop-Service\b' -or $t -match '^\s*Restart-Service\b' -or
+                $t -match '\bsc(\.exe)?\s+stop\b' -or $t -match '\bnet\s+stop\b') {
+                $bad += ((Split-Path -Leaf $f) + ' → ' + $t)
+            }
+        }
+    }
+    if ($bad.Count -eq 0) {
+        Say 'SELF-CHECK PASS：脚本里没有停/重启系统服务的语句'
+        LogLine 'SELF-CHECK PASS：没有停/重启系统服务的语句'
+        return 0
+    }
+    foreach ($b in $bad) { Say ('SELF-CHECK FAIL：' + $b); LogLine ('SELF-CHECK FAIL：' + $b) }
+    return 1
+}
+
+# 开跑前的音频状态：只记录，不动作；跑完再核对一次（变了就写红字，绝不自己去"修"）
+$script:audioAtStart = Get-AudioState
+if ($script:audioAtStart -ne 'Running') {
+    LogLine ('安全 | 音频服务开跑前是 ' + $script:audioAtStart + '：本轮不碰任何音频对象，只做内存/进程动作')
+    Say ('  ! 音频服务开跑前是 ' + $script:audioAtStart + '（本轮不会碰它）')
+}
+if ($SelfCheck) { exit (Invoke-SelfCheck) }
 function WriteProg([string]$label, [int]$sec = 0) {      # 只换阶段名：起点和总时长沿用卡片已经报出去的那一份
     try {
         $p = Join-Path $Root 'optimize_progress.txt'
@@ -310,6 +363,7 @@ function Step-IdleNode {
         $ageMin = ((Get-Date) - $p.StartTime).TotalMinutes
         if ($cpuSec -ge 20) { continue }
         if ($ageMin -lt 30)  { continue }
+        if (Test-Protected $p.ProcessName) { Add-Note 'node' ('PID ' + $p.Id + ' 属于保护名单，跳过'); continue }
         $before = $p.PM
         try {
             Stop-Process -Id $p.Id -Force -ErrorAction Stop
@@ -819,6 +873,12 @@ $uiOn = @(Get-Process -Name NotchMon -ErrorAction SilentlyContinue).Count -gt 0
 
 Say ''
 Say $msg
+# 跑完核对一次音频状态：变了就写红字，绝不自己动手修（"修"会把小事变成大事，见 5.9.3）
+$audioNow = Get-AudioState
+if ($audioNow -ne 'Running' -and $script:audioAtStart -eq 'Running') {
+    LogLine ('!! 安全 | 音频服务从 Running 变成 ' + $audioNow + ' —— 本轮没有音频动作，请立刻 sc queryex Audiosrv 取证')
+    Say ('  !! 音频服务状态异常（本轮未触碰它）：' + $audioNow)
+}
 LogLine ('===== 结束 reclaimed=' + [math]::Round($reclaimed, 0) + 'MB free=' + $freeNow + 'GB =====')
 
 $cardShown = $false

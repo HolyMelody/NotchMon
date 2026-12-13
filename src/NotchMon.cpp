@@ -1397,6 +1397,7 @@ static void DoOptimizeDeep(void)
     g_proc = pi.hProcess;
     g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
     OptBaseSnap();                             // 再记一份（待机+零页），见 OptBaseSnap 的实现
+    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb);   // 动作账：先落一行，后段等窗口跑满再回填
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
 }
 
@@ -2794,6 +2795,9 @@ static DWORD WINAPI OptFastThread(LPVOID)
     DWORD t0 = GetTickCount();
     long long now = (long long)time(NULL);
     int f0 = OptFreeMB();
+    g_optBaseMB = f0;                            // 动作账基线（快车道这条路径也要落账）
+    OptBaseSnap();
+    ExpActBegin("clean", "fast", f0, g_optBaseSb);
 
     CardWriteProg(L"清待机", 5, now);
     int denied = 0;
@@ -2837,6 +2841,14 @@ static DWORD WINAPI OptFastThread(LPVOID)
 
     int f2 = OptFreeMB();
     DWORD ms = GetTickCount() - t0;
+
+    {
+        int d = f2 - f0;                          // 快车道 0.2 秒级，可用内存往往只涨几十 MB；噪声线照旧
+        int ok = (d >= 100 && denied <= 0) ? 1 : 0;
+        ExpActEnd(ok, (ok && d > 0) ? d : 0);
+        ExpActFinalize();
+        g_optBaseMB = -1;
+    }
 
     OptWriteResult(f0, f1, f2, purgeMB, trims, denied, elevated, ms);
     UiLog("fast lane: f0=%d f1=%d f2=%d purge=%d trims=%d ms=%lu elev=%d\n",
@@ -3788,6 +3800,7 @@ static int PanelOptRun(void)
     g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
     g_optBaseMB = AvailPhysMB();                            // 记账基线（同上）
     OptBaseSnap();
+    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb);   // 动作账（面板直跑这条路）
     GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
     return 1;
 }
@@ -4611,20 +4624,31 @@ static void Panel2Pull(NmPanelInput* in)
     in->userHandles = (int)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
     in->sampleAgeSec = g_led.at ? (int)((GetTickCount() - g_led.at) / 1000) : -1;
 
-    // 台账：本轮回收量照抄 ledger.csv 最后一条 clean 行；回弹要跑满一个窗口才算，还是 -1
+    // 台账：优先读动作账（actions.csv，一次动作一行，带 CPU 前后），没有再退回 ledger 的 clean 行
     in->commitMB = (int)g_led.commitMB;
     in->commitLimitMB = (int)g_led.commitLimitMB;
     {
+        NmActionRow ar;
         int lok = 0, lmb = 0; long long lts = 0;
-        if (ExpLastAction("clean", &lok, &lmb, &lts))
+        if (ExpActLast(&ar) && ar.t0 > 0)
         {
-            in->recycledMB = lmb;                                  // 可用内存增量（脚本口径，已过 100 MB 线才算真）
-            in->trueSave   = (lok && lmb > 0) ? lmb : 0;           // ok=0 时如实写 0，不再写"未记账"
+            in->recycledMB = ar.mb;                                // 可用内存增量（已过 100 MB 线才算真）
+            in->trueSave   = (ar.ok == 1 && ar.mb > 0) ? ar.mb : 0;
+            in->cpuBefore  = ar.cpuB;                              // 动作前 60 s 均值（-1=没采到）
+            in->cpuAfter   = ar.cpuA;                              // 动作后 15–75 s 均值
+            in->cpuPeak    = ar.cpuPeak;
+        }
+        else if (ExpLastAction("clean", &lok, &lmb, &lts))
+        {
+            in->recycledMB = lmb;
+            in->trueSave   = (lok && lmb > 0) ? lmb : 0;
+            in->cpuBefore = -1; in->cpuAfter = -1; in->cpuPeak = -1;
         }
         else
         {
             in->recycledMB = -1;
             in->trueSave = -1;
+            in->cpuBefore = -1; in->cpuAfter = -1; in->cpuPeak = -1;
         }
     }
     in->rebound = -1;
@@ -5538,6 +5562,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             // 条只在「任务栏形态」下 1 Hz 跑，切到刘海/关闭形态后 g_cpuEma 会一直是 0，
             // 实验台的 cpu 列整段写成 0，两窗 CPU 均值差必超 25%，于是所有策略都被判「不可比」。
             SampleCpu(); SampleMem();
+            ExpActFinalize();          // 动作账回填（内部 5 秒节流；没有待回填的行就只读一次小文件）
 
             // 优化结果落地就弹自绘卡片（脚本写文件 → 这里 1 秒内发现）
             CardPoll();
@@ -5592,6 +5617,8 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     int cut = (sb0 >= 0 && fz0 >= 0) ? ((sb0 + fz0) - (sbNow + fzNow)) : 0;
                     int ok = (d >= 100) ? 1 : 0;              // 噪声线：少于 100 MB 不算救回
                     ExpAction("clean", "optimize", ok, (ok && d > 0) ? d : 0);
+                    ExpActEnd(ok, (ok && d > 0) ? d : 0);     // 动作账：把 ok/mb 落到同一行
+                    ExpActFinalize();                         // 窗口还没满就先不动，之后由 1 Hz 拍补
                     GuardLog(L"账本 | optimize 收尾：可用 %+d MB、待机+零页 %+d MB（%s）",
                              d, cut, ok ? L"记为真回收" : L"未过 100 MB 噪声线，记 0");
                     g_optBaseMB = -1; g_optBaseSb = -1; g_optBaseFz = -1;
@@ -5768,7 +5795,8 @@ static DWORD WINAPI IdleThreadProc(LPVOID)
         if (InterlockedCompareExchange(&g_thQuit, 0, 0)) break;
         DWORD t0 = GetTickCount();
         IdleSample();
-        if (g_expReady)
+        DWORD s1 = GetTickCount() - t0;              // 这一段是"量机器"：PDH + 逐进程内存
+        if (g_expReady && s1 < 5000)                 // 量机器自己就卡住了，这一档不落盘，别把盘也拖进来
         {
             g_expSampAt = GetTickCount();
             ExpSample((int)g_led.availMB,
@@ -5780,7 +5808,9 @@ static DWORD WINAPI IdleThreadProc(LPVOID)
                       AgentQueue());
         }
         DWORD d = GetTickCount() - t0;
-        if (d >= 200) UiLog("slow sample %lu ms（在工作线程里，界面不受影响）\n", d);
+        if (d >= 200)
+            UiLog("slow sample %lu ms（量机器 %lu · 落盘 %lu；在工作线程里，界面不受影响）\n",
+                  d, s1, d - s1);
     }
     return 0;
 }

@@ -956,6 +956,15 @@ static void DrawSimple(HDC dc, int W, int H)
         if (g_pull) {
             last = L"上一轮 · 救回 ";
             last += (g_in.recycledMB < 0) ? L"—" : (Mm(g_in.recycledMB) + L" MB");
+            // CPU 维度：动作前 60 秒均值 → 后 15–75 秒均值。缺数就如实说，不估算
+            wchar_t cb[96];
+            if (g_in.cpuBefore >= 0 && g_in.cpuAfter >= 0)
+                swprintf(cb, 96, L" · CPU %d→%d", g_in.cpuBefore, g_in.cpuAfter);
+            else if (g_in.cpuBefore >= 0)
+                swprintf(cb, 96, L" · CPU %d→窗口待测", g_in.cpuBefore);
+            else
+                wcscpy_s(cb, L" · CPU 未采到");
+            last += cb;
             last += L" · " + g_scen.ratio;      // 没有台账就写"未记账"，不摆示例值
         } else {
             last = L"上一轮 3 分钟前 · 救回 412 MB · 真救 2 / 回弹 1（33%）";

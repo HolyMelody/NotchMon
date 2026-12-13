@@ -88,6 +88,19 @@ void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
 void ExpAction(const char* kind, const char* target, int ok, int mb);
 int  ExpLastAction(const char* kind, int* ok, int* mb, long long* ts);   // 1 = 找到该 kind 的最后一条
 
+// 动作账（data\actions.csv）：一次动作一行，内存 + CPU 双维度
+struct NmActionRow {
+    long long t0, t1;                  // t0 = 动作时刻；t1 = 窗口末尾（t0+75）
+    char kind[16], ver[24];
+    int avail0, sb0, avail1, sb1;      // 可用 / 待机（MB）
+    int cpuB, cpuA, cpuPeak;           // 前 60 s 均值 / 后 15–75 s 均值 / 窗口峰值（%，-1=没采到）
+    int ok, mb, sec;
+};
+int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB);
+int  ExpActEnd(int ok, int mb);
+void ExpActFinalize(void);
+int  ExpActLast(NmActionRow* out);
+
 // 曲线：最近 cap 档可用内存；ts 回填每档的 unix 秒（可为 nullptr，面板靠它判断档）；
 // applyIdx 回填「生效点」所在槽（-1=不在窗口内）
 int  ExpCurve(int* out, long long* ts, int cap, int* applyIdx);

@@ -60,6 +60,7 @@ struct NmPanelInput
     int      commitMB, commitLimitMB;
     int      recycledMB;
     int      trueSave, rebound;
+    int      cpuBefore, cpuAfter, cpuPeak;   // 动作账：前 60 s / 后 15–75 s 均值与峰值（-1=没采到）
 
     // 阈值（params.json / ini 渲染出来的那套；面板只显示，不改判据）
     int      availLowMB, standbyPurgeMB, pagesHighPerSec, cooldownNormalSec, cooldownDangerSec;

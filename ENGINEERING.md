@@ -508,3 +508,21 @@ schtasks /run /tn NotchMonUI
   3. 脚本头部的 `-Safe` 说明同步改写。
 - 验证：`pwsh -File Optimize.ps1 -Safe -Idle -NoElevate -NoPurge -ObserveSec 10` 全流程跑通，audio 只出提示不动手（`audiodg 占 577.4 MB；音频引擎不归优化器管…`），结束时 `+=` 正常打印；`Audiosrv` 保持 `Running`。
 - 版本与包：`NotchMon.exe` 559,104 B（sha `3559C6A8…`）；`dist\NotchMon-5.9.3-setup.exe` sha `CD476897…`、`-portable.zip` 359,306 B（sha `B6008485…`）；`src\backup\new\Optimize.ps1` 43,893 B（sha `723123DB…`），`restore.ps1 -Check` 的 `[new]` 六件全绿。
+
+## v5.9.4（2026-12-13）动作账：把"离散的一下"记成一行；快车道也落账；脚本加安全边界
+
+- 起因：用户连看四版，"最新两次收益都是 0"。查下去发现不是"没救回"，而是**根本没记上**：`samples.csv` 是 10 秒一档的连续曲线，动作是离散的一下，两者没有主键；`ledger.csv` 只有内存；`optimize_result.txt` 只有回收量。真实的"CPU 90→50、内存没动"在哪个文件里都查不到。
+- 新增 `data/actions.csv`，表头 `t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec`：
+  - `ExpActBegin` 落行（后段写 `-1`）；`t0+75 s` 后 `ExpActFinalize` 读 `samples.csv` 回填：前窗 `[t0-60,t0]`、后窗 `[t0+15,t0+75]`（只算 `cpu>0` 的档），峰值取 `[t0,t0+75]`，后段内存取窗口末尾最近一档；`t1=t0+75`、`sec=75`；行数上限 260（超出从头裁）。
+  - 回填节流 5 s：先扫有没有 `cpu_a<0` 的行，没有就不读盘；进程中途退出，下次启动补。
+  - `ExpActEnd(ok,mb)` 在动作结束一拍就落 `ok/mb`，不等窗口；`ok` 仍按可用内存增量 ≥100 MB（噪声线）。
+- **关键漏洞（本轮修掉）**：`ExpActBegin` 只挂在两条脚本启动路径（约 1399 / 3791 行 `OptBaseSnap()` 之后），而面板那颗"一键优化"走 `WM_COMMAND 1002` → `OptFastThread`（约 2795–2848 行）**不写账**，所以 `actions.csv` 一直不存在。现补：快车道开头 `g_optBaseMB=f0; OptBaseSnap(); ExpActBegin("clean","fast",f0,g_optBaseSb)`；收尾 `d=f2-f0`、`ok=(d>=100 && denied<=0)`、`ExpActEnd` + `ExpActFinalize` + `g_optBaseMB=-1`。
+- 并发：`actions.csv` / `samples.csv` 被"界面 1 Hz 回填（`w==1` 拍）"与"快车道线程写行"同时读改写，`ReadAll→改→WriteAll` 不原子。`nm_exp.cpp` 里 4 个入口改成 `*Impl` + 外层包 `CRITICAL_SECTION`（`ActCs()`，magic static 初始化），锁只护读写不护计算。
+- 面板：`NmPanelInput` 增 `cpuBefore/cpuAfter/cpuPeak`；`Panel2Pull` 优先 `ExpActLast(&ar)`，没有再退回 `ExpLastAction("clean")`；页脚 `上一轮 · 救回 N MB · CPU a→b · 真救/回弹`，缺数写"未采到/窗口待测"。
+- 采样自诊：`slow sample` 日志拆成"量机器（PDH + 逐进程内存）· 落盘"两段；`IdleSample` 单独 ≥5 s 时这一档跳过 `ExpSample`（盘紧时不要再加 50 KB 重写）。实测编译窗口内出现 `3859 / 10359 / 12563 ms`，机器静下来后 100 秒零条慢采样 → 那几次是编译+杀毒的盘争用，不是采样算法退化。
+- 脚本安全边界：`Optimize.ps1` 增 `$script:Protected` 名单 + `Test-Protected()`（`svchost,csrss,winlogon,wininit,smss,services,lsass,dwm,audiodg,doubao,doubaoime,imeinput,notchmon,notchmonsens,notchmonguard,powershell,pwsh,wmiprvse,taskhostw,sihost,ctfmon,searchhost`，另 `*doubao*`/`*notchmon*` 通配），`Step-IdleNode` 关进程前拦截；`Get-AudioState()` 入口预检（非 Running 只记一行"本轮不碰任何音频对象"）、收尾后检（从 Running 变了只报警不动手）；新增 `-SelfCheck` / `Invoke-SelfCheck()`。`IdleScan.ps1` 增 `Idle-Protected($proc)`（读不到名字即视为受保护），A1 与 A1g 两个关进程循环前都拦截。
+- 验证：
+  - `pwsh -File Optimize.ps1 -SelfCheck` → `SELF-CHECK PASS：脚本里没有停/重启系统服务的语句`（exit 0）；`Parser::ParseFile` 两脚本零错。
+  - 点一次一键优化：3 秒内 `1797132451,-1,clean,fast,2328,2048,-1,-1,-1,-1,-1,0,0,0`；80 秒后 `1797132451,1797132526,clean,fast,2328,2048,2260,2148,66,64,84,0,0,75`。
+  - 面板实拍 `diag\v594_panel.png`（5.9.4，页脚 `上一轮 · 救回 0 MB · CPU 66→64 · 真救 0 / 回弹待测`）。
+- 版本与包：`NotchMon.exe` 568,832 B（sha `9DDC7A91…`）；`dist\NotchMon-5.9.4-setup.exe` 897,536 B（sha `6DF5DA93…`）、`-portable.zip` 366,239 B（sha `904756B3…`）；`Optimize.ps1` 47,313 B（sha `3D2813D6…`）、`IdleScan.ps1` 34,376 B（sha `30AAB5F6…`）；`src\backup\new\` 已同步，`restore.ps1 -Check` 的 `[new]` 六件全绿。

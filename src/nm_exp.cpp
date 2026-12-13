@@ -1306,3 +1306,221 @@ int ExpExport(wchar_t* outDir, int cap)
     if (outDir && cap > 0) wcsncpy_s(outDir, (size_t)cap, dir, _TRUNCATE);
     return 1;
 }
+
+// ---------------------------------------------------------------------------
+// 动作账 data\actions.csv —— 一行一次动作，内存与 CPU 落在同一行
+// 列：t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec
+//
+// 为什么要有这张表：采样是连续的（samples.csv，10 s 一档），动作是离散的；
+// 只报"可用涨了多少"会漏掉最大的收益维度（CPU），而且脱离窗口就是拿曲线肉眼猜。
+// 这里给每次动作一个主键 t0，前 60 秒 / 后 60 秒的 CPU 均值与峰值都按 t0 去 samples 里切。
+// 写法：动作开始先落一行（后段填 -1）；t0+75 s 之后用 samples 回填。进程中途退出也能在下次启动补上。
+// ---------------------------------------------------------------------------
+static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec";
+
+static void ActSplitAll(const std::string& text, std::vector<std::string>* out)
+{
+    out->clear();
+    size_t pos = 0;
+    while (pos < text.size())
+    {
+        size_t e = text.find('\n', pos);
+        if (e == std::string::npos) e = text.size();
+        std::string ln = text.substr(pos, e - pos);
+        if (!ln.empty() && ln[ln.size() - 1] == '\r') ln.erase(ln.size() - 1);
+        out->push_back(ln);
+        pos = e + 1;
+    }
+}
+
+static std::string ActJoinAll(const std::vector<std::string>& lines)
+{
+    std::string s;
+    for (size_t i = 0; i < lines.size(); ++i) { s += lines[i]; s += "\r\n"; }
+    return s;
+}
+
+// CPU 窗口均值：只算 cpu>0 的档（没采到的那一拍不进平均，否则会把均值拉成 0）
+static int ActCpuAvg(const Samp* sp, int n, long long a, long long b, int* used)
+{
+    long long sum = 0; int cnt = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (sp[i].t < a || sp[i].t > b) continue;
+        if (sp[i].cpu <= 0) continue;
+        sum += sp[i].cpu; ++cnt;
+    }
+    if (used) *used = cnt;
+    return cnt ? (int)(sum / cnt) : -1;
+}
+
+static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int sbMB)
+{
+    if (!s_ready) return 0;
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text; ReadAll(p, &text);
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    if (lines.empty() || lines[0].find("t0,") != 0) lines.insert(lines.begin(), std::string(ACT_HEADER));
+
+    char row[200];
+    _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0",
+                Now(), kind ? kind : "act", ver ? ver : "-", availMB, sbMB);
+    lines.push_back(row);
+    if (lines.size() > 260) lines.erase(lines.begin() + 1, lines.begin() + (int)(lines.size() - 260));
+    WriteAll(p, ActJoinAll(lines));
+    return 1;
+}
+
+static int ExpActEndImpl(int ok, int mb)
+{
+    if (!s_ready) return 0;
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text; if (!ReadAll(p, &text)) return 0;
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    for (size_t i = lines.size(); i > 1; --i)
+    {
+        std::vector<std::string> c;
+        SplitCSV(lines[i - 1], &c);
+        if (c.size() >= 14 && atoi(c[11].c_str()) < 0)
+        {
+            char row[200];
+            _snprintf_s(row, sizeof(row), _TRUNCATE,
+                        "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s",
+                        c[0].c_str(), c[1].c_str(), c[2].c_str(), c[3].c_str(), c[4].c_str(),
+                        c[5].c_str(), c[6].c_str(), c[7].c_str(), c[8].c_str(), c[9].c_str(),
+                        c[10].c_str(), ok, mb, c[13].c_str());
+            lines[i - 1] = row;
+            WriteAll(p, ActJoinAll(lines));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// 回填窗口：动作后段 15–75 秒的平均与峰值。5 秒节流，没有待回填行就直接返回（不读 samples）。
+static void ExpActFinalizeImpl(void)
+{
+    if (!s_ready) return;
+    static long long lastChk = 0;
+    long long now = Now();
+    if (now - lastChk < 5) return;
+    lastChk = now;
+
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text; if (!ReadAll(p, &text)) return;
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    if (lines.size() < 2) return;
+
+    bool pending = false;
+    for (size_t i = 1; i < lines.size(); ++i)
+    {
+        std::vector<std::string> c;
+        SplitCSV(lines[i], &c);
+        if (c.size() >= 14 && atoi(c[9].c_str()) < 0) { pending = true; break; }
+    }
+    if (!pending) return;
+
+    static std::vector<Samp> smp;
+    if (smp.size() != 4096) smp.resize(4096);
+    int sn = LoadSamples(smp.data(), (int)smp.size());
+
+    bool dirty = false;
+    for (size_t i = 1; i < lines.size(); ++i)
+    {
+        std::vector<std::string> c;
+        SplitCSV(lines[i], &c);
+        if (c.size() < 14) continue;
+        if (atoi(c[9].c_str()) >= 0) continue;                 // 已回填
+        long long t0 = _atoi64(c[0].c_str());
+        if (t0 <= 0) continue;
+        if (now < t0 + 75) continue;                            // 窗口还没跑满
+
+        int ub = 0, ua = 0;
+        int cpuB = ActCpuAvg(smp.data(), sn, t0 - 60, t0, &ub);
+        int cpuA = ActCpuAvg(smp.data(), sn, t0 + 15, t0 + 75, &ua);
+        int peak = -1;
+        for (int k = 0; k < sn; ++k)
+        {
+            if (smp[k].t < t0 || smp[k].t > t0 + 75) continue;
+            if (smp[k].cpu > peak) peak = smp[k].cpu;
+        }
+        // 后段的内存读数取窗口末尾最近的一档
+        int avail1 = -1, sb1 = -1;
+        for (int k = 0; k < sn; ++k)
+        {
+            if (smp[k].t <= t0 + 75) { avail1 = smp[k].avail; sb1 = smp[k].standby; }
+        }
+        char row[220];
+        _snprintf_s(row, sizeof(row), _TRUNCATE,
+                    "%s,%lld,%s,%s,%s,%s,%d,%d,%d,%d,%d,%s,%s,%lld",
+                    c[0].c_str(), t0 + 75, c[2].c_str(), c[3].c_str(), c[4].c_str(), c[5].c_str(),
+                    avail1, sb1, cpuB, cpuA, peak, c[11].c_str(), c[12].c_str(), (long long)75);
+        lines[i] = row;
+        dirty = true;
+    }
+    if (dirty) WriteAll(p, ActJoinAll(lines));
+}
+
+static int ExpActLastImpl(NmActionRow* out)
+{
+    if (!s_ready || !out) return 0;
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text; if (!ReadAll(p, &text)) return 0;
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    for (size_t i = lines.size(); i > 1; --i)
+    {
+        std::vector<std::string> c;
+        SplitCSV(lines[i - 1], &c);
+        if (c.size() < 14) continue;
+        memset(out, 0, sizeof(*out));
+        out->t0 = _atoi64(c[0].c_str());
+        out->t1 = _atoi64(c[1].c_str());
+        strncpy_s(out->kind, sizeof(out->kind), c[2].c_str(), _TRUNCATE);
+        strncpy_s(out->ver, sizeof(out->ver), c[3].c_str(), _TRUNCATE);
+        out->avail0 = atoi(c[4].c_str()); out->sb0 = atoi(c[5].c_str());
+        out->avail1 = atoi(c[6].c_str()); out->sb1 = atoi(c[7].c_str());
+        out->cpuB = atoi(c[8].c_str()); out->cpuA = atoi(c[9].c_str());
+        out->cpuPeak = atoi(c[10].c_str());
+        out->ok = atoi(c[11].c_str()); out->mb = atoi(c[12].c_str());
+        out->sec = atoi(c[13].c_str());
+        return 1;
+    }
+    return 0;
+}
+
+// 一把临界区：这两张表是"界面 1 Hz 回填"与"快车道线程写行"共用的，不能各写各的
+static CRITICAL_SECTION* ActCs(void)
+{
+    static CRITICAL_SECTION cs;
+    static bool once = (InitializeCriticalSection(&cs), true);
+    (void)once;
+    return &cs;
+}
+
+int ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    int r = ExpActBeginImpl(kind, ver, availMB, sbMB);
+    LeaveCriticalSection(cs); return r;
+}
+
+int ExpActEnd(int ok, int mb)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    int r = ExpActEndImpl(ok, mb);
+    LeaveCriticalSection(cs); return r;
+}
+
+void ExpActFinalize(void)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    ExpActFinalizeImpl();
+    LeaveCriticalSection(cs);
+}
+
+int ExpActLast(NmActionRow* out)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    int r = ExpActLastImpl(out);
+    LeaveCriticalSection(cs); return r;
+}

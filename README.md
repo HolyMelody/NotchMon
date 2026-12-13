@@ -617,3 +617,28 @@ NotchMon.exe   559,104 B  3559C6A8...82B7F0F2A8
 包 NotchMon-5.9.3-portable.zip   359,306 B  B6008485...E42ABC951
 Optimize.ps1   43,893 B  723123DB...CA66E8C0A7
 ```
+
+## v5.9.4（2026-12-13）收益记成"一次动作一行"；面板同时报内存与 CPU；脚本加安全边界
+
+**为什么做。** 连看四个版本，"最新两次收益都是 0"——可这个 0 既可能是"跑了没救回"，也可能是"根本没记上"。`samples.csv` 是 10 秒一档的连续曲线，动作是离散的一下，两者没有主键，真实收益（CPU 90→50、内存几乎没动）在任何文件里都查不到。
+
+**改了什么。**
+
+1. 新账本 `data/actions.csv`：`t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec`，一次动作一行。开始落行，`t0+75 s` 用 `samples.csv` 回填前窗 `[t0-60,t0]`、后窗 `[t0+15,t0+75]` 的 CPU 均值与 `[t0,t0+75]` 峰值，只取 `cpu>0` 的档；内存取后窗末尾最近一档。
+2. **快车道也落账**。之前 `ExpActBegin` 只挂在两条脚本启动路径上，而面板那颗"一键优化"走的是进程内快车道（`OptFastThread`），所以账永远是空的——这解释了"收益一直是 0"。现在快车道开头 `ExpActBegin("clean","fast",…)`，收尾 `ExpActEnd` + `ExpActFinalize`。
+3. 面板页脚报 CPU：`上一轮 · 救回 N MB · CPU a→b · 真救/回弹`，数据来自 `ExpActLast`，没有就退回 `ledger.csv` 的 `clean` 行，再没有写"未记账"。
+4. 一把锁：动作账被"界面 1 Hz 回填"与"快车道线程写行"同时读改写，全部入口过 `CRITICAL_SECTION`（`ActCs`），避免半截文件。
+5. 采样自诊：`slow sample` 拆成"量机器 / 落盘"两段；"量机器"单独 ≥5 s 时这一档不落盘（盘紧的时候别再加一份重写）。
+6. 脚本安全边界：`Optimize.ps1` 加受保护名单（`svchost/csrss/winlogon/services/lsass/dwm/audiodg`、输入法、豆包、NotchMon 自身…）与 `Test-Protected`；入口预检 `Audiosrv` 状态，收尾再后检一次（只报警不动手）；新增 `-SelfCheck` 逐行扫"停/重启服务"语句。`IdleScan.ps1` 的 A1/A1g 两个关进程循环前都过 `Idle-Protected`。
+
+**实测。** 面板点一次一键优化：3 秒内出现 `1797132451,-1,clean,fast,2328,2048,…`；80 秒后回填为 `…,2260,2148,66,64,84,0,0,75`。结论是硬的：**快车道这一下 CPU 只降 3%（66→64），可用内存反而 -68 MB**——用户看到的"90 掉到 50"来自脚本路径（关进程 + 收页 + 观察窗），两条路径必须分开记账，否则又是一次归因错误。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   568,832 B  9DDC7A91...AFF83773
+包 NotchMon-5.9.4-setup.exe      897,536 B  6DF5DA93...48859A07
+包 NotchMon-5.9.4-portable.zip   366,239 B  904756B3...F4B42D
+Optimize.ps1    47,313 B  3D2813D6...F7713129
+IdleScan.ps1    34,376 B  30AAB5F6...57B20738
+```

@@ -175,6 +175,17 @@ if (Test-Path -LiteralPath $PolFile) {
     $script:PolCount = $script:PolNames.Count + $script:PolPaths.Count
 }
 
+# 安全边界（2026-12-13 音频事故之后加）：系统服务宿主、音频引擎、桌面壳、豆包系一律不动。
+# 读不到进程名也当"受保护"处理 —— 宁可少关一个，不要误关一个。
+function Idle-Protected($proc) {
+    $n = ''
+    try { $n = ([string]$proc.ProcessName).ToLowerInvariant() } catch { return $true }
+    if ($n -like '*doubao*' -or $n -like '*notchmon*') { return $true }
+    $deny = @('svchost','csrss','winlogon','wininit','smss','services','lsass','dwm','audiodg',
+              'ctfmon','sihost','taskhostw','wmiprvse','powershell','pwsh','explorer')
+    return ($deny -contains $n)
+}
+
 function Idle-PolicyHit([string]$name, [string]$path) {
     if ($script:PolNames.Count -gt 0) {
         $n = ([string]$name).ToLower()
@@ -560,6 +571,7 @@ function Invoke-IdleScan {
     foreach ($x in $A1g) {
         $p = & $guard $x
         if (-not $p) { continue }
+        if (Idle-Protected $p) { continue }
         $xp2 = ''; try { $xp2 = [string]$p.Path } catch {}      # 路径要在关之前记，关完对象就失效了
         try {
             if (-not $p.CloseMainWindow()) { $closeFail++; & $logf ('  没关：' + $x.Name + ' pid=' + $x.Pid + '（不接受 WM_CLOSE），只收了页'); continue }
@@ -580,6 +592,7 @@ function Invoke-IdleScan {
     foreach ($x in $A1) {
         $p = & $guard $x
         if (-not $p) { continue }
+        if (Idle-Protected $p) { continue }
         $xp2 = ''; try { $xp2 = [string]$p.Path } catch {}
         try {
             if ($p.MainWindowHandle -ne 0) { $p.CloseMainWindow() | Out-Null }

@@ -2593,6 +2593,18 @@ static void PaintFade(HDC dc)
 {
     int a = FadeAlpha();
     RECT r = g_fadeR;
+    // 切页时只淡入内容区，但窗口尺寸变化后标题栏与页脚也必须从新页缓存重画。
+    // 否则简版旧标题会留在放大后的专业页左上角，看起来像出现了第二块 UI。
+    if (r.top > 0)
+        BitBlt(dc, 0, 0, g_cache.w, r.top, g_cache.dc, 0, 0, SRCCOPY);
+    if (r.bottom < g_cache.h)
+        BitBlt(dc, 0, r.bottom, g_cache.w, g_cache.h - r.bottom,
+               g_cache.dc, 0, r.bottom, SRCCOPY);
+    if (r.left > 0)
+        BitBlt(dc, 0, r.top, r.left, r.bottom - r.top, g_cache.dc, 0, r.top, SRCCOPY);
+    if (r.right < g_cache.w)
+        BitBlt(dc, r.right, r.top, g_cache.w - r.right, r.bottom - r.top,
+               g_cache.dc, r.right, r.top, SRCCOPY);
     // 先用底色铺内容区，再把缓存按 alpha 叠上去
     SetDCBrushColor(dc, CL::BASE);
     RECT fr = r;
@@ -2715,7 +2727,7 @@ static void StartFade()
     g_fade = true;
     g_fadeT0 = GetTickCount();
     SetTimer(g_hwnd, 2, SZ::FADE_TICK, nullptr);
-    InvalidateRect(g_hwnd, &g_fadeR, FALSE);
+    InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
 static void ApplySize(bool animate)

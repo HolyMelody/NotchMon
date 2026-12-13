@@ -454,3 +454,14 @@ schtasks /run /tn NotchMonUI
 - 验证：`-O2` 编过；运行时 `NotchMon 5.8.4`；`samples.csv` 新档 `cpu` 非 0；`ui.log` 正常记 `taskbar: covered ... raise again`。
 - 顺带记下一个更硬的边界：满载（CPU 100%、队列 30+）时 `slow timer4` 实测 **7125 ms / 15985 ms**，`ui recovered after 15985 ms` —— 条子在这段时间停画。这是论文 §6 待补第 3 条（把 `IdleSample` 与脚本拉起搬出消息循环）的直接证据。
 - 版本与包：`NM_VER_STR` 5.8.3 → **5.8.4**；`NotchMon.exe` 564,736 B / sha `96A41CE5…`；`dist\NotchMon-5.8.4-setup.exe` 885,760 B（sha `E5CD22DD…`）、`-portable.zip` 359,145 B（sha `EC8973F4…`）；`src\backup\new\NotchMon.exe`、`restore.ps1` 的 size/sha 已同步，`-Check` 六件全绿。
+## v5.8.5（2026-12-13）托盘与任务栏条指向同一个面板；仓库做一次清仓
+
+- 现场：托盘菜单「管理页…」走的是旧管理页（`PanOpen`），任务栏条点击走的是新版三页签面板（`Pan2Open`），两套 UI 并存。用户点托盘看到的是旧界面，误以为新版没生效。
+- 修法：托盘 `ID_M_PANEL` 与「状态一览…」（`ID_M_STATUS`）统一改调 `Pan2Open`；旧 `ShowStatusBox`（MessageBox 版状态框）与旧入口一并退役，`PanOpen` 只保留给 `--panel` 调试口。托盘、条子、热键、消息命令四条入口现在都进同一个面板。
+- 验证：对 `NotchMonMsg` 发 `WM_COMMAND 1010`，2 秒内弹出 840×630 新面板并显示 `5.8.5`（`diag\v585_panel.png`）。
+- 清仓（用户要求"版本只留最新、下次开工干净"）：
+  1. `dist\` 只留 `NotchMon-5.8.5-setup.exe` / `-portable.zip`，5.7.3–5.8.4 共 22 个包全部删除（已全部入库过，历史可 checkout）。
+  2. 删 `ui\ui_proto.exe`（外包原型可执行）：源码、构建脚本、23 张 shots 仍在库里，但不再有第二个 UI 可执行文件让人误开。
+  3. `diag\` 只留脚本（`lswin/grab_panel/click_msg/tbtest/zt/q` 等），截图与临时 exe/o/pdb/合成场景目录清掉，体量 19.8 MB → 1.7 MB；`diag` 本就在 .gitignore。
+  4. `data\export` 清掉空目录，只留真有内容的 3 份；`data\` 本身不入库。
+- 版本与包：`NM_VER_STR` 5.8.4 → **5.8.5**；`NotchMon.exe` 562,688 B / sha `19328138…`；setup 883,712 B（sha `4B75EE47…`）、portable 358,337 B（sha `3591CF7C…`）；`src\backup\new` 与 `restore.ps1` 同步。

@@ -1221,8 +1221,8 @@ static void CardShowRun(void);
 static void CardWriteProg(const wchar_t* label, int sec, long long startUnix);
 static void CardRunText(void);
 static void CardPaint(void);
-static void ShowStatusBox(void);
 static void PanOpen(void);
+static void Pan2Open(void);   // 新版三页签面板：托盘、任务栏条、热键统一走这一个，别再分叉
 static void RunHidden(const wchar_t* cmd);
 
 // 任务二接入：拉起 Optimize.ps1 -Safe
@@ -1442,11 +1442,11 @@ static void ShowTrayMenu(void)
         DoOptimizeDeep();
         break;
     case ID_M_POL:  PolOpen();       break;
-    case ID_M_PANEL:  PanOpen();     break;
+    case ID_M_PANEL:  Pan2Open();    break;
     case ID_M_TB_TASKBAR: SetShowMode(1, true); break;
     case ID_M_TB_NOTCH:   SetShowMode(0, true); break;
     case ID_M_TB_OFF:     SetShowMode(2, true); break;
-    case ID_M_STATUS: ShowStatusBox(); break;
+    case ID_M_STATUS: Pan2Open();    break;   // 旧「状态一览」文本框退役，统一进新面板的现状页
     case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");   break;
     case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");   break;
     case ID_M_LOG:     ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL); break;
@@ -2834,70 +2834,6 @@ static void RunHidden(const wchar_t* cmd)
 }
 
 // 状态一览：托盘菜单里点一下就看，不用去翻日志文件
-static void ShowStatusBox(void)
-{
-    wchar_t buf[1400]; int n = 0;
-    MEMORYSTATUSEX ms; SecureZeroMemory(&ms, sizeof(ms)); ms.dwLength = sizeof(ms);
-    GlobalMemoryStatusEx(&ms);
-
-    n += swprintf_s(buf + n, 1400 - n, L"NotchMon 状态一览\n\n");
-    n += swprintf_s(buf + n, 1400 - n, L"权限：%ls\n",
-                    OptElevated() ? L"管理员（待机列表能清）" : L"普通（待机列表清不了，装一次登录任务即可）");
-    n += swprintf_s(buf + n, 1400 - n, L"可用内存：%.2f GB / 总 %.2f GB\n",
-                    (double)ms.ullAvailPhys / (1024.0 * 1024 * 1024),
-                    (double)ms.ullTotalPhys / (1024.0 * 1024 * 1024));
-    n += swprintf_s(buf + n, 1400 - n, L"常驻采样：%d 档（约 %d 秒）· %d 个进程\n",
-                    g_idleTicks, g_idleTicks * 10, g_idleN);
-
-    unsigned long sensN = 0;
-    {
-        // 用名字数一遍，不依赖 psapi/工具
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap != INVALID_HANDLE_VALUE)
-        {
-            PROCESSENTRY32W pe; SecureZeroMemory(&pe, sizeof(pe)); pe.dwSize = sizeof(pe);
-            if (Process32FirstW(snap, &pe))
-                do { if (!lstrcmpiW(pe.szExeFile, L"NotchMonSens.exe")) sensN++; } while (Process32NextW(snap, &pe));
-            CloseHandle(snap);
-        }
-    }
-    n += swprintf_s(buf + n, 1400 - n, L"传感器：%ls（%lu 个进程）\n",
-                    sensN ? L"在跑" : L"没跑", sensN);
-
-    {
-        HANDLE f = CreateFileW(RESULT_TXT, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f != INVALID_HANDLE_VALUE)
-        {
-            char b[512]; DWORD rd = 0;
-            ReadFile(f, b, sizeof(b) - 1, &rd, NULL);
-            CloseHandle(f);
-            if (rd) b[rd] = 0;
-            wchar_t wb[512];
-            if (rd && MultiByteToWideChar(CP_UTF8, 0, b, (int)rd, wb, 500) > 0)
-            {
-                wb[500] = 0;
-                wchar_t t[20] = L"?", h[80] = L"?";
-                for (wchar_t* p = wb; *p;)
-                {
-                    wchar_t* e = p;
-                    while (*e && *e != L'\r' && *e != L'\n') e++;
-                    wchar_t ln[160]; int len = (int)(e - p); if (len > 150) len = 150;
-                    wcsncpy_s(ln, 160, p, len); ln[len] = 0;
-                    if (!wcsncmp(ln, L"time|", 5)) wcsncpy_s(t, 20, ln + 5, _TRUNCATE);
-                    if (!wcsncmp(ln, L"head|", 5)) wcsncpy_s(h, 80, ln + 5, _TRUNCATE);
-                    p = e; while (*p == L'\r' || *p == L'\n') p++;
-                }
-                n += swprintf_s(buf + n, 1400 - n, L"最近一轮：%ls  %ls\n", t, h);
-            }
-        }
-        else n += swprintf_s(buf + n, 1400 - n, L"最近一轮：还没有结果\n");
-    }
-
-    n += swprintf_s(buf + n, 1400 - n, L"\n注：点「优化」是快车道（秒级，只清待机+收页）；\n要关闲进程走「深度扫描」，那条路会慢几十秒到几分钟。");
-    MessageBoxW(g_msg, buf, L"NotchMon 状态", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-}
-
 static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
@@ -6073,7 +6009,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case ID_M_OPT:  DoOptimize();    return 0;
         case ID_M_POL:  PolOpen();       return 0;
         case ID_M_PANEL:  Pan2Open();    return 0;
-        case ID_M_STATUS: ShowStatusBox(); return 0;
+        case ID_M_STATUS: Pan2Open();    return 0;
         case ID_M_SENSON:  RunHidden(L"schtasks.exe /run /tn NotchMonSens");  return 0;
         case ID_M_SENSOFF: RunHidden(L"schtasks.exe /end /tn NotchMonSens");  return 0;
         case ID_M_LOG:     ShellExecuteW(NULL, L"open", P_OPT_LOG, NULL, g_root, SW_SHOWNORMAL); return 0;

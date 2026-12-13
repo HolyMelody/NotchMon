@@ -65,6 +65,11 @@ static bool ReadAll(const wchar_t* path, std::string* out)
     char buf[4096];
     while (ReadFile(f, buf, sizeof(buf), &n, NULL) && n) out->append(buf, n);
     CloseHandle(f);
+    // 外部编辑器（PowerShell / 记事本）写出的 CSV 可能带 UTF-8 BOM，
+    // 不剥掉的话首行表头会被当成一条版本记录，表里多出「﻿ver」这种假行
+    if (out->size() >= 3 && (unsigned char)out->at(0) == 0xEF &&
+        (unsigned char)out->at(1) == 0xBB && (unsigned char)out->at(2) == 0xBF)
+        out->erase(0, 3);
     return true;
 }
 
@@ -621,8 +626,25 @@ int ExpList(NmProfile* out, int cap)
                             if (c.size() < 5) continue;
                             long long tt = _atoi64(c[0].c_str());
                             if (tt < t0 || tt > t0 + W) continue;
-                            if (c[1] == "clean" && atoi(c[3].c_str()) == 1) ++p.trueSave;
-                            if (c[1] == "rebound") ++p.rebound;
+                            if (c[1] == "clean" && atoi(c[3].c_str()) == 1) {
+                                ++p.trueSave;
+                                // 回弹判定：清理后 5 分钟内可用内存又掉回回收量一半以上 → 这次是"虚回收"
+                                int mb = atoi(c[4].c_str());
+                                if (mb >= 100) {
+                                    double a0 = -1, mn = 1e18;
+                                    long long until = tt + 300;
+                                    for (size_t i = 0; i < smp.size(); ++i) {
+                                        const Samp& s = smp[i];
+                                        if (s.t < tt) continue;
+                                        if (s.t > until) break;
+                                        if (a0 < 0) a0 = s.avail;
+                                        if (s.avail < mn) mn = s.avail;
+                                    }
+                                    if (a0 > 0 && mn < 1e18 && (a0 - mn) > mb * 0.5) ++p.rebound;
+                                }
+                            } else if (c[1] == "rebound") {
+                                ++p.rebound;      // 脚本侧直接记的回弹也算
+                            }
                         }
                     }
                 }
@@ -951,17 +973,18 @@ int ExpExport(wchar_t* outDir, int cap)
         NmProfile ps[EXP_PROF_MAX];
         int n = ExpList(ps, EXP_PROF_MAX);
         md += "## 策略库（全量）\r\n\r\n";
-        md += "| ver | 来源 | 生成 | 可用/待机/冷却 | 窗口 min | 样本 | 结论 | 可用低点差 | 待机峰值差 | 硬缺页差 | 钉住 |\r\n";
-        md += "|---|---|---|---|---|---|---|---|---|---|---|\r\n";
+        md += "| ver | 来源 | 生成 | 可用/待机/冷却 | 窗口 min | 样本 | 结论 | 可用低点差 | 待机峰值差 | 硬缺页差 | 真救 | 回弹 | 钉住 |\r\n";
+        md += "|---|---|---|---|---|---|---|---|---|---|---|---|---|\r\n";
         static const char* cls[5] = { "观察中", "更好", "更差", "不可比", "持平" };
         for (int i = 0; i < n; ++i) {
             char line[260];
             int c = (ps[i].classify >= 0 && ps[i].classify <= 4) ? ps[i].classify : 0;
             _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        "| %s | %s | %s | %d / %d / %d | %d | %d | %s | %+d MB | %+d MB | %+d%% | %s |\r\n",
+                        "| %s | %s | %s | %d / %d / %d | %d | %d | %s | %+d MB | %+d MB | %+d%% | %d | %d | %s |\r\n",
                         ps[i].ver, ps[i].src, ps[i].when, ps[i].aAvail, ps[i].aStandby,
                         ps[i].aCooldown, ps[i].winSec / 60, ps[i].samples, cls[c],
-                        ps[i].availGainMB, ps[i].standbyCutMB, ps[i].hfDeltaPct, ps[i].pinned ? "是" : "");
+                        ps[i].availGainMB, ps[i].standbyCutMB, ps[i].hfDeltaPct,
+                        ps[i].trueSave, ps[i].rebound, ps[i].pinned ? "是" : "");
             md += line;
         }
 

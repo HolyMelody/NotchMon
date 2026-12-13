@@ -418,3 +418,6 @@ schtasks /run /tn NotchMonUI
 - 应用即生效：`ParamReset()` + `LoadGuardCfg()`；手动调参写 `p<时刻>`（src=manual）后走同一条 ExpApply。
 - 行数预算：`nm_panel.cpp` 约 3,300 行（ADR-7 上限抬到 3,600）。
 - 闭环补齐（同日）：到点托盘提醒 / 7 天自动体检 / ★建议与采纳 / 删除所选 / clean 真回收落账 / 调参改动键数提示。
+- 回弹判定（同日）：`ExpList` 扫 `ledger.csv` 的 `clean` 行（ok 且 mb ≥ 100），以该时刻首档样本的可用内存为起点，取其后 300 s 内最小值；`起点 − 最小 > mb × 0.5` 记一次 `rebound`（脚本侧若自己写了 `rebound` 行也累加）。`NmProfile` 增加 `trueSave` / `rebound`，策略表与 `report.md` 各加「真救 / 回弹」两列（13 列）。
+- 外部 CSV 容错（同日）：`ReadAll` 剥 UTF-8 BOM——PowerShell / 记事本改过的 `profiles.csv`、`samples.csv` 首行不会再被当成一条假版本记录。
+- 验证（合成场景 `diag\rb`，自测 `diag\rb_test.cpp`）：`T,clean,optimize,1,400` + 应用后可用 5000→4600，列表打出 `win=469 cls=2 base=1 gain=-400 tn=1 rb=1`；`ExpExport` 出的 `report.md` 表头 13 列、该行「真救 1 / 回弹 1」。真机 `clean` 行尚未产生（没跑完整优化），所以真仓库里两列仍是 0——这是缺观测窗口，不是逻辑没接。

@@ -662,8 +662,12 @@ static void BuildLive()
     s.paramsMeta = (in.paramsMeta ? in.paramsMeta : L"");
     {
         wchar_t b[128];
-        swprintf(b, 128, L"%ls · %ls · 采样 %d s 前", (in.ver ? in.ver : L"?"),
-                 s.paramsSrc.c_str(), in.sampleAgeSec);
+        if (in.scenName && in.scenName[0])
+            swprintf(b, 128, L"%ls · 情境 %ls · 采样 %d s 前", (in.ver ? in.ver : L"?"),
+                     in.scenName, in.sampleAgeSec);
+        else
+            swprintf(b, 128, L"%ls · %ls · 采样 %d s 前", (in.ver ? in.ver : L"?"),
+                     s.paramsSrc.c_str(), in.sampleAgeSec);
         s.meta = b;
     }
     if (in.ver) s.ver = in.ver;
@@ -968,9 +972,13 @@ static void DrawSimple(HDC dc, int W, int H)
                StateFill(ID_BIG, CL::ACC), StateFill(ID_BIG, Adj(CL::ACC, 1.10)));
         TxtL(dc, L"一键优化", bx, by + 6, SZ::S_BIG_W, 26, FS::BIG, true, CL::INK, DT_CENTER);
         const wchar_t* sub = L"秒级 · 上次 1.3 秒";
-        if (g_pull) sub = g_in.actionLive ? L"秒级 · 按一下真跑，进度看脚本" : L"秒级 · 按钮未接线";
-        TxtL(dc, sub, bx, by + 34, SZ::S_BIG_W, 18, FS::BIGSUB, false,
-             Blend(CL::INK, CL::ACC, 0.62), DT_CENTER);
+        COLORREF subCol = Blend(CL::INK, CL::ACC, 0.62);
+        if (g_pull) {
+            // 拒绝也要说人话：不许"点了没反应"（5.9.9 起把原因直接印在这行）
+            if (g_in.actionNote && g_in.actionNote[0]) { sub = g_in.actionNote; subCol = CL::HINT; }
+            else sub = g_in.actionLive ? L"秒级 · 点完立刻出结果" : L"秒级 · 按钮未接线";
+        }
+        TxtL(dc, sub, bx, by + 34, SZ::S_BIG_W, 18, FS::BIGSUB, false, subCol, DT_CENTER);
         AddHit(ID_BIG, bx, by, SZ::S_BIG_W, SZ::S_BIG_H);
     }
 
@@ -2889,6 +2897,12 @@ static void ClickItem(int id)
         // 接入版交给主程序落 ini 并改判据；返回值才是真相，面板按它画
         if (g_pull && g_in.onSwitch) want = g_in.onSwitch(i, want) ? 1 : 0;
         g_sw[i] = (want != 0);
+        Flash(id);
+        return;
+    }
+    // 深度扫描：计划任务长路径，和一键优化（快车道）分开，各自一个真实入口
+    if (id == ID_ACT + 1) {
+        if (g_pull && g_in.onDeep) { if (g_in.onDeep()) Flash(id); return; }
         Flash(id);
         return;
     }

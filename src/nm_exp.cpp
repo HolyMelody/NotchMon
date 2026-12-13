@@ -407,20 +407,39 @@ static int LoadSamples(Samp* out, int cap)
     return n;
 }
 
-void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
-               int commitMB, int cpuPct, int queue)
+// 采样缓冲（文件级静态：ExpSample 攒、ExpSampleFlush 落，两者共用同一份）
+static std::string s_sampPend;
+static int         s_sampN = 0;
+static long long   s_sampAt = 0;
+
+void ExpSampleFlush(void)
 {
-    if (!s_ready) return;
+    if (!s_ready || s_sampN == 0) return;
     wchar_t p[520]; P(p, 520, L"data\\samples.csv");
     if (!Exists(p)) {
         std::string h = "t,avail,standby,free,hardfault,commit,cpu,queue\r\n";
         WriteAll(p, h);
     }
+    // 16 MB 上限：到这里已经能覆盖 50 小时以上；满了就不再长，导出会把明细取走
+    AppendLine(p, s_sampPend, 16LL * 1024 * 1024);
+    s_sampPend.clear();
+    s_sampN = 0;
+    s_sampAt = Now();
+}
+
+void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
+               int commitMB, int cpuPct, int queue)
+{
+    if (!s_ready) return;
+    // 攒批：10 s 一档、攒满 6 档（≈1 分钟）或超过 60 秒才开关一次文件。
+    // 代价：进程被硬杀时最多丢 60 秒；动作账的前窗只要 6 档，召回不受影响。
     char line[120];
     _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%d,%d,%d,%d,%d,%d,%d\r\n",
                 Now(), availMB, standbyMB, freeMB, hardfault, commitMB, cpuPct, queue);
-    // 16 MB 上限：到这里已经能覆盖 50 小时以上；满了就不再长，导出会把明细取走
-    AppendLine(p, line, 16LL * 1024 * 1024);
+    if (s_sampN == 0) s_sampAt = Now();
+    s_sampPend += line;
+    ++s_sampN;
+    if (s_sampN >= 6 || Now() - s_sampAt >= 60) ExpSampleFlush();
 }
 
 void ExpAction(const char* kind, const char* target, int ok, int mb)
@@ -1045,6 +1064,7 @@ int ExpExport(wchar_t* outDir, int cap)
 {
     if (outDir && cap > 0) outDir[0] = 0;
     if (!s_ready) return 0;
+    ExpSampleFlush();          // 导出前把攒着的采样写掉（5.9.9 攒批落盘）
     char stamp[24];
     FmtTime(Now(), "%Y%m%d-%H%M%S", stamp, (int)sizeof(stamp));
     wchar_t dir[520], sw[32];
@@ -1317,7 +1337,7 @@ int ExpExport(wchar_t* outDir, int cap)
 // 这里给每次动作一个主键 t0，前 60 秒 / 后 60 秒的 CPU 均值与峰值都按 t0 去 samples 里切。
 // 写法：动作开始先落一行（后段填 -1）；t0+75 s 之后用 samples 回填。进程中途退出也能在下次启动补上。
 // ---------------------------------------------------------------------------
-static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec";
+static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen";
 
 static void ActSplitAll(const std::string& text, std::vector<std::string>* out)
 {
@@ -1355,18 +1375,20 @@ static int ActCpuAvg(const Samp* sp, int n, long long a, long long b, int* used)
     return cnt ? (int)(sum / cnt) : -1;
 }
 
-static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int sbMB)
+static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int sbMB, const char* scen)
 {
     if (!s_ready) return 0;
     wchar_t p[520]; P(p, 520, L"data\\actions.csv");
     std::string text; ReadAll(p, &text);
     std::vector<std::string> lines; ActSplitAll(text, &lines);
     if (lines.empty() || lines[0].find("t0,") != 0) lines.insert(lines.begin(), std::string(ACT_HEADER));
+    else if (lines[0].find("scen") == std::string::npos) lines[0] = ACT_HEADER;   // 5.9.9 加了第 15 列：老表头就地换掉
 
     long long t0 = Now();
-    char row[200];
-    _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0",
-                t0, kind ? kind : "act", ver ? ver : "-", availMB, sbMB);
+    char row[220];
+    _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0,%s",
+                t0, kind ? kind : "act", ver ? ver : "-", availMB, sbMB,
+                (scen && scen[0]) ? scen : "-");
     lines.push_back(row);
     if (lines.size() > 260) lines.erase(lines.begin() + 1, lines.begin() + (int)(lines.size() - 260));
     WriteAll(p, ActJoinAll(lines));
@@ -1389,12 +1411,13 @@ static int ExpActEndImpl(int ok, int mb)
             // 只收自己开的那一行。重启前留下的空行、别人开的行都不许被这一轮的结论覆盖，
             // 否则「13:00 那一跑」的收益会被写到「12:57 那一跑」头上，账本看起来有数、其实错配。
             if (s_actT0 > 0 && _atoi64(c[0].c_str()) != s_actT0) return 0;
-            char row[200];
+            char row[240];
             _snprintf_s(row, sizeof(row), _TRUNCATE,
-                        "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s",
+                        "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s",
                         c[0].c_str(), c[1].c_str(), c[2].c_str(), c[3].c_str(), c[4].c_str(),
                         c[5].c_str(), c[6].c_str(), c[7].c_str(), c[8].c_str(), c[9].c_str(),
-                        c[10].c_str(), ok, mb, c[13].c_str());
+                        c[10].c_str(), ok, mb, c[13].c_str(),
+                        (c.size() >= 15) ? c[14].c_str() : "-");
             lines[i - 1] = row;
             WriteAll(p, ActJoinAll(lines));
             s_actT0 = 0;
@@ -1445,12 +1468,13 @@ static int ExpActSweepStaleImpl(int minAge)
         int a0 = atoi(c[4].c_str()), a1 = atoi(c[6].c_str());
         int ok = 0, mb = 0;
         if (a0 > 0 && a1 > 0) { int d = a1 - a0; ok = (d >= 100) ? 1 : 0; mb = ok ? d : 0; }
-        char row[220];
+        char row[240];
         _snprintf_s(row, sizeof(row), _TRUNCATE,
-                    "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s",
+                    "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s",
                     c[0].c_str(), c[1].c_str(), c[2].c_str(), c[3].c_str(), c[4].c_str(),
                     c[5].c_str(), c[6].c_str(), c[7].c_str(), c[8].c_str(), c[9].c_str(),
-                    c[10].c_str(), ok, mb, c[13].c_str());
+                    c[10].c_str(), ok, mb, c[13].c_str(),
+                    (c.size() >= 15) ? c[14].c_str() : "-");
         lines[i] = row;
         ++fixed;
     }
@@ -1544,6 +1568,8 @@ static int ExpActLastImpl(NmActionRow* out)
         out->cpuPeak = atoi(c[10].c_str());
         out->ok = atoi(c[11].c_str()); out->mb = atoi(c[12].c_str());
         out->sec = atoi(c[13].c_str());
+        out->scen[0] = 0;
+        if (c.size() >= 15) strncpy_s(out->scen, sizeof(out->scen), c[14].c_str(), _TRUNCATE);
         return 1;
     }
     return 0;
@@ -1558,10 +1584,10 @@ static CRITICAL_SECTION* ActCs(void)
     return &cs;
 }
 
-int ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB)
+int ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, const char* scen)
 {
     CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
-    int r = ExpActBeginImpl(kind, ver, availMB, sbMB);
+    int r = ExpActBeginImpl(kind, ver, availMB, sbMB, scen);
     LeaveCriticalSection(cs); return r;
 }
 

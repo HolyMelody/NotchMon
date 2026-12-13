@@ -134,6 +134,9 @@ static int   g_w = BASE_W, g_h = BASE_H;
 
 // 数据
 static double g_cpu = 0, g_cpuEma = 0, g_memUsed = 0, g_memTotal = 0;
+// 情境（5.9.9）：定义在守护段，动作账与面板要提前用，先给声明
+const char* ScenTag(void);
+const wchar_t* ScenNameW(void);
 static double g_tempPkg = 0;          // HWiNFO 共享内存读到的封装温度，0 = 不可用
 static void HwEnsure(void);
 static void HwPoll(void);
@@ -203,6 +206,8 @@ static DWORD  g_btnLastDown = 0;            // 自己判定双击用（系统双
 // 优化任务的可见状态：跑的时候药丸里有一条周期扫过的高光 + 描边脉动；结束后亮一个对勾再淡出
 static int    g_runState = 0;               // 1 = 扫光在手（默认 2.4 秒自走，不跟脚本时长绑死）
 static DWORD  g_lastOpt = 0;                // 上次触发优化的时间，60 秒内重按只放动画
+static wchar_t g_optNote[96] = L"";         // 上一次"没起来"的原因：面板按钮下方直接显示，消灭"点了没反应"
+static DWORD   g_optNoteAt = 0;
 static DWORD  g_lastDeep = 0;               // 深度扫描自己一份冷却，别被秒级那轮顶掉
 static bool   g_forceHover = false;         // 调试口 NOTCHMON_FORCE_HOVER=1：假装鼠标停在药丸上
 static DWORD  g_runStart = 0;               // 扫光起点
@@ -1321,6 +1326,7 @@ static void DoOptimize(void)
     if (InterlockedCompareExchange(&g_fastBusy, 1, 0) != 0)
     {
         UiLog("fast lane busy\n");
+        wcsncpy_s(g_optNote, 96, L"上一轮还在清（快车道忙），等它收尾", _TRUNCATE); g_optNoteAt = GetTickCount();
         PanToast(L"上一轮还在清，等它跑完");
         CardShowRun();
         return;
@@ -1331,10 +1337,12 @@ static void DoOptimize(void)
     {
         InterlockedExchange(&g_fastBusy, 0);
         UiLog("optimize cool 10s\n");
+        wcsncpy_s(g_optNote, 96, L"刚优化过，10 秒后再试", _TRUNCATE); g_optNoteAt = GetTickCount();
         PanToast(L"刚优化过，10 秒后再试");
         return;
     }
     g_lastOpt = now0 ? now0 : 1;
+    g_optNote[0] = 0; g_optNoteAt = 0;
     PanToast(L"已开始一键优化，几秒出结果");
 
     CardShowRun();                               // 卡片立刻亮，倒计时从这一刻算
@@ -1558,7 +1566,7 @@ static void DoOptimizeDeep(void)
                 // 基线照样先记下来，收尾靠心跳里盯 optimize_result.txt。
                 g_optBaseMB = AvailPhysMB();
                 OptBaseSnap();
-                ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb);
+                ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, ScenTag());
                 g_optHasStamp = FileStampOf(P_RESULT, &g_optResStamp);
                 if (!g_optHasStamp) ZeroMemory(&g_optResStamp, sizeof(g_optResStamp));
                 g_optViaTask = true;
@@ -1610,7 +1618,7 @@ static bool StartScriptDirect(const wchar_t* kScript)
     g_proc = pi.hProcess;
     g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
     OptBaseSnap();                             // 再记一份（待机+零页），见 OptBaseSnap 的实现
-    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb);   // 动作账：先落一行，后段等窗口跑满再回填
+    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, ScenTag());   // 动作账：先落一行，后段等窗口跑满再回填
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
     return true;
 }
@@ -3014,7 +3022,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
     int f0 = OptFreeMB();
     g_optBaseMB = f0;                            // 动作账基线（快车道这条路径也要落账）
     OptBaseSnap();
-    ExpActBegin("clean", "fast", f0, g_optBaseSb);
+    ExpActBegin("clean", "fast", f0, g_optBaseSb, ScenTag());
 
     CardWriteProg(L"清待机", 5, now);
     int denied = 0;
@@ -4022,8 +4030,16 @@ static int PanelOptRun(void)
     g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
     g_optBaseMB = AvailPhysMB();                            // 记账基线（同上）
     OptBaseSnap();
-    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb);   // 动作账（面板直跑这条路）
+    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, ScenTag());   // 动作账（面板直跑这条路）
     GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
+    return 1;
+}
+
+// 面板「一键优化」= 快车道（和托盘菜单同一条路径）：点完立刻出卡，不再投递 2 分钟的计划任务。
+// 拒绝时 DoOptimize 会写 g_optNote，面板把原因直接印在按钮下面，不再"点了没反应"。
+static int PanelFastRun(void)
+{
+    DoOptimize();
     return 1;
 }
 
@@ -4075,6 +4091,117 @@ static int AgentQueue(void)
     if (PdhCollectQueryData(g_pdhQ) != ERROR_SUCCESS) return 0;
     return (int)PdhLL(g_hCpuQ);
 }
+
+// ================= 情境识别（5.9.9） =================
+// 为什么要有这一层：同一台机器，办公和跑 Agent/OCR 的最优阈值本来就不是一组数。
+// 办公时人对卡顿最敏感 → 更早动手、冷却更短；重载时清理会跟计算抢 CPU 与磁盘 → 更晚动手、冷却更长。
+// 判据只用"机器已经在采的量"（CPU 均值、CPU 队列、前台进程族），不新增探针、不新增线程。
+enum { SC_IDLE = 0, SC_OFFICE = 1, SC_HEAVY = 2, SC_N = 3 };
+
+static const wchar_t* kScenName[SC_N] = { L"静置", L"办公", L"重载" };
+static const char*    kScenTag[SC_N]  = { "idle", "office", "heavy" };
+
+static int  g_scen = SC_IDLE;
+static DWORD g_scenAt = 0;
+
+// 前台是不是"文档类"：Word/Excel/PPT/WPS/PDF/编辑器。只认 exe 名，不猜窗口标题。
+static bool FgIsOfficeApp(void)
+{
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (!pid) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    wchar_t exe[320] = L"";
+    DWORD n = 320;
+    bool ok = QueryFullProcessImageNameW(h, 0, exe, &n) != FALSE;
+    CloseHandle(h);
+    if (!ok) return false;
+    const wchar_t* b = wcsrchr(exe, L'\\');
+    b = b ? b + 1 : exe;
+    static const wchar_t* kApp[] = {
+        L"WINWORD.EXE", L"EXCEL.EXE", L"POWERPNT.EXE", L"OUTLOOK.EXE",
+        L"wps.exe", L"wpp.exe", L"et.exe",
+        L"Acrobat.exe", L"AcroRd32.exe", L"FoxitReader.exe", L"SumatraPDF.exe",
+        L"notepad.exe", L"Code.exe", L"Notepad.exe"
+    };
+    for (int i = 0; i < (int)(sizeof(kApp) / sizeof(kApp[0])); ++i)
+        if (_wcsicmp(b, kApp[i]) == 0) return true;
+    return false;
+}
+
+// 1 秒内复用结果：守护拍是 1 Hz，没必要每拍都开一次进程取 exe 名。
+static int ScenNow(void)
+{
+    DWORD now = GetTickCount();
+    if (g_scenAt && now - g_scenAt < 1000) return g_scen;
+    int cores = 8, q = AgentQueue();
+    ParamInt("logical_cores", &cores);
+    if (cores < 1) cores = 1;
+    if (cores > 64) cores = 64;
+
+    // 迟滞：进「重载」要连中 3 拍（CPU>70 或 队列>3×核）；出「重载」要 CPU<60 且队列≤2×核。
+    // 没这一层，编译/杀毒那几分钟里情境会两秒翻一次、阈值跟着抖，比不分档更糟。
+    static int s_heavyHits = 0;
+    bool heavyRaw = (g_cpuEma > 70.0 || q > cores * 3);
+    if (heavyRaw) { if (s_heavyHits < 3) ++s_heavyHits; }
+    else s_heavyHits = 0;
+
+    int s;
+    if (g_scen == SC_HEAVY)
+        s = (g_cpuEma < 60.0 && q <= cores * 2) ? (FgIsOfficeApp() ? SC_OFFICE : SC_IDLE) : SC_HEAVY;
+    else if (s_heavyHits >= 3) s = SC_HEAVY;
+    else if (FgIsOfficeApp())  s = SC_OFFICE;
+    else                       s = SC_IDLE;
+
+    if (s != g_scen)
+    {
+        GuardLog(L"情境 | %ls → %ls（CPU %.0f%% · 队列 %d · 阈值×%.2f/冷却×%.2f）",
+                 kScenName[g_scen], kScenName[s], g_cpuEma, q,
+                 (s == SC_OFFICE) ? 1.15 : (s == SC_HEAVY ? 0.80 : 1.00),
+                 (s == SC_OFFICE) ? 0.80 : (s == SC_HEAVY ? 1.50 : 1.00));
+    }
+    g_scen = s;
+    g_scenAt = now ? now : 1;
+    return s;
+}
+
+// 三档倍率。数值写在这里、单一口径：面板只展示，不再自己算一套。
+//   办公：更早动手（1.15），冷却更短（0.80）——人对卡顿敏感，宁可多清一次
+//   重载：更晚动手（0.80），冷却更长（1.50）——别跟计算抢 CPU/IO；待机门槛也降（0.80）让"值得清"的标准变松
+static unsigned long long ScenAvailLow(void)
+{
+    static const double k[SC_N] = { 1.00, 1.15, 0.80 };
+    double v = (double)g_cfgAvailMB * k[ScenNow()];
+    return (unsigned long long)(v + 0.5);
+}
+
+static unsigned long long ScenStandbyMin(void)
+{
+    static const double k[SC_N] = { 1.00, 1.00, 0.80 };
+    double v = (double)g_cfgStandbyMB * k[ScenNow()];
+    return (unsigned long long)(v + 0.5);
+}
+
+static DWORD ScenCooldown(bool danger)
+{
+    static const double kNormal[SC_N] = { 1.00, 0.80, 1.50 };
+    static const double kDanger[SC_N] = { 1.00, 1.00, 1.00 };   // 危险区一律不延后
+    double v;
+    if (danger)
+    {
+        v = (double)g_cfgCooldownDanger * kDanger[ScenNow()];
+        return (DWORD)v;
+    }
+    v = (double)g_cfgCooldown * kNormal[ScenNow()];
+    return (DWORD)v;
+}
+
+const char* ScenTag(void) { ScenNow(); return kScenTag[g_scen]; }
+const wchar_t* ScenNameW(void) { ScenNow(); return kScenName[g_scen]; }
+
 
 static int AgentStreams(void)
 {
@@ -4275,15 +4402,18 @@ static void GuardStep(void)
 
     // 扳机不再是“空闲页少”：Windows 拿待机列表当缓存，空闲+零页常年个位数（实测 2 M 时硬缺页才 191/s）。
     // 真卡的状态是“可用内存掉下去 + 硬缺页持续高”，两个条件同时成立并连着 3 拍才动手。
-    if (g_led.availMB >= g_cfgAvailMB)      { g_thrashHits = 0; return; }
+    // 阈值按当前情境取：三档倍率写在 ScenAvailLow/ScenStandbyMin/ScenCooldown 里，单一口径。
+    unsigned long long availLow = ScenAvailLow();
+    if (g_led.availMB >= availLow)      { g_thrashHits = 0; return; }
     // 第 2 行关掉 = 只按"可用掉下去"算，不再要求硬缺页也高（默认开着，两边都成立才动手）
     if (g_ruleOn[1] && g_led.pagesInPerSec < g_cfgPagesIn) { g_thrashHits = 0; return; }
     g_thrashHits++;
     if (g_thrashHits < 3) return;
-    if (g_ruleOn[2] && g_led.standbyNormalMB + g_led.standbyReserveMB < g_cfgStandbyMB) return;
+    if (g_ruleOn[2] && g_led.standbyNormalMB + g_led.standbyReserveMB < ScenStandbyMin()) return;
     if (g_autoHidden) return;                            // 全屏（游戏/演示）时别动
     // 第 6 行：危险区（可用 < 阈值一半）用短冷却，其余用长冷却；关掉就一律长冷却
-    DWORD cdNeed = (g_ruleOn[5] && g_led.availMB * 2 < g_cfgAvailMB) ? g_cfgCooldownDanger : g_cfgCooldown;
+    bool danger = (g_ruleOn[5] && g_led.availMB * 2 < availLow);
+    DWORD cdNeed = danger ? ScenCooldown(true) : ScenCooldown(false);
     if (g_guardLast && now - g_guardLast < cdNeed) return;
 
     // 第 1 行是总闸：关掉就一次都不清（判据照算，状态列仍显示）
@@ -4887,7 +5017,9 @@ static void Panel2Pull(NmPanelInput* in)
     in->rebound = -1;
 
     // 阈值：params.json 优先，读不到才退回 g_cfg*（面板只展示，不改判据）
-    in->availLowMB = (int)g_cfgAvailMB;
+    in->scenName = ScenNameW();
+    in->actionNote = (g_optNoteAt && GetTickCount() - g_optNoteAt < 10000) ? g_optNote : L"";
+    in->availLowMB = (int)ScenAvailLow();
     in->pagesHighPerSec = (int)g_cfgPagesIn;
     in->standbyPurgeMB = (int)g_cfgStandbyMB;
     in->cooldownNormalSec = (int)(g_cfgCooldown / 1000);
@@ -4956,7 +5088,8 @@ static void Panel2Pull(NmPanelInput* in)
         }
     }
     in->actionLive = 1;
-    in->onOpt = PanelOptRun;
+    in->onOpt = PanelFastRun;              // 简版/专业页「一键优化」= 秒级快车道，点完立刻出卡
+    in->onDeep = PanelOptRun;              // 「深度扫描」仍走计划任务那条长路径
     // 窗口控制 / 设置三项：面板只报"点了哪一项"，值从真实状态回读
     in->onClose    = Panel2Close;
     in->cfgLive    = 1;
@@ -6160,6 +6293,7 @@ static void IdleThreadStop(void)
     WaitForSingleObject(g_thIdle, 3000);
     CloseHandle(g_thIdle); g_thIdle = NULL;
     if (g_evIdle) { CloseHandle(g_evIdle); g_evIdle = NULL; }
+    ExpSampleFlush();          // 退出前把攒着的那几档写掉（5.9.9 起采样是攒批落盘的）
     UiLog("idle thread: stopped\n");
 }
 

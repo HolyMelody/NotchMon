@@ -1,4 +1,4 @@
-﻿# 工程账本（ENGINEERING）
+# 工程账本（ENGINEERING）
 
 这份文件是给「下一个接手的人或 AI」看的，不是用户手册。目标只有一个：**换一台机器、换一个 AI，能在不重复踩坑的前提下把定制改完。**
 
@@ -545,6 +545,34 @@ schtasks /run /tn NotchMonUI
 - 验证：`NotchMon 5.9.5` 部署；面板实拍 `diag\v595_panel.png`（`可用 2248 MB · 待机 1142 MB · CPU 92% · 温度 47℃`）。
 - 版本与包：`NotchMon.exe` 569,344 B。
 
+## v5.9.9（2026-12-13）情境分档、动作账带场景、采样攒批
+
+**一、为什么**
+
+- 一套阈值管所有负载：办公要"更早动手"，跑 Agent/OCR 要"更少打扰"，二者方向相反。没有情境这一维，所有"最优"都是混合负载下的折中。
+- 面板"一键优化"投递的是 2 分钟计划任务，托盘"优化"是 0.2 秒快车道；且 `PanelOptRun` 在"上一轮还在跑"时 `return 0`，面板只闪一下 —— 用户看到"点了没反应"。
+- 采样每拍开一次文件，`slow sample 1328 ms（落盘 1172）` 就是写盘尖峰。
+
+**二、改法**
+
+- `ScenNow()`：CPU 均值 >70% 或队列 >3×核 → heavy（连中 3 拍才切）；CPU<60% 且队列≤2×核才退出 heavy；前台是 Office/WPS/PDF/编辑器 → office；其余 idle。倍率三对：`avail 1.15/1.00/0.80`、`standby 1.00/1.00/0.80`、`cooldown 0.80/1.00/1.50`。情境变更写 `guard.log`。
+- 有效阈值改为 `ScenAvailLow()` / `ScenStandbyMin()` / `ScenCooldown()`，守护判据与面板显示同源。
+- 动作账 15 列：`ExpActBegin(kind, ver, avail, sb, scen)`；表头就地迁移；`NmActionRow.scen`；面板不管这一列，只用于分析。
+- 面板 `onOpt` → `PanelFastRun`（= `DoOptimize`），`onDeep` → `PanelOptRun`；`g_optNote` 记录拒绝原因，面板按钮副行直接显示。
+- `ExpSample` 攒 6 档/60 秒落盘；`ExpSampleFlush()` 在退出、导出前强制写；`ExpSampleFlush` 与 `ExpSample` 共用文件级缓冲。
+
+**三、验证**
+
+- 编译：三个单元 `-Wall -Wextra` 全 0；链接 583,680 B。
+- 情境：`14:57:25 情境 | 静置 → 重载（CPU 72% · 队列 0 · 阈值×0.80/冷却×1.50）`；迟滞前对照 `14:56:53 → 14:56:59` 两次翻转。
+- 账本：`diag\acttest_root\acttest.exe`（离线，独立 data 目录）输出 15 列表头 + `...,1,120,0,office`。
+- 采样：两分钟内 `samples.csv` 只在 ~60 秒处 +6 行。
+
+**四、版本与包**
+
+- `NM_VER_STR` → **5.9.9**；`NotchMon.exe` **583,680 B**（sha `87372A8921D0C9F03B550879C200A13EC36791CA46833DA13D0B7C20A4E5710B`）。
+- `dist\NotchMon-5.9.9-setup.exe` **925,184 B**（sha `395A2B378B4A7A34BF2AB00E08A6D94E6EEE4040CE15C4E20F9FE7551B719ECE`）、`-portable.zip` **378,116 B**（sha `6E3AD8CB844E4C9BBFFF89F90C8D35D73525B3D9723BB4D889325642382DC6CC`）。
+- `src\backup\restore.ps1` 的 `[new]` 已更新到 583,680 / 新 sha，`-Check` 六件全绿。
 ## v5.9.8（2026-12-13）瞬时收益 ≠ 留存收益：页脚同时报两个数；修掉宽字符 `%s` 拼串
 
 **一、问题（用真数据发现的）**

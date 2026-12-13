@@ -27,6 +27,7 @@ struct NmPanelInput
     int      admin;                 // 1=管理员
     int      iniFallback;           // 参数来自 NotchMon.ini 而不是 params.json
     const wchar_t* paramsMeta;      // L"16 项 · 10 秒前" / L"7 项 · 3 天前"
+    const wchar_t* scenName;        // L"静置" / L"办公" / L"重载"（5.9.9 起；空=未接入）
 
     // 状态带 12 格
     int      cpuPct, memPct;
@@ -84,7 +85,9 @@ struct NmPanelInput
 
     // 动作面：真跑起来才算 actionLive；nil / 0 时按钮只闪一下，不摆假进度
     int      actionLive;            // 1=动作按钮已接真实入口（P2b）
-    int    (*onOpt)(void);          // 一键优化；返回 1=已启动 / 0=没起来（上一轮在跑、任务起不来）
+    int    (*onOpt)(void);          // 一键优化（快车道）；返回 1=已启动 / 0=没起来
+    int    (*onDeep)(void);         // 深度扫描（计划任务长路径）；nil = 不响应
+    const wchar_t* actionNote;      // 上一次"没起来"的原因（10 秒内有效；空=没有）
 
     // 窗口控制与设置（P2c）：最小化到托盘 / 关闭面板；nil 时对应按钮置灰不响应
     int    (*onMinimize)(void);     // 收起面板（退回托盘），返回 1=已收

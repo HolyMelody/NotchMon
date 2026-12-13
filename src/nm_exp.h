@@ -83,20 +83,23 @@ int  ExpDerivePair(const char* baseVer, wchar_t* msg, int cap);
 int  ExpExport(wchar_t* outDir, int cap);
 
 // 采样与台账（主程序按拍调用；内部按文件大小轮转，不无限长）
+// 采样默认"攒一批再落盘"：1 拍 1 行、6 行或 60 秒落一次，代价从"每拍一次开关文件"降到"每分钟一次"。
+// 代价要付的：进程被硬杀时最多丢 60 秒样本（动作账的窗口仍然够用，因为 60 s 前窗只需 6 档）。
 void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
                int commitMB, int cpuPct, int queue);
+void ExpSampleFlush(void);      // 导出/退出前强制把攒着的行写掉
 void ExpAction(const char* kind, const char* target, int ok, int mb);
 int  ExpLastAction(const char* kind, int* ok, int* mb, long long* ts);   // 1 = 找到该 kind 的最后一条
 
-// 动作账（data\actions.csv）：一次动作一行，内存 + CPU 双维度
+// 动作账（data\actions.csv）：一次动作一行，内存 + CPU 双维度 + 情境
 struct NmActionRow {
     long long t0, t1;                  // t0 = 动作时刻；t1 = 窗口末尾（t0+75）
-    char kind[16], ver[24];
+    char kind[16], ver[24], scen[12];  // scen = idle / office / heavy（5.9.9 起；老行是空）
     int avail0, sb0, avail1, sb1;      // 可用 / 待机（MB）
     int cpuB, cpuA, cpuPeak;           // 前 60 s 均值 / 后 15–75 s 均值 / 窗口峰值（%，-1=没采到）
     int ok, mb, sec;
 };
-int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB);
+int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, const char* scen);
 int  ExpActEnd(int ok, int mb);
 // 撤掉最后一行的「开头已写、但这一轮压根没跑起来」的待回填行：
 // 计划任务没起来改走直跑时用它，不然账本里会留一条永远填不上的空行。

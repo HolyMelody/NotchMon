@@ -1566,7 +1566,7 @@ static void DoOptimizeDeep(void)
                 // 基线照样先记下来，收尾靠心跳里盯 optimize_result.txt。
                 g_optBaseMB = AvailPhysMB();
                 OptBaseSnap();
-                ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, ScenTag());
+                ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());
                 g_optHasStamp = FileStampOf(P_RESULT, &g_optResStamp);
                 if (!g_optHasStamp) ZeroMemory(&g_optResStamp, sizeof(g_optResStamp));
                 g_optViaTask = true;
@@ -1618,7 +1618,7 @@ static bool StartScriptDirect(const wchar_t* kScript)
     g_proc = pi.hProcess;
     g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
     OptBaseSnap();                             // 再记一份（待机+零页），见 OptBaseSnap 的实现
-    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, ScenTag());   // 动作账：先落一行，后段等窗口跑满再回填
+    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());   // 动作账：先落一行，后段等窗口跑满再回填
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
     return true;
 }
@@ -3022,7 +3022,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
     int f0 = OptFreeMB();
     g_optBaseMB = f0;                            // 动作账基线（快车道这条路径也要落账）
     OptBaseSnap();
-    ExpActBegin("clean", "fast", f0, g_optBaseSb, ScenTag());
+    ExpActBegin("clean", "fast", f0, g_optBaseSb, g_optBaseFz, ScenTag());
 
     CardWriteProg(L"清待机", 5, now);
     int denied = 0;
@@ -3831,6 +3831,61 @@ static void EnsureDefaultIni(void)
 static char     g_paramJs[8192];
 static bool     g_paramOnce = false, g_paramOk = false;
 
+static bool ParamReadInto(const wchar_t* path, char* dst, int cap)
+{
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0;
+    bool ok = ReadFile(f, dst, (DWORD)cap - 1, &n, NULL) != 0 && n > 0;
+    CloseHandle(f);
+    if (ok) dst[n] = 0;
+    return ok;
+}
+
+// 结构上"像一份完整 JSON"：有版本号、有 mem 段、末尾是右花括号。
+// 不引 JSON 解析器（会把 exe 撑大），只判这三种一眼能看出的损坏：
+// 停电写半截、编辑器存成空文件、被别的工具覆写成 "{...}" 以外的东西。
+static bool ParamJsonOk(const char* s)
+{
+    if (!s || !s[0]) return false;
+    if (!strstr(s, "\"param_version\"")) return false;
+    if (!strstr(s, "\"mem\"")) return false;
+    const char* e = s + strlen(s) - 1;
+    while (e > s && (*e == ' ' || *e == '\r' || *e == '\n' || *e == '\t')) --e;
+    return *e == '}';
+}
+
+// 加载（含自愈）：params.json 坏了就用 .bak 顶上并把主文件写回去；
+// 两份都坏才回落 ini。没有这一段，"参数损坏"= 整套判据悄悄变成 ini 默认值，
+// 而面板还写着"参数在生效"。自愈要留一行日志，别做无名英雄。
+static void ParamBoot(void)
+{
+    g_paramOk = false;
+    wchar_t p[520]; PathUnder(p, 520, L"data\\params.json");
+    if (ParamReadInto(p, g_paramJs, (int)sizeof(g_paramJs)) && ParamJsonOk(g_paramJs))
+    {
+        g_paramOk = true;
+        return;
+    }
+    wchar_t b[520]; PathUnder(b, 520, L"data\\params.json.bak");
+    char bak[sizeof(g_paramJs)];
+    if (ParamReadInto(b, bak, (int)sizeof(bak)) && ParamJsonOk(bak))
+    {
+        memcpy(g_paramJs, bak, sizeof(g_paramJs));
+        g_paramJs[sizeof(g_paramJs) - 1] = 0;
+        g_paramOk = true;
+        HANDLE f = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            DWORD n = 0;
+            WriteFile(f, g_paramJs, (DWORD)strlen(g_paramJs), &n, NULL);
+            CloseHandle(f);
+            GuardLog(L"配置 | params.json 损坏或缺失，已从 .bak 恢复");
+        }
+        return;
+    }
+    GuardLog(L"配置 | params.json 与 .bak 都不可用，回落 NotchMon.ini");
+}
 // 应用新策略后必须让这份缓存失效，否则「应用即生效」是假的（P3 加）
 static void ParamReset(void)
 {
@@ -3841,11 +3896,8 @@ static void ParamReset(void)
 static bool ParamInt(const char* key, int* out)
 {
     if (!g_paramOnce) {
-        g_paramOnce = true; g_paramOk = false; wchar_t p[520]; PathUnder(p, 520, L"data\\params.json");
-        HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-        if (f != INVALID_HANDLE_VALUE) { DWORD n = 0;
-            if (ReadFile(f, g_paramJs, sizeof(g_paramJs) - 1, &n, NULL) && n) { g_paramJs[n] = 0; g_paramOk = true; }
-            CloseHandle(f); }
+        g_paramOnce = true;
+        ParamBoot();
     }
     if (!g_paramOk) return false;
     char pat[48]; _snprintf_s(pat, _TRUNCATE, "\"%s\":", key);
@@ -4030,7 +4082,7 @@ static int PanelOptRun(void)
     g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
     g_optBaseMB = AvailPhysMB();                            // 记账基线（同上）
     OptBaseSnap();
-    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, ScenTag());   // 动作账（面板直跑这条路）
+    ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());   // 动作账（面板直跑这条路）
     GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
     return 1;
 }
@@ -4991,13 +5043,15 @@ static void Panel2Pull(NmPanelInput* in)
         int lok = 0, lmb = 0; long long lts = 0;
         if (ExpActLast(&ar) && ar.t0 > 0)
         {
-            in->recycledMB = ar.mb;                                // 可用内存增量（已过 100 MB 线才算真）
+            in->recycledMB = ar.mb;                                // 腾出量（fz 差优先，已过 100 MB 线才算真）
             in->trueSave   = (ar.ok == 1 && ar.mb > 0) ? ar.mb : 0;
             in->cpuBefore  = ar.cpuB;                              // 动作前 60 s 均值（-1=没采到）
             in->cpuAfter   = ar.cpuA;                              // 动作后 15–75 s 均值
             in->cpuPeak    = ar.cpuPeak;
             in->availBefore = ar.avail0; in->availAfter = ar.avail1;   // 可用内存 前→后
             in->sbBefore    = ar.sb0;    in->sbAfter    = ar.sb1;      // 待机+零页 前→后
+            in->fzBefore    = ar.fz0;    in->fzAfter    = ar.fz1;      // 空闲+零页 前→后（腾出）
+            in->hfBefore    = ar.hf0;    in->hfAfter    = ar.hf1;      // 硬缺页 前→后（回灌）
         }
         else if (ExpLastAction("clean", &lok, &lmb, &lts))
         {

@@ -98,8 +98,11 @@ struct NmActionRow {
     int avail0, sb0, avail1, sb1;      // 可用 / 待机（MB）
     int cpuB, cpuA, cpuPeak;           // 前 60 s 均值 / 后 15–75 s 均值 / 窗口峰值（%，-1=没采到）
     int ok, mb, sec;
+    // 5.10.0 起：把"清了多少"换成两个真指标 —— 空闲+零页（立刻能给出去的）与硬缺页率（在等盘的）
+    int fz0, fz1;                     // 空闲+零页 前 / 后 15–75 s（MB，-1=没采到）
+    int hf0, hf1;                     // 硬缺页 前 60 s / 后 15–75 s 均值（次/秒，-1=没采到）
 };
-int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, const char* scen);
+int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, int fzMB, const char* scen);
 int  ExpActEnd(int ok, int mb);
 // 撤掉最后一行的「开头已写、但这一轮压根没跑起来」的待回填行：
 // 计划任务没起来改走直跑时用它，不然账本里会留一条永远填不上的空行。

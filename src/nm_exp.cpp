@@ -759,6 +759,18 @@ int ExpApply(const char* ver, wchar_t* msg, int cap)
     }
     EnsureStandbyMb(&js);
     wchar_t dp[520]; P(dp, 520, L"data\\params.json");
+    // 换稿前留一版：params.json 是所有判据的唯一权威，写坏一次整套阈值就回落 ini。
+    // 只留一版 .bak（不做版本链——历史版本是 params_<ver>.json 的职责），
+    // 并且只在旧稿"像一份完整 JSON"时才覆盖，免得把唯一的好备份写成坏稿。
+    {
+        std::string old;
+        if (ReadAll(dp, &old) && old.size() > 10 &&
+            old.find("\"param_version\"") != std::string::npos)
+        {
+            wchar_t bp[520]; P(bp, 520, L"data\\params.json.bak");
+            WriteAll(bp, old);
+        }
+    }
     if (!WriteAll(dp, js)) {
         if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"写 params.json 失败");
         return 0;
@@ -1330,14 +1342,20 @@ int ExpExport(wchar_t* outDir, int cap)
 
 // ---------------------------------------------------------------------------
 // 动作账 data\actions.csv —— 一行一次动作，内存与 CPU 落在同一行
-// 列：t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec
+// 列：t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a
 //
 // 为什么要有这张表：采样是连续的（samples.csv，10 s 一档），动作是离散的；
 // 只报"可用涨了多少"会漏掉最大的收益维度（CPU），而且脱离窗口就是拿曲线肉眼猜。
 // 这里给每次动作一个主键 t0，前 60 秒 / 后 60 秒的 CPU 均值与峰值都按 t0 去 samples 里切。
+//
+// 5.10.0 起补两对列（只追加在尾部，老行的位置不变）：
+//   fz0/fz1 = 空闲+零页的前后值。清待机只把页从 standby 搬到 free，Available 不变；
+//             要看这次到底"腾出多少立刻能给出去的内存"，只能看这一对。
+//   hf_b/hf_a = 硬缺页率（次/秒）。清理如果有效，后窗的硬缺页必须比前窗低；
+//             没有这一对，任何"收益"都只是读数差，不是收益。
 // 写法：动作开始先落一行（后段填 -1）；t0+75 s 之后用 samples 回填。进程中途退出也能在下次启动补上。
 // ---------------------------------------------------------------------------
-static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen";
+static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a";
 
 static void ActSplitAll(const std::string& text, std::vector<std::string>* out)
 {
@@ -1361,7 +1379,51 @@ static std::string ActJoinAll(const std::vector<std::string>& lines)
     return s;
 }
 
-// CPU 窗口均值：只算 cpu>0 的档（没采到的那一拍不进平均，否则会把均值拉成 0）
+// 表头迁移：老表（14 列 / 15 列）就地换成当前表头。判据用最后一列的名字，
+// 因为以后还会加列——判 "scen" 只能升到 5.9.9，永远追不上。
+static bool ActHeaderOld(const std::string& head)
+{
+    return head.find("t0,") == 0 && head.find("hf_a") == std::string::npos;
+}
+
+// 字段级改写：只动指定列，其余原样保留。
+// 为什么不用 printf 重排整行：5.9.9 的回填重排漏掉了 scen（15 列变 14 列），
+// 而现场没人发现——因为没有任何一处校验列数。以后再加列也不能靠"记得写全"。
+static void ActSet(std::vector<std::string>* c, size_t idx, const char* v)
+{
+    while (c->size() <= idx) c->push_back("-1");
+    (*c)[idx] = (v && v[0]) ? v : "-1";
+}
+
+static void ActSetInt(std::vector<std::string>* c, size_t idx, int v)
+{
+    char b[24];
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%d", v);
+    ActSet(c, idx, b);
+}
+
+static std::string ActRowOf(const std::vector<std::string>& c)
+{
+    std::string s;
+    for (size_t i = 0; i < c.size(); ++i) { if (i) s += ","; s += c[i]; }
+    return s;
+}
+
+// 硬缺页窗口均值：只算 >0 的档（-1 是"这一拍没采到"，0 是"确实没有缺页"——
+// 后者要算进去，否则空闲期的低缺页会被自己的缺失值抬成高缺页）
+static int ActHfAvg(const Samp* sp, int n, long long a, long long b, int* used)
+{
+    long long sum = 0; int cnt = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        if (sp[i].t < a || sp[i].t > b) continue;
+        if (sp[i].hf < 0) continue;
+        sum += sp[i].hf; ++cnt;
+    }
+    if (used) *used = cnt;
+    return cnt ? (int)(sum / cnt) : -1;
+}
+
 static int ActCpuAvg(const Samp* sp, int n, long long a, long long b, int* used)
 {
     long long sum = 0; int cnt = 0;
@@ -1375,20 +1437,32 @@ static int ActCpuAvg(const Samp* sp, int n, long long a, long long b, int* used)
     return cnt ? (int)(sum / cnt) : -1;
 }
 
-static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int sbMB, const char* scen)
+static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int sbMB, int fzMB, const char* scen)
 {
     if (!s_ready) return 0;
     wchar_t p[520]; P(p, 520, L"data\\actions.csv");
     std::string text; ReadAll(p, &text);
     std::vector<std::string> lines; ActSplitAll(text, &lines);
     if (lines.empty() || lines[0].find("t0,") != 0) lines.insert(lines.begin(), std::string(ACT_HEADER));
-    else if (lines[0].find("scen") == std::string::npos) lines[0] = ACT_HEADER;   // 5.9.9 加了第 15 列：老表头就地换掉
+    else if (ActHeaderOld(lines[0]))
+    {
+        lines[0] = ACT_HEADER;   // 老表头就地迁移（追到 hf_a 为止）
+        // 老数据行补齐到 19 列（补 -1 = 未知）。不补的话，同一张表里"表头 19 列、数据 14 列"，
+        // 任何按列号取值的脚本都会在最后几列拿到空字符串，错得悄无声息。
+        for (size_t i = 1; i < lines.size(); ++i)
+        {
+            std::vector<std::string> c; SplitCSV(lines[i], &c);
+            if (c.size() < 14) continue;
+            while (c.size() < 19) c.push_back("-1");
+            lines[i] = ActRowOf(c);
+        }
+    }
 
     long long t0 = Now();
-    char row[220];
-    _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0,%s",
+    char row[260];
+    _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0,%s,%d,-1,-1,-1",
                 t0, kind ? kind : "act", ver ? ver : "-", availMB, sbMB,
-                (scen && scen[0]) ? scen : "-");
+                (scen && scen[0]) ? scen : "-", fzMB);
     lines.push_back(row);
     if (lines.size() > 260) lines.erase(lines.begin() + 1, lines.begin() + (int)(lines.size() - 260));
     WriteAll(p, ActJoinAll(lines));
@@ -1411,14 +1485,9 @@ static int ExpActEndImpl(int ok, int mb)
             // 只收自己开的那一行。重启前留下的空行、别人开的行都不许被这一轮的结论覆盖，
             // 否则「13:00 那一跑」的收益会被写到「12:57 那一跑」头上，账本看起来有数、其实错配。
             if (s_actT0 > 0 && _atoi64(c[0].c_str()) != s_actT0) return 0;
-            char row[240];
-            _snprintf_s(row, sizeof(row), _TRUNCATE,
-                        "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s",
-                        c[0].c_str(), c[1].c_str(), c[2].c_str(), c[3].c_str(), c[4].c_str(),
-                        c[5].c_str(), c[6].c_str(), c[7].c_str(), c[8].c_str(), c[9].c_str(),
-                        c[10].c_str(), ok, mb, c[13].c_str(),
-                        (c.size() >= 15) ? c[14].c_str() : "-");
-            lines[i - 1] = row;
+            ActSetInt(&c, 11, ok);
+            ActSetInt(&c, 12, mb);
+            lines[i - 1] = ActRowOf(c);
             WriteAll(p, ActJoinAll(lines));
             s_actT0 = 0;
             return 1;
@@ -1466,16 +1535,16 @@ static int ExpActSweepStaleImpl(int minAge)
         if (t1 <= 0) continue;                                   // 窗口还没跑满：交给回填
         if (now - t1 < minAge) continue;
         int a0 = atoi(c[4].c_str()), a1 = atoi(c[6].c_str());
-        int ok = 0, mb = 0;
-        if (a0 > 0 && a1 > 0) { int d = a1 - a0; ok = (d >= 100) ? 1 : 0; mb = ok ? d : 0; }
-        char row[240];
-        _snprintf_s(row, sizeof(row), _TRUNCATE,
-                    "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s",
-                    c[0].c_str(), c[1].c_str(), c[2].c_str(), c[3].c_str(), c[4].c_str(),
-                    c[5].c_str(), c[6].c_str(), c[7].c_str(), c[8].c_str(), c[9].c_str(),
-                    c[10].c_str(), ok, mb, c[13].c_str(),
-                    (c.size() >= 15) ? c[14].c_str() : "-");
-        lines[i] = row;
+        // 有 fz 前后值就以 fz 为准（清待机时可用不涨，只有 fz 涨）；没有才退回可用差
+        int fz0 = (c.size() >= 17) ? atoi(c[15].c_str()) : -1;
+        int fz1 = (c.size() >= 17) ? atoi(c[16].c_str()) : -1;
+        int d = -1;
+        if (fz0 >= 0 && fz1 >= 0) d = fz1 - fz0;
+        else if (a0 > 0 && a1 > 0) d = a1 - a0;
+        int ok = (d >= 100) ? 1 : 0, mb = ok ? d : 0;
+        ActSetInt(&c, 11, ok);
+        ActSetInt(&c, 12, mb);
+        lines[i] = ActRowOf(c);
         ++fixed;
     }
     if (fixed) WriteAll(p, ActJoinAll(lines));
@@ -1529,21 +1598,51 @@ static void ExpActFinalizeImpl(void)
             if (smp[k].t < t0 || smp[k].t > t0 + 75) continue;
             if (smp[k].cpu > peak) peak = smp[k].cpu;
         }
-        // 后段的内存读数取窗口末尾最近的一档
-        int avail1 = -1, sb1 = -1;
+        // 后段的内存读数取窗口末尾最近的一档；空闲+零页同样取最近一档
+        int avail1 = -1, sb1 = -1, fz1 = -1;
+        long long bestT = -1;
         for (int k = 0; k < sn; ++k)
         {
-            if (smp[k].t <= t0 + 75) { avail1 = smp[k].avail; sb1 = smp[k].standby; }
+            if (smp[k].t > t0 + 75) continue;
+            if (smp[k].t <= bestT) continue;
+            bestT = smp[k].t;
+            avail1 = smp[k].avail; sb1 = smp[k].standby; fz1 = smp[k].free;
         }
-        char row[220];
-        _snprintf_s(row, sizeof(row), _TRUNCATE,
-                    "%s,%lld,%s,%s,%s,%s,%d,%d,%d,%d,%d,%s,%s,%lld",
-                    c[0].c_str(), t0 + 75, c[2].c_str(), c[3].c_str(), c[4].c_str(), c[5].c_str(),
-                    avail1, sb1, cpuB, cpuA, peak, c[11].c_str(), c[12].c_str(), (long long)75);
-        lines[i] = row;
+        // fz0 由 Begin 落；老行（15 列升级上来的）没有，用 t0 之前最近一档补
+        int fz0 = (c.size() >= 17) ? atoi(c[15].c_str()) : -1;
+        if (fz0 < 0)
+        {
+            long long best0 = -1;
+            for (int k = 0; k < sn; ++k)
+            {
+                if (smp[k].t > t0 || smp[k].t < t0 - 120) continue;
+                if (smp[k].t <= best0) continue;
+                best0 = smp[k].t; fz0 = smp[k].free;
+            }
+        }
+        int hfB = ActHfAvg(smp.data(), sn, t0 - 60, t0, NULL);
+        int hfA = ActHfAvg(smp.data(), sn, t0 + 15, t0 + 75, NULL);
+
+        ActSetInt(&c, 1, (int)(t0 + 75));
+        ActSetInt(&c, 6, avail1);
+        ActSetInt(&c, 7, sb1);
+        ActSetInt(&c, 8, cpuB);
+        ActSetInt(&c, 9, cpuA);
+        ActSetInt(&c, 10, peak);
+        ActSetInt(&c, 13, 75);
+        ActSetInt(&c, 15, fz0);
+        ActSetInt(&c, 16, fz1);
+        ActSetInt(&c, 17, hfB);
+        ActSetInt(&c, 18, hfA);
+        lines[i] = ActRowOf(c);
         dirty = true;
     }
-    if (dirty) WriteAll(p, ActJoinAll(lines));
+    if (dirty)
+    {
+        // 老表头也要跟着迁移：回填会往行尾追加 fz/hf，表头不换就会"列数比表头多 4"
+        if (!lines.empty() && ActHeaderOld(lines[0])) lines[0] = ACT_HEADER;
+        WriteAll(p, ActJoinAll(lines));
+    }
 }
 
 static int ExpActLastImpl(NmActionRow* out)
@@ -1568,6 +1667,9 @@ static int ExpActLastImpl(NmActionRow* out)
         out->cpuPeak = atoi(c[10].c_str());
         out->ok = atoi(c[11].c_str()); out->mb = atoi(c[12].c_str());
         out->sec = atoi(c[13].c_str());
+        out->fz0 = out->fz1 = out->hf0 = out->hf1 = -1;
+        if (c.size() >= 17) { out->fz0 = atoi(c[15].c_str()); out->fz1 = atoi(c[16].c_str()); }
+        if (c.size() >= 19) { out->hf0 = atoi(c[17].c_str()); out->hf1 = atoi(c[18].c_str()); }
         out->scen[0] = 0;
         if (c.size() >= 15) strncpy_s(out->scen, sizeof(out->scen), c[14].c_str(), _TRUNCATE);
         return 1;
@@ -1584,10 +1686,10 @@ static CRITICAL_SECTION* ActCs(void)
     return &cs;
 }
 
-int ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, const char* scen)
+int ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, int fzMB, const char* scen)
 {
     CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
-    int r = ExpActBeginImpl(kind, ver, availMB, sbMB, scen);
+    int r = ExpActBeginImpl(kind, ver, availMB, sbMB, fzMB, scen);
     LeaveCriticalSection(cs); return r;
 }
 

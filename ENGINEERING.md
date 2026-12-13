@@ -674,3 +674,30 @@ schtasks /run /tn NotchMonUI
 - 版本与包：`NM_VER_STR` → **5.9.6**；`NotchMon.exe` 577,024 B（sha `94CCFA92…20A3216A`）；`NotchMonSens.exe` 43,008 B（sha `6F50692A…29146C80`）、`NotchMonGuard.exe` 44,032 B（sha `5F9E384B…5DCA1634`）、`Optimize.ps1` 47,989 B（sha `ED0F5DDB…CCABC7AA`）、`IdleScan.ps1` 34,376 B（sha `30AAB5F6…57B20738`）、`nm.exe` 27,136 B；`dist\NotchMon-5.9.6-setup.exe` **913,920 B**（sha `7CF2EE14F81B74D9D7758830308C2853D45D9851750315F60687CADDE69824FE`）、`-portable.zip` **373,077 B**（sha `5DECE4E944B0139ED8ADC28295E0A6997B948DF727E949F7A2028222EDD2325C`）；5.9.5 两包已删（旧包入库留档）。`src\backup\new\` 六件已同步，`restore.ps1 -Check` 的 `[new]` 全绿、盘上六件"是这一套"。
 - 出包脚本跑时 `installer\Installer.cpp:12` 有一条 `UNICODE redefined`（命令行的 `-DUNICODE` 与源码里的 `#define UNICODE` 重复）——历史写法，不影响产物，未在 5.9.6 动（改安装器要重测 UAC 与卸载，不在"稳定性优先"的窗口里）。
 
+
+## 5.10.0（2026-12-13）M1：账本换尺子
+
+**一、动作账 19 列（追加式）**
+
+- `ACT_HEADER` → `...,scen,fz0,fz1,hf_b,hf_a`；`ExpActBegin` 增 `fzMB` 参数（4 个调用点都传 `g_optBaseFz`）。
+- `ExpActFinalizeImpl` 回填 `fz1`（窗口末最近一档的 `free`）、`hf_b`（t0−60…t0）、`hf_a`（t0+15…t0+75）；`fz0` 缺失时用 t0 前最近一档补。
+- 回填/收尾/自愈全部改为字段级改写（`ActSet/ActSetInt/ActRowOf`），不再用 printf 重排。**修掉 5.9.9 的真 bug：回填格式串只有 14 个占位符，`scen` 被丢掉。**
+- 表头迁移判据 `ActHeaderOld` 追 `hf_a`，并在迁移时把老数据行补 `-1` 到 19 列。
+
+**二、params.json 自愈**
+
+- `ParamReadInto / ParamJsonOk / ParamBoot`：校验 `param_version` + `mem` + 末尾 `}`；坏则读 `.bak` 并写回主文件、`GuardLog` 留一行；两份都坏才回落 ini。
+- `ExpApply` 覆盖前把旧稿存 `params.json.bak`（仅当旧稿含 `param_version`）。
+
+**三、文案与口径**
+
+- `Optimize.ps1`：新增 `FzMB`（WMI `Win32_PerfRawData_PerfOS_Memory.FreeAndZeroPageListBytes`）；两处清待机记账改 fz 差，日志与结果行同步改词。
+- `nm_panel.cpp` 页脚：`腾出 ±X MB · 缺页 A→B/s（降 C% / 未降）`。
+
+**四、验证**
+
+- 三单元 `-Wall -Wextra` 全空；`NotchMon.new.exe` 588,800 B，sha `13A065BBFC12157D527E17D292D09FFEC8DEC45A2C329006902287517F0280C7`。
+- 离线单测 `diag\acttest_root\acttest.exe`：老 15 列表 + 100 秒前旧行 → 回填后行 `...,office,200,720,1900,800`，表头 19 列；新开行 19 列齐全。
+- 自愈实测：`params.json` 写成 `{"param_version":"p0",` → 重启后 `diag\guard.log`：`17:53:53 配置 | params.json 损坏或缺失，已从 .bak 恢复`；恢复件与 `.bak` 同哈希 `78703F4AEC30D3A41E70E7910DAAF4A2681CE1183BFD0999B2CE67F2EE20AC99`。
+- 部署：PID 26044，`Responding=True`；`src\backup\new\NotchMon.exe` 已同步。
+- 待补：真实点击一次的端到端行（fz/hf 四数）与页脚截图。

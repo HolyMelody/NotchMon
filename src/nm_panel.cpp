@@ -1020,20 +1020,36 @@ static void DrawSimple(HDC dc, int W, int H)
             if (g_in.recycledMB < 0) {
                 last = L"上一轮 · 还没跑过（点一键优化，收益会记成一行）";
             } else {
-                // 两个数必须分开写：`mb` 是脚本收尾那一刻的可用增量（瞬时），
+                // 两个数必须分开写：`mb` 是脚本收尾那一刻的腾出量（瞬时），
                 // `avail1-avail0` 是 75 秒窗口关掉时的净留存。实测同一跑 1009 vs 191——
                 // 只写前者，用户看到的是"救了 1 GB"，其实一分钟后只剩 191 MB。
-                // 窗口没跑满（availAfter<=0）时不估算，退回只写瞬时值。
-                const wchar_t* kWord = L"救回 ";
+                // 5.10.0 起再加一维：腾出量以"空闲+零页"为准。清待机只是把页从 standby
+                // 搬到 free，可用内存不变（Available = standby + free + zero，官方口径 + 实测），
+                // 用可用差记功是归因错误。窗口没跑满时不估算，退回只写瞬时值。
+                int fzd = (g_in.fzBefore >= 0 && g_in.fzAfter >= 0) ? (g_in.fzAfter - g_in.fzBefore) : -99999;
                 int net = (g_in.availBefore > 0 && g_in.availAfter > 0) ? (g_in.availAfter - g_in.availBefore) : -99999;
                 last = L"上一轮 · ";
-                if (net > -99999) {
-                    // 不要用 swprintf 的 %s 拼宽字符串：mingw 走 MS 语义，%s 是窄串，
-                    // 传 wchar 的 c_str() 只会读到首字符（实测把 1009 打成了 "1"）。
-                    // 宽字符世界一律直接拼 std::wstring，别再靠近似格式符。
-                    last += L"瞬时 " + Mm(g_in.recycledMB) + L" · 净 " + Mm(net) + L" MB";
+                if (fzd > -99999) {
+                    wchar_t nb[32];
+                    swprintf(nb, 32, L"%+d", fzd);
+                    last += L"腾出 " + std::wstring(nb) + L" MB";
+                } else if (net > -99999) {
+                    wchar_t nb[32];
+                    swprintf(nb, 32, L"%+d", net);
+                    last += L"可用 " + std::wstring(nb) + L" MB（fz 未采到）";
                 } else {
-                    last += kWord + Mm(g_in.recycledMB) + L" MB";
+                    last += L"腾出 " + Mm(g_in.recycledMB) + L" MB";
+                }
+                // 硬缺页维度：清理有效的判据不是"腾出多少"，而是后窗缺页比前窗低。
+                // 缺页不降 = 这次动作只是把缓存搬了个家，账上要如实写出来。
+                if (g_in.hfBefore >= 0 && g_in.hfAfter >= 0) {
+                    wchar_t hb[112];
+                    if (g_in.hfBefore > 0) {
+                        int drop = (int)(100.0 * (g_in.hfBefore - g_in.hfAfter) / g_in.hfBefore);
+                        if (drop > 0) swprintf(hb, 112, L" · 缺页 %d→%d/s（降 %d%%）", g_in.hfBefore, g_in.hfAfter, drop);
+                        else          swprintf(hb, 112, L" · 缺页 %d→%d/s（未降）", g_in.hfBefore, g_in.hfAfter);
+                    } else swprintf(hb, 112, L" · 缺页 %d→%d/s", g_in.hfBefore, g_in.hfAfter);
+                    last += hb;
                 }
                 // CPU 维度：前 60 秒均值 → 后 15–75 秒均值，再加窗口峰值。缺数就如实说，不估算
                 wchar_t cb[96];

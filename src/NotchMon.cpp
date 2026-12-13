@@ -5714,7 +5714,6 @@ static void TbRaise(void)
 // 挂在条子上时，条子一没，定时器跟着没，自愈逻辑永远等不到下一次机会。
 static void TbTick(void)
 {
-    SampleCpu(); SampleMem();
     HwEnsure();
     HwPoll();
     if (!TbEnsure()) return;
@@ -5891,6 +5890,11 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 1)
         {
+            // CPU/内存 1 Hz 采样放在这里，而不是任务栏条的健康拍里 ——
+            // 条只在「任务栏形态」下 1 Hz 跑，切到刘海/关闭形态后 g_cpuEma 会一直是 0，
+            // 实验台的 cpu 列整段写成 0，两窗 CPU 均值差必超 25%，于是所有策略都被判「不可比」。
+            SampleCpu(); SampleMem();
+
             // 优化结果落地就弹自绘卡片（脚本写文件 → 这里 1 秒内发现）
             CardPoll();
 

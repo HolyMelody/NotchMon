@@ -444,3 +444,13 @@ schtasks /run /tn NotchMonUI
 - 版本与包：`NM_VER_STR` 5.8.2 → **5.8.3**；`NotchMon.exe` 564,736 B / sha `1F0902AB…`；`dist\NotchMon-5.8.3-setup.exe` 885,760 B（sha `E9BF4B53…`）、`-portable.zip` 359,005 B（sha `9D98B8A3…`）；`src\backup\new\NotchMon.exe` 与新 size/sha 同步，`restore.ps1 -Check` 六件全绿。
 - 慢拍探针（同日）：`WM_TIMER` 里 `w==4`（10 s 档采样）与消息窗 `w==12`（1 s 健康拍）各加一段计时，单次 ≥200 ms 记 `slow timer4/timer12 N ms`。实测 timer4 在 200–266 ms（`IdleSample` 枚举 130 进程 + 写 `idle_hist.txt`），满载时整拍可到 2 s 以上；这是 UI 线程当前唯一的已知长活，去向是搬出消息循环，不在本期强改。
 - 探针非白留：`ui.log` 与 `ui.log.old` 两份合起来，能直接对上 `slow timer4` / `ui stall` / `covered by a topmost window` / `bar window recreated` 四类事件的先后顺序。
+
+## v5.8.4（2026-12-13）实验台"收益 0"的真因：指标采样被显示形态绑架
+
+- 现场：`profiles.csv` 4 份策略，最新两份（`p20261212195519` 钉住、`p20261213031956` 生效）实验台都写「不可比」、窗口 30/30、收益 `+0 / +0`；`samples.csv` 556 档里 368 档 `cpu=0`，连续段 03:19–08:50。
+- 根因：CPU/内存 1 Hz 采样原来放在 `TbTick()`（任务栏条的健康拍）里，而 `TbTick` 只在 `g_showMode==1` 时跑；切到刘海 / "都不显示"后 `g_cpuEma` 一直是 0。等长窗口对比拿两窗 CPU 均值判负载，一边 0 一边 52%，必然 >25% → `classify=3` 不可比 → 收益清零。0 不是"没效果"，是"没数据"。
+- 修法一（采样与形态解耦）：`SampleCpu()` / `SampleMem()` 从 `TbTick` 移到 `NoteProc` 的 1 Hz 主定时器（`w==1` 开头），任何显示形态下都采；`TbTick` 只读 `g_cpuEma`。实测重启后 `samples.csv` 立即恢复非 0（57–100）。
+- 修法二（新增结论档 `数据不足`）：`nm_exp.cpp` 判定加覆盖门槛——30 分钟窗口两窗各应有 180 档，**任一窗 <90 档**或**三分之一以上档 `cpu<=0`** → `classify=5`「数据不足」、`hasBase=0`、收益置 0，不再冒充"不可比"。面板 `ClsTxt` 扩到 6 档，`classify==5` 时收益显示 `—`；`report.md` 的结论文案同步。旧的假结论因此会从"不可比"变成"数据不足"，指回真问题。
+- 验证：`-O2` 编过；运行时 `NotchMon 5.8.4`；`samples.csv` 新档 `cpu` 非 0；`ui.log` 正常记 `taskbar: covered ... raise again`。
+- 顺带记下一个更硬的边界：满载（CPU 100%、队列 30+）时 `slow timer4` 实测 **7125 ms / 15985 ms**，`ui recovered after 15985 ms` —— 条子在这段时间停画。这是论文 §6 待补第 3 条（把 `IdleSample` 与脚本拉起搬出消息循环）的直接证据。
+- 版本与包：`NM_VER_STR` 5.8.3 → **5.8.4**；`NotchMon.exe` 564,736 B / sha `96A41CE5…`；`dist\NotchMon-5.8.4-setup.exe` 885,760 B（sha `E5CD22DD…`）、`-portable.zip` 359,145 B（sha `EC8973F4…`）；`src\backup\new\NotchMon.exe`、`restore.ps1` 的 size/sha 已同步，`-Check` 六件全绿。

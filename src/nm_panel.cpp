@@ -1855,8 +1855,8 @@ static std::wstring Wc(const char* s)
 
 static const wchar_t* ClsTxt(int c)
 {
-    static const wchar_t* t[5] = { L"观察中", L"更好", L"更差", L"不可比", L"持平" };
-    return t[(c >= 0 && c <= 4) ? c : 0];
+    static const wchar_t* t[6] = { L"观察中", L"更好", L"更差", L"不可比", L"持平", L"数据不足" };
+    return t[(c >= 0 && c <= 5) ? c : 0];
 }
 static COLORREF ClsColor(int c)
 {
@@ -2037,7 +2037,7 @@ static void DrawLab(HDC dc, int W, int H)
                  (i == best) ? CL::HINT : ClsColor(p->classify), DT_LEFT);
             {
                 std::wstring gain = L"—";
-                if (p->classify != 0) {
+                if (p->classify != 0 && p->classify != 5) {
                     gain = (p->availGainMB >= 0 ? L"+" : L"") + Num(p->availGainMB) + L" / "
                          + (p->standbyCutMB >= 0 ? L"+" : L"") + Num(p->standbyCutMB);
                 }

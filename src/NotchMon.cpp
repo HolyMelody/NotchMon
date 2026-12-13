@@ -5999,6 +5999,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == 3) AnimHover();
         else if (w == 4)
         {
+            DWORD _t4 = GetTickCount();
             // agent 模式（自身让路）：10 秒这一档照旧采，但整段采样用最低优先级跑完再还回去。
             // 不因为忙就把档位拉长：判闲窗口按“一档 10 秒”算（idle_hist 的 interval=10、ticksSeen×10 秒），
             // 拉长档位省下的只有 30 ms/10 s，代价是历史语义错位，不划算。
@@ -6018,6 +6019,8 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
             SetThreadPriority(GetCurrentThread(), prio);
             if (g_expReady) LabTick();          // 面板不开也要提醒 / 定期体检
             AgentTick();
+            DWORD _d4 = GetTickCount() - _t4;
+            if (_d4 >= 200) UiLog("slow timer4 %lu ms（主循环被这段卡住）\n", _d4);
         }
         return 0;
     case WM_DISPLAYCHANGE:
@@ -6088,7 +6091,14 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         }
         return 0;
     case WM_TIMER:
-        if (w == 12) { TbTick(); return 0; }   // 任务栏条的 1 Hz 健康拍（常驻，跟着条子消失也不停）
+        if (w == 12)
+        {
+            DWORD t12 = GetTickCount();
+            TbTick();
+            DWORD d12 = GetTickCount() - t12;
+            if (d12 >= 200) UiLog("slow timer12 %lu ms（健康拍卡住）\n", d12);
+            return 0;
+        }
         // 150 ms 的 z 序守卫：任务栏一被抬到最顶就把条子盖住，等下一拍 1 秒太久了，
         // 人眼能看见"闪掉一下"。这里只做最便宜的那件事，不采样、不排版。
         if (w == 13) { if (g_showMode == 1) TbRaise(); return 0; }

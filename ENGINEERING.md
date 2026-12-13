@@ -1,4 +1,4 @@
-# 工程账本（ENGINEERING）
+﻿# 工程账本（ENGINEERING）
 
 这份文件是给「下一个接手的人或 AI」看的，不是用户手册。目标只有一个：**换一台机器、换一个 AI，能在不重复踩坑的前提下把定制改完。**
 
@@ -441,4 +441,6 @@ schtasks /run /tn NotchMonUI
 - 已知边界（写进文档不出门）：UI 线程 2–8 s 级长阻塞时条子跟着停画，任何守卫都无效；`ui stall` 看门狗已记录，下一步是把进程枚举与脚本拉起移出消息循环。
 - 顺手修一处假警报：简版状态句原用「空闲（零页）<100 MB」判危险、「待机≥阈值」判开始紧，实测 `可用 4840 MB / 待机 3992 MB` 被喊「开始紧」、`可用 4074 MB` 被喊「危险」。改为：危险 = commit ≥95% 或可用 < 阈值一半；开始紧 = 可用 < 阈值或护栏已介入。真机复验显示「还够用」。
 - 论文同步：`docs\UI-最终方案.md` 从"给外包的施工图 v1"改写为"已建成 v2"，新增 §1 八条被真机推翻的判断、§5 任务栏条根因与修法、§6 验收现状（已过 8 条 / 待补 3 条）、§7 三条教训。
-- 版本与包：`NM_VER_STR` 5.8.2 → **5.8.3**；`NotchMon.exe` 564,736 B / sha `6EB774B0…`；`dist\NotchMon-5.8.3-setup.exe` 885,760 B（sha `157E1890…`）、`-portable.zip` 358,986 B（sha `00D06BE3…`）；`src\backup\new\NotchMon.exe` 与新 size/sha 同步，`restore.ps1 -Check` 六件全绿。
+- 版本与包：`NM_VER_STR` 5.8.2 → **5.8.3**；`NotchMon.exe` 564,736 B / sha `1F0902AB…`；`dist\NotchMon-5.8.3-setup.exe` 885,760 B（sha `E9BF4B53…`）、`-portable.zip` 359,005 B（sha `9D98B8A3…`）；`src\backup\new\NotchMon.exe` 与新 size/sha 同步，`restore.ps1 -Check` 六件全绿。
+- 慢拍探针（同日）：`WM_TIMER` 里 `w==4`（10 s 档采样）与消息窗 `w==12`（1 s 健康拍）各加一段计时，单次 ≥200 ms 记 `slow timer4/timer12 N ms`。实测 timer4 在 200–266 ms（`IdleSample` 枚举 130 进程 + 写 `idle_hist.txt`），满载时整拍可到 2 s 以上；这是 UI 线程当前唯一的已知长活，去向是搬出消息循环，不在本期强改。
+- 探针非白留：`ui.log` 与 `ui.log.old` 两份合起来，能直接对上 `slow timer4` / `ui stall` / `covered by a topmost window` / `bar window recreated` 四类事件的先后顺序。

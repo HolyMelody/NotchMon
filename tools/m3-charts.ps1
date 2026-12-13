@@ -236,25 +236,42 @@ foreach ($sc in $scens) {
     $rangeTxt = "左轴 {0}–{1} MB　右轴 0–{2}/s" -f $yBase, $yTop, $hfTop
     $szr = $g1.MeasureString($rangeTxt, $fAxis)
     Txt $g1 $rangeTxt ($bx2 - $szr.Width) ($by1 - 14) $fAxis $cSub
+    if ($srows.Count -eq 1) {
+        Txt $g1 '粗线＝可用　灰虚＝空闲+零页（应清的那根杆）　红线＝硬缺页（右轴）' $bx1 ($by1 - 14) $fAxis $cSub
+    } else {
+        Txt $g1 '每行一组同色：粗线＝可用，细线＝硬缺页（右轴）；多行不叠同一根杆，故不画灰虚' $bx1 ($by1 - 14) $fAxis $cSub
+    }
 
-    # 每行一条时间序列（点与点之间连线＝原始采样，不是拟合）
+    # 每行一条时间序列（点与点之间连线＝原始采样，不是拟合）。同一情境多行时用不同颜色区分，
+    # 否则两条曲线叠在一个坐标系里谁也认不出谁。
+    $pal = @(
+        [System.Drawing.Color]::FromArgb(31, 111, 178),
+        [System.Drawing.Color]::FromArgb(46, 139, 139),
+        [System.Drawing.Color]::FromArgb(120, 100, 200),
+        [System.Drawing.Color]::FromArgb(190, 120, 40)
+    )
     $ci = 0
     foreach ($row in $srows) {
+        $col = $pal[$ci % $pal.Count]
+        $penA = New-Object System.Drawing.Pen $col, 2
+        $penH = New-Object System.Drawing.Pen ([System.Drawing.Color]::FromArgb(200, $col.R, $col.G, $col.B)), 1.7
+        $brushA = New-Object System.Drawing.SolidBrush $col
         $w = $winAll[$ci]
+        $swY = $by1 + 6 + $ci * 14
+        Txt $g1 ("#{0} {1}　fz {2}→{3} MB　hf {4}→{5}/s" -f $row.idx, (TsShort $row.t0), $row.fz0, $row.fz1, $row.hfB, $row.hfA) ($bx1 + 6) $swY $fSmall $brushA
         $ci++
-        if ($w.Count -lt 2) { continue }
+        if ($w.Count -lt 2) { $penA.Dispose(); $penH.Dispose(); $brushA.Dispose(); continue }
         for ($j = 1; $j -lt $w.Count; $j++) {
             $a = $w[$j - 1]; $b = $w[$j]
             $xa = & $xOf ($a.t - $row.t0); $xb = & $xOf ($b.t - $row.t0)
-            $g1.DrawLine($cAvail, $xa, (& $yOf $a.avail), $xb, (& $yOf $b.avail))
-            $g1.DrawLine($cFree, $xa, (& $yOf $a.free), $xb, (& $yOf $b.free))
-            $g1.DrawLine($cHf, $xa, (& $yhfOf $a.hf), $xb, (& $yhfOf $b.hf))
+            $g1.DrawLine($penA, $xa, (& $yOf $a.avail), $xb, (& $yOf $b.avail))
+            if ($srows.Count -eq 1) { $g1.DrawLine($cFree, $xa, (& $yOf $a.free), $xb, (& $yOf $b.free)) }
+            $g1.DrawLine($penH, $xa, (& $yhfOf $a.hf), $xb, (& $yhfOf $b.hf))
         }
         foreach ($s in $w) {
-            $g1.DrawEllipse($cAvail, ((& $xOf ($s.t - $row.t0)) - 1.5), ((& $yOf $s.avail) - 1.5), 3, 3)
+            $g1.FillEllipse($brushA, ((& $xOf ($s.t - $row.t0)) - 1.8), ((& $yOf $s.avail) - 1.8), 3.6, 3.6)
         }
-        $g1.DrawLine($cAxis, $bx1, (& $yOf $row.fz0), $bx2, (& $yOf $row.fz0))
-        Txt $g1 ("#{0} fz0={1} fz1={2}" -f $row.idx, $row.fz0, $row.fz1) ($bx1 + 6) ($by1 + 6) $fSmall $cSub
+        $penA.Dispose(); $penH.Dispose(); $brushA.Dispose()
     }
     $k++
 }
@@ -304,7 +321,7 @@ Txt $g2 'CPU 降 ←' ($bx1 + 4) ($by2 + 6) $fAxis $cSub
 $t2 = '→ CPU 升'
 $sz3 = $g2.MeasureString($t2, $fAxis)
 Txt $g2 $t2 ($bx2 - $sz3.Width) ($by2 + 6) $fAxis $cSub
-Txt $g2 ("右轴 内存留存 {0}…{1} MB　0 线处＝没留存" -f $yLo, $yHi) $bx1 ($by1 - 16) $fAxis $cSub
+Txt $g2 ("纵轴 内存留存 {0}…{1} MB　0 线处＝没留存" -f $yLo, $yHi) $bx1 ($by1 - 16) $fAxis $cSub
 Txt $g2 '左上＝两维都赚（留存正且 CPU 降）' ($bx1 + 8) ($by1 + 8) $fSmall $cSub
 
 foreach ($r in $prows) {

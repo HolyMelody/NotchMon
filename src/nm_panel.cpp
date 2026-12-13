@@ -211,6 +211,7 @@ struct Scen {
     bool iniFallback;
     int  availMB, standbyMB, freeMB, hardFault, cpuPct, memPct;
     int  dpc10, queue, freq, freqMax, temp, handles, user;
+    int  tempMin, tempMax;           // 最近 60 秒温度区间（-1=未知）
     bool tempDead, stale, guardActive, optimizing, zeroProc, failProc;
     int  progPct;
     std::wstring progText;
@@ -614,13 +615,20 @@ static void BuildLive()
     s.freq     = in.freqMHz;
     s.freqMax  = in.freqMaxMHz;
     s.temp     = (in.tempC < 0) ? 0 : in.tempC;
+    s.tempMin  = in.tempMin;
+    s.tempMax  = in.tempMax;
     s.handles  = in.gdiHandles;
     s.user     = in.userHandles;
 
     // 简版三块大字
     s.aAvail   = Mm(in.availMB) + L" MB";
     s.aStandby = Mm(in.standbyMB) + L" MB";
-    s.aTemp    = s.tempDead ? L"—" : (Num(in.tempC) + L"℃");
+    // 温度按 1℃ 粒度采（MSR 就这个粒度），空载时 46/47 来回跳，写死一个数会像"假值"。
+    // 最近一分钟有变化就写区间（46–47℃），没变化写单值——两种都是实测，不估算。
+    if (s.tempDead) s.aTemp = L"—";
+    else if (s.tempMin > 0 && s.tempMax > s.tempMin)
+        s.aTemp = Num(s.tempMin) + L"–" + Num(s.tempMax) + L"℃";
+    else s.aTemp = Num(in.tempC) + L"℃";
 
     // 顶部提示 / 过期横幅（只写有据可查的三种）
     s.topNote.clear();
@@ -869,16 +877,21 @@ static void DrawSimple(HDC dc, int W, int H)
               tone, 0.12, 6, nullptr);
     }
 
-    // 副行：必须有数（可用 / 待机 / 温度），护栏生效补橙色原因
+    // 副行：必须有数（可用 / 待机 / CPU / 温度），护栏生效补橙色原因
     {
-        Seg g[11];
+        Seg g[13];
         int n = 0;
+        wchar_t cb[16];
+        swprintf(cb, 16, L"%d%%", s.cpuPct > 0 ? s.cpuPct : 0);
         g[n++] = { L"可用 ", CL::TXT2, false };
         g[n++] = { s.aAvail.c_str(), CL::TXT, true };
         g[n++] = { L" · 待机 ", CL::TXT2, false };
         g[n++] = { s.aStandby.c_str(), CL::TXT, true };
+        g[n++] = { L" · CPU ", CL::TXT2, false };
+        g[n++] = { cb, CL::TXT, true };
         g[n++] = { L" · 温度 ", CL::TXT2, false };
         g[n++] = { s.aTemp.c_str(), s.tempDead ? CL::DIM : CL::TXT, true };
+        if (s.tempDead) n -= 2;                 // 没有温度就不占位：宁可少一格，也不留"温度 —"这种空话
         if (!s.subWarn.empty()) {
             g[n++] = { L"　", CL::TXT2, false };
             g[n++] = { s.subWarn.c_str(), CL::HINT, false };

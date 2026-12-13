@@ -139,6 +139,32 @@ static void HwEnsure(void);
 static void HwPoll(void);
 static int  HwReadCores(double* out, int cap);
 static double g_temp = 0, g_freq = 0;
+// 温度的"最近一分钟区间"：MSR 只有 1℃ 粒度，空载时 46/47 来回跳，只显示一个数会像是假的。
+// 采样在心跳那一拍推进（每秒一次），面板据此画 46–47℃ 或单值。
+static int  g_tRing[60] = { 0 };
+static int  g_tRingN = 0, g_tRingAt = 0;
+static void TempRingPush(int c)
+{
+    if (c <= 0) return;
+    g_tRing[g_tRingAt] = c;
+    g_tRingAt = (g_tRingAt + 1) % 60;
+    if (g_tRingN < 60) g_tRingN++;
+}
+static void TempRange(int* mn, int* mx)
+{
+    *mn = -1; *mx = -1;
+    if (g_tRingN <= 0) return;
+    int a = 999, b = -999;
+    for (int i = 0; i < g_tRingN; i++)
+    {
+        int v = g_tRing[i];
+        if (v <= 0) continue;
+        if (v < a) a = v;
+        if (v > b) b = v;
+    }
+    if (a == 999 || b == -999) return;
+    *mn = a; *mx = b;
+}
 static bool   g_tValid = false, g_fValid = false;
 static ULONG64 g_pIdle = 0, g_pKern = 0, g_pUser = 0;
 static bool   g_hasPrev = false;
@@ -393,6 +419,7 @@ static void ReadSens(void)
         g_stampSeen = s.stamp;
         g_stampChangeAt = now;
         g_sensStale = false;
+        if (s.valid == 1 && s.tempC > 1.0 && s.tempC < 125.0) TempRingPush((int)(s.tempC + 0.5));
     }
     else if (now - g_stampChangeAt > 15000 && !g_sensStale)
     {
@@ -4620,6 +4647,9 @@ static void Panel2Pull(NmPanelInput* in)
         in->freqMaxMHz = mx;
     }
     in->tempC = g_tValid ? (int)(g_temp + 0.5) : -1;
+    { int mna = -1, mxa = -1; TempRange(&mna, &mxa);
+      in->tempMin = g_tValid ? mna : -1;
+      in->tempMax = g_tValid ? mxa : -1; }
     in->gdiHandles = (int)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
     in->userHandles = (int)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
     in->sampleAgeSec = g_led.at ? (int)((GetTickCount() - g_led.at) / 1000) : -1;

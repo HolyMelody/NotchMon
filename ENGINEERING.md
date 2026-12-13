@@ -528,3 +528,11 @@ schtasks /run /tn NotchMonUI
 - 版本与包：`NotchMon.exe` 568,832 B（sha `9DDC7A91…`）；`dist\NotchMon-5.9.4-setup.exe` 897,536 B（sha `6DF5DA93…`）、`-portable.zip` 366,239 B（sha `904756B3…`）；`Optimize.ps1` 47,313 B（sha `3D2813D6…`）、`IdleScan.ps1` 34,376 B（sha `30AAB5F6…`）；`src\backup\new\` 已同步，`restore.ps1 -Check` 的 `[new]` 六件全绿。
 
 - 补记（同一轮实测，`slow sample` 已拆段）：静置 8 分钟里 6 条慢采样，`量机器 15/125/203/234 ms`，`落盘 125/328/360/750 ms`——慢的不是 PDH 也不是逐进程内存，而是 `samples.csv` 每次 append 都要过一遍杀毒扫描。候选改法是常开句柄（`FILE_SHARE_READ` + 单行写）；评估后**不做**：句柄常开会让导出/外部读取撞共享冲突，与"稳定性高于优化"冲突，留给下一轮单独验证。
+
+## v5.9.5（2026-12-13）简版加 CPU；温度"区间化"并去掉空位
+
+- 简版副行改为 `可用 · 待机 · CPU · 温度`（`Seg` 数组从 11 扩到 13，560 宽实测不换行）；温度断源时 `n -= 2` 把标签与值一起撤掉，不再出现"温度 —"。
+- 温度取证（本轮实测）：`NotchMonSens.exe` pid 15292 自 12-11 21:30 常驻；`reader.log` 显示 `PawnIO open + blob loaded`、`Tjmax=100`、`0x1B1 off=53`；用探针连读共享内存四拍得到 `temp=46/47 valid=1 stamp 134886→134891`（每秒 +1）→ **温度是真的，只是 1℃ 粒度 + 空载稳定**，不是假值。
+- 改法：`NotchMon.cpp` 加 60 拍温度环（心跳那一拍推进，`TempRingPush`），`TempRange` 算出最近一分钟区间，透传到 `NmPanelInput::tempMin/tempMax`；面板 `aTemp` 有起伏写 `46–47℃`，否则单值。
+- 验证：`NotchMon 5.9.5` 部署；面板实拍 `diag\v595_panel.png`（`可用 2248 MB · 待机 1142 MB · CPU 92% · 温度 47℃`）。
+- 版本与包：`NotchMon.exe` 569,344 B。

@@ -37,6 +37,7 @@ struct NmPanelInput
     int      queue;
     int      freqMHz, freqMaxMHz;
     int      tempC;                 // <0 表示通道断
+    int      tempMin, tempMax;      // 最近 60 秒的温度区间（-1=未知）；两者相等就是"稳"，不等就画成 46–47℃
     int      gdiHandles, userHandles;
     int      sampleAgeSec;
 

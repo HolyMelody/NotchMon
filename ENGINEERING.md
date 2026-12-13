@@ -474,3 +474,14 @@ schtasks /run /tn NotchMonUI
 - 验证：`-O2` 编过；`-Wall -Wextra` 无新增告警（存量 42 条＝主程序 32 + 面板 10，均为历史风格类：`misleading-indentation`、`cast-function-type`、`MemLedger` 聚合初始化缺字段、只在调试入口可达的 `Con/Ratio/SaveBmp/FadeOverlay` 与 4 个 shot/selftest 变量）；向 `NotchMonMsg` 发 `WM_COMMAND 1010`，2 秒内弹出 840×630 面板、标题 `5.9.0`（`diag\v590_panel.png`）；`restore.ps1 -Check` 的 `[new]` 六件全绿（`NotchMon.exe` 553,984 B / sha `BFB369F7…`）。
 - 踩坑（务必遵守）：不要用"行号区间"切 `NotchMon.cpp`——`ReadAllLines` 与 `Get-Content` 的计数不一致（6367 vs 5844），硬编码会整段重复、把文件写坏（本轮之前已两次回滚）。可靠做法：改前 `git checkout`；按 `^static void XXX\(...\)$` 内容锚点 + 花括号配平删除，删前 assert 首尾行内容；pattern 带 `$` 结尾，避免误中前向声明。
 - 版本与包：`NM_VER_STR` 5.8.5 → **5.9.0**；`NotchMon.exe` 553,984 B（sha `BFB369F7…`，比 5.8.5 少 8.7 KB）；`dist\NotchMon-5.9.0-setup.exe` 875,008 B（sha `3A317375…`）、`-portable.zip` 354,415 B（sha `16992073…`）；`src\backup\new\NotchMon.exe` 与 `restore.ps1` 第 31 行 size/sha 已同步。
+
+## v5.9.1（2026-12-13）采样搬出界面线程；清理"真回收"有了噪声线；单键候选派生
+
+- 现场（5.9.0 实测）：整机被算满时 `slow timer4` 1328 ms，随之 `ui stall: 2078 ms`、`ui: recovered after 10375 ms`；同一时段的 `slow sample` 一路到 6281 ms。根因是 `IdleSample()`（`NtQuerySystemInformation` 全表 + `EnumWindows` + 写 96 KB `idle_hist.txt`）挂在 10 秒定时器 4 上，跑在界面线程里。
+- 改法一（采样线程）：新增 `IdleThreadProc`，独占 `IdleSample` 与 `ExpSample`，10 秒一档；定时器 4 只剩 `LabTick` + `AgentTick`，`slow timer4` 探针保留。优先级取 `BELOW_NORMAL`——先试过 `LOWEST`，满载会被饿到 6281 ms 才跑完一档，曲线照样稀。
+- 改法二（工作面 / 发布面）：采样线程只写 `g_work[600]`，扫完写完文件才 `IdlePublish()` 整表 `memcpy` 到 `g_idle[600]`（`SRWLOCK` 持有时间＝一次拷贝）。界面读 `IdleSnap()` 拷副本再遍历；`OptFastThread` 的收页循环（`OptTrim` 慢系统调用）同样先拷副本，不持锁做重活。
+- 改法三（一处写）：`Panel2Pull` 原来也调 `ExpSample`（同一档写两次、界面线程被文件 IO 拖），已删；`--panel` / `--panel2` 调试口改走同一个采样线程（否则进程表永远空）。
+- 改法四（收益真值）：`clean` 记账加 100 MB 噪声线（`ok=1` 才算真回收），并同时记"待机+零页 %+d MB"到 `guard.log`；起跑基线 `OptBaseSnap()` 取 `g_led`。之前只判 `d>0`，±几十 MB 抖动都算成功，`trueSave` 会虚高。
+- 改法五（单键候选派生）：`ExpDerivePair(baseVer)` 以已应用策略为底稿，把 `avail_low_mb` 上下各走 128 MB，生成 `d<tag>_<ts>` 两份候选（`src=derive`、`note="派生±128→新/旧"`），只进策略库、不排队、不自动应用；策略库满（`EXP_PROF_MAX+16`）拒绝生成。应用成功后的提示里会带"已派生 N 份候选（未应用）"。自检口 `--derive=<ver>`（只跑一次，写 `ui.log` 后退出）。
+- 验证：`-O2` 编过，`-Wall -Wextra` 32 条与 5.9.0 持平（无新增）；重启后 `ui.log` 有 `idle thread: started (10 s cadence...)`，12 秒内无 `ui stall` / `slow timer4`；`samples.csv` 正常续写（cpu 列非 0）；`--derive=p20261213031956` 实测 `made=2`，生成 `params_da_*.json` / `params_db_*.json`，`profiles.csv` 两行 `derive`，备注 `派生-128→519/647`、`派生+128→775/647`；自检产物已清理，`profiles.csv` 回到 4 行。面板 840×630 实拍 `5.9.1`（`diag\v591_panel.png`）。
+- 版本与包：`NM_VER_STR` 5.9.0 → **5.9.1**；`NotchMon.exe` 558,080 B（sha `76607380…`）；`dist\NotchMon-5.9.1-setup.exe` 881,152 B（sha `91606508…`）、`-portable.zip` 357,537 B（sha `A2F7BEFF…`）；`src\backup\new` 与 `restore.ps1` 第 31 行已同步，`-Check` `[new]` 六件全绿。

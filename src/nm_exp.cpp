@@ -907,6 +907,86 @@ int ExpMakeManual(int avail, int standby, int cooldown, int hf,
     return 1;
 }
 
+// 单键候选派生（论文 §6 待补第 2 条）：以某份已应用的策略为底稿，沿"可用触底"这一个
+// 旋钮上下各走一格（±128 MB），生成两份候选。只进策略库、**不排队、不自动应用**——
+// 一次只动一组数，才看得出是谁起的作用。
+// 返回生成的份数（0/1/2）。
+int ExpDerivePair(const char* baseVer, wchar_t* msg, int cap)
+{
+    if (msg && cap > 0) msg[0] = 0;
+    if (!s_ready || !baseVer || !baseVer[0]) return 0;
+
+    wchar_t fp[520], vw[40];
+    Wz(baseVer, vw, 40);
+    _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, vw);
+    std::string js;
+    if (!ReadAll(fp, &js)) {
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"找不到 params_%s.json", vw);
+        return 0;
+    }
+    EnsureStandbyMb(&js);
+
+    int av = 600;
+    JInt(js, "avail_low_mb", &av);
+    if (av < 200 || av > 8000) av = 600;
+
+    Row rows[EXP_PROF_MAX + 16];
+    int n = LoadProfiles(rows, EXP_PROF_MAX + 16);
+    ScanProfiles(rows, &n);
+    if (n + 2 > EXP_PROF_MAX + 16) {              // 库满：先不动，别把已有的挤掉
+        if (msg && cap > 0) _snwprintf_s(msg, (size_t)cap, _TRUNCATE, L"策略库已满（%d 份），先删几份", n);
+        return 0;
+    }
+
+    int made = 0;
+    static const int kDelta[2] = { -128, +128 };
+    static const char* kTag[2] = { "a", "b" };
+    char ts[24];
+    FmtTime(Now(), "%Y%m%d%H%M%S", ts, (int)sizeof(ts));
+
+    for (int k = 0; k < 2; ++k)
+    {
+        int nav = av + kDelta[k];
+        if (nav < 200) nav = 200;
+        if (nav > 8000) nav = 8000;
+        if (nav == av) continue;                   // 贴边时与底稿同值，没意义
+
+        std::string cj = js;
+        JSet(&cj, "avail_low_mb", nav);
+
+        char ver[28];
+        _snprintf_s(ver, sizeof(ver), _TRUNCATE, "d%s_%s", kTag[k], ts);
+        {
+            size_t q = cj.find("\"param_version\":");
+            if (q != std::string::npos) {
+                size_t a = cj.find('"', q + 16), b = cj.find('"', a + 1);
+                if (a != std::string::npos && b != std::string::npos)
+                    cj.replace(a + 1, b - a - 1, ver);
+            }
+        }
+        wchar_t cf[520], cv[40];
+        Wz(ver, cv, 40);
+        _snwprintf_s(cf, 520, _TRUNCATE, L"%s\\data\\params_%s.json", s_root, cv);
+        if (!WriteAll(cf, cj)) continue;
+
+        Row& r = rows[n];
+        ZeroMemory(&r, sizeof(r));
+        strncpy_s(r.ver, sizeof(r.ver), ver, _TRUNCATE);
+        strncpy_s(r.src, sizeof(r.src), "derive", _TRUNCATE);
+        FmtTime(Now(), "%Y-%m-%d %H:%M", r.when, (int)sizeof(r.when));
+        r.created = Now();
+        r.pinned = 0;
+        _snprintf_s(r.note, sizeof(r.note), _TRUNCATE, "派生%+d→%d/%d", kDelta[k], nav, av);
+        ++n; ++made;
+    }
+    SaveProfiles(rows, n);
+    if (made > 0) ExpAction("derive", baseVer, 1, made);
+    if (msg && cap > 0)
+        _snwprintf_s(msg, (size_t)cap, _TRUNCATE,
+                     (made > 0) ? L"已派生 %d 份候选（未应用）" : L"派生跳过：贴着上下限", made);
+    return made;
+}
+
 int ExpExport(wchar_t* outDir, int cap)
 {
     if (outDir && cap > 0) outDir[0] = 0;

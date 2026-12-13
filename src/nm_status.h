@@ -16,7 +16,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define NM_VER_STR      L"5.9.0"
+#define NM_VER_STR      L"5.9.1"
 #define NM_STATUS_MAP   L"Local\\NotchMon_Status_v1"
 #define NM_STATUS_MAGIC 0x4E4D5331u    // 'NMS1'
 #define NM_STATUS_VER   2u             // 2 = 末尾加了 GDI/USER 句柄数（旧快照不认，自动退回现采）

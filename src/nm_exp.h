@@ -74,6 +74,10 @@ int  ExpImportFile(const wchar_t* path, wchar_t* msg, int cap);
 int  ExpMakeManual(int avail, int standby, int cooldown, int hf,
                    char* verOut, int cap, wchar_t* msg, int msgCap);
 
+// 单键候选派生：以某份策略为底稿，把"可用触底"上下各走一格（±128 MB）生成两份候选。
+// 只进策略库，不排队、不自动应用。返回生成份数（0/1/2）。
+int  ExpDerivePair(const char* baseVer, wchar_t* msg, int cap);
+
 // 导出：report.md / bundle.json / samples.csv / actions.csv 四件套，落到 data\export\ 下
 // 返回 1=成功，outDir 里给出目录
 int  ExpExport(wchar_t* outDir, int cap);

@@ -564,3 +564,23 @@ NotchMon.exe   553,984 B  BFB369F7...78D9BA3A
 包 NotchMon-5.9.0-setup.exe     875,008 B  3A317375...CA674F80B
 包 NotchMon-5.9.0-portable.zip  354,415 B  16992073...C9259715
 ```
+
+## v5.9.1（2026-12-13）采样搬出界面线程；收益有了噪声线；单键候选派生
+
+**起因。** 5.9.0 把两套 UI 合成一套之后，用户仍说"不稳定"。日志给了硬证据：整机被算满时 `slow timer4 1328 ms`，紧接 `ui stall: 2078 ms`、`ui: recovered after 10375 ms`。那一段是 `IdleSample()` 在扫全表（`NtQuerySystemInformation` + `EnumWindows` + 写 96 KB `idle_hist.txt`），跑在界面线程的 10 秒定时器里。
+
+**改法。** 采样（`IdleSample` / `ExpSample`）搬进 `IdleThreadProc`，10 秒一档、`BELOW_NORMAL` 优先级；采样线程只写工作面 `g_work[]`，写完整体发布到 `g_idle[]`（`SRWLOCK` 只护一次 `memcpy`），界面用 `IdleSnap()` 拿副本——不持锁遍历、不持锁调系统 API。定时器 4 只剩到点提醒与并发提示。面板不再自己补采样（同一档会被写两次）。
+
+**收益真值。** `clean` 行加 100 MB 噪声线：可用内存没涨过 100 MB 一律记 0，不再把 ±几十 MB 抖动算成"救回"；同时把"待机+零页"的削减量写进 `guard.log`，看得出清理到底动了什么。
+
+**单键派生。** 应用一份策略后，以它为底稿把"可用触底"上下各走 128 MB，生成两份候选进策略库（不排队、不自动应用）。自检口：`NotchMon.exe --derive=<ver>`。
+
+**实测。** 重启后 `idle thread: started`，12 秒内无 `ui stall`、无 `slow timer4`；`samples.csv` 续写正常；`--derive=p20261213031956` 生成 `da_/db_` 两份，`profiles.csv` 备注 `派生-128→519/647`、`派生+128→775/647`。WS 22.5 MB / 12 线程。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   558,080 B  76607380...A84A01E8A
+包 NotchMon-5.9.1-setup.exe     881,152 B  91606508...893FD4B1
+包 NotchMon-5.9.1-portable.zip  357,537 B  A2F7BEFF...C7B9631A21
+```

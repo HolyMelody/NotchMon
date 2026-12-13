@@ -1,4 +1,4 @@
-﻿// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
+// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
 // 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
@@ -184,6 +184,9 @@ static double g_runPhase = 0;               // 0..1，扫光相位，1.2 秒一�
 static DWORD  g_doneStart = 0;              // 结束对勾的起点（0 = 不显示）
 static HANDLE g_proc = NULL;                // 优化脚本进程句柄，只用来挡重复双击 + 记退出码
 static int    g_optBaseMB = -1;             // 优化起跑瞬间的可用内存；收尾时用它算真回收（-1=没在记）
+static int    g_optBaseSb = -1;             // 起跑瞬间的（待机+零页）：清理真正该削掉的就是这块
+static int    g_optBaseFz = -1;
+static void   OptBaseSnap(void);            // 定义在账本快照之后（那里才拿得到 g_led）
 
 // 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算
 static int AvailPhysMB(void)
@@ -200,6 +203,7 @@ static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 =
 // 省得下次再卡只能靠猜（历史上这条只能看到"某个动作之后弹了未响应框"）。
 static volatile LONG g_uiBeat = 0;
 static volatile LONG g_uiMsg = 0;           // 正在处理的最后一条消息
+static volatile LONG g_uiTimer = 0;         // 正在处理的最后一条 WM_TIMER 的 ID（停摆时能指到具体那一拍）
 static volatile LONG g_uiInPaint = 0;       // 1 = 正卡在绘制里
 
 // 按 DPI 缩放（基线 144）
@@ -321,8 +325,9 @@ static DWORD WINAPI UiWatchThread(LPVOID)
         if (!said && (DWORD)(t - since) > 2000)
         {
             said = true;
-            UiLog("ui stall: %d ms, last msg 0x%04X, painting=%d\n",
-                  (int)(t - since), (unsigned)(LONG)g_uiMsg, (int)g_uiInPaint);
+            UiLog("ui stall: %d ms, last msg 0x%04X, timer=%d, painting=%d\n",
+                  (int)(t - since), (unsigned)(LONG)g_uiMsg,
+                  (int)InterlockedCompareExchange(&g_uiTimer, 0, 0), (int)g_uiInPaint);
         }
     }
     return 0;
@@ -1391,6 +1396,7 @@ static void DoOptimizeDeep(void)
     CloseHandle(pi.hThread);
     g_proc = pi.hProcess;
     g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
+    OptBaseSnap();                             // 再记一份（待机+零页），见 OptBaseSnap 的实现
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
 }
 
@@ -1537,13 +1543,45 @@ struct IdleEnt
     unsigned long long lastCpu;    // 最近一档的 CPU 增量（100ns），并发提示用；不参与落盘格式
 };
 
+// 发布面（UI 线程只读这份）与工作面（采样线程只写这份）。
+// 采样在工作线程里跑完了才 memcpy 发布一次：UI 线程永远不会看到"扫到一半"的表，
+// 也不会被 NtQuerySystemInformation 在内存吃紧时的 1–2 秒卡住消息循环。
 static IdleEnt g_idle[600];
 static int g_idleN = 0, g_idleTicks = 0;
 static bool g_idleResync = false;      // 从上一份历史继承后，第一档只对齐 CPU/IO 基线，不累计 delta
+static IdleEnt g_work[600];
+static int g_workN = 0, g_workTicks = 0;
+static bool g_workResync = false;
+static SRWLOCK g_idleLock = SRWLOCK_INIT;
+static HANDLE g_thIdle = NULL, g_evIdle = NULL;
+static volatile LONG g_thQuit = 0;
 
-static int IdleIdx(DWORD pid)
+// 工作面整表发布成发布面（只有采样线程调用；持锁时间只是一次 memcpy）
+static void IdlePublish(void)
 {
-    for (int i = 0; i < g_idleN; i++) if (g_idle[i].pid == pid) return i;
+    AcquireSRWLockExclusive(&g_idleLock);
+    int n = (g_workN < 600) ? g_workN : 600;
+    if (n > 0) memcpy(g_idle, g_work, sizeof(IdleEnt) * (size_t)n);
+    g_idleN = n;
+    g_idleTicks = g_workTicks;
+    g_idleResync = g_workResync;
+    ReleaseSRWLockExclusive(&g_idleLock);
+}
+
+// 读一份发布面快照（600 条 ≈ 57 KB，memcpy 是微秒级）。读者拿本地副本去做重活，
+// 不持锁遍历、更不持锁调系统 API：采样线程因此永远不会被界面或清理流程卡住。
+static int IdleSnap(IdleEnt* dst, int cap)
+{
+    AcquireSRWLockShared(&g_idleLock);
+    int n = (g_idleN < cap) ? g_idleN : cap;
+    if (n > 0) memcpy(dst, g_idle, sizeof(IdleEnt) * (size_t)n);
+    ReleaseSRWLockShared(&g_idleLock);
+    return n;
+}
+
+static int IdleIdx(const IdleEnt* arr, int n, DWORD pid)
+{
+    for (int i = 0; i < n; i++) if (arr[i].pid == pid) return i;
     return -1;
 }
 
@@ -1552,46 +1590,46 @@ static BOOL CALLBACK IdleWinProc(HWND h, LPARAM)
     if (!IsWindowVisible(h)) return TRUE;
     DWORD pid = 0;
     GetWindowThreadProcessId(h, &pid);
-    int i = pid ? IdleIdx(pid) : -1;
-    if (i >= 0) { if (IsIconic(h)) g_idle[i].minim++; else g_idle[i].wins++; }
+    int i = pid ? IdleIdx(g_work, g_workN, pid) : -1;
+    if (i >= 0) { if (IsIconic(h)) g_work[i].minim++; else g_work[i].wins++; }
     return TRUE;
 }
 
 static void IdleFeed(DWORD pid, const wchar_t* leaf, int wsMB,
                      unsigned long long cpuNow, unsigned long long ioNow, int ageSec)
 {
-    int idx = IdleIdx(pid);
+    int idx = IdleIdx(g_work, g_workN, pid);
     if (idx < 0)
     {
-        if (g_idleN >= 600) return;
-        idx = g_idleN++;
-        ZeroMemory(&g_idle[idx], sizeof(g_idle[idx]));
-        g_idle[idx].pid = pid;
-        g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
+        if (g_workN >= 600) return;
+        idx = g_workN++;
+        ZeroMemory(&g_work[idx], sizeof(g_work[idx]));
+        g_work[idx].pid = pid;
+        g_work[idx].cpuPrev = cpuNow; g_work[idx].ioPrev = ioNow;
     }
     else
     {
-        if (g_idleResync && !g_idle[idx].seen)
+        if (g_workResync && !g_work[idx].seen)
         {
-            g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;   // 只对齐基线，别把重启前那段算成“这一档动过”
-            g_idle[idx].lastCpu = 0;
+            g_work[idx].cpuPrev = cpuNow; g_work[idx].ioPrev = ioNow;   // 只对齐基线，别把重启前那段算成“这一档动过”
+            g_work[idx].lastCpu = 0;
         }
         else
         {
-            unsigned long long dCpu = cpuNow > g_idle[idx].cpuPrev ? cpuNow - g_idle[idx].cpuPrev : 0;
-            unsigned long long dIo  = ioNow  > g_idle[idx].ioPrev  ? ioNow  - g_idle[idx].ioPrev  : 0;
+            unsigned long long dCpu = cpuNow > g_work[idx].cpuPrev ? cpuNow - g_work[idx].cpuPrev : 0;
+            unsigned long long dIo  = ioNow  > g_work[idx].ioPrev  ? ioNow  - g_work[idx].ioPrev  : 0;
             int moved = (dCpu > 200000ULL || dIo > 204800ULL) ? 1 : 0;   // 0.02 秒 CPU 或 200 KB IO 算“动过”
-            g_idle[idx].actMask = (unsigned short)(((g_idle[idx].actMask << 1) | moved) & 0x0FFF);
-            g_idle[idx].cpuSum += dCpu; g_idle[idx].ioSum += dIo;
-            g_idle[idx].lastCpu = dCpu;
-            g_idle[idx].cpuPrev = cpuNow; g_idle[idx].ioPrev = ioNow;
-            if (g_idle[idx].ticksSeen < IDLE_KEEP) g_idle[idx].ticksSeen++;
+            g_work[idx].actMask = (unsigned short)(((g_work[idx].actMask << 1) | moved) & 0x0FFF);
+            g_work[idx].cpuSum += dCpu; g_work[idx].ioSum += dIo;
+            g_work[idx].lastCpu = dCpu;
+            g_work[idx].cpuPrev = cpuNow; g_work[idx].ioPrev = ioNow;
+            if (g_work[idx].ticksSeen < IDLE_KEEP) g_work[idx].ticksSeen++;
         }
     }
-    wcsncpy_s(g_idle[idx].name, 64, leaf, 63);
-    g_idle[idx].wsMB = wsMB; g_idle[idx].ageSec = ageSec;
-    g_idle[idx].wins = 0; g_idle[idx].minim = 0;
-    g_idle[idx].seen = true;
+    wcsncpy_s(g_work[idx].name, 64, leaf, 63);
+    g_work[idx].wsMB = wsMB; g_work[idx].ageSec = ageSec;
+    g_work[idx].wins = 0; g_work[idx].minim = 0;
+    g_work[idx].seen = true;
 }
 
 // 启动时把上一份 idle_hist.txt 继承下来：不然每次重启进程，历史从 0 档开始，
@@ -1630,7 +1668,7 @@ static void IdleLoadHist(void)
             const char* t = strstr(s, "ticks=");
             if (t) ticks = atoi(t + 6);
         }
-        else if (*s && g_idleN < 600)
+        else if (*s && g_workN < 600)
         {
             char* fld[10];
             int nf = 1;
@@ -1638,7 +1676,7 @@ static void IdleLoadHist(void)
             for (char* q = s; *q && nf < 10; q++) if (*q == '|') { *q = 0; fld[nf++] = q + 1; }
             if (nf >= 10)
             {
-                IdleEnt& e = g_idle[g_idleN];
+                IdleEnt& e = g_work[g_workN];
                 ZeroMemory(&e, sizeof(e));
                 e.pid = (DWORD)strtoul(fld[0], NULL, 10);
                 if (MultiByteToWideChar(CP_UTF8, 0, fld[1], -1, e.name, 63) <= 0)
@@ -1657,16 +1695,17 @@ static void IdleLoadHist(void)
                 e.lastCpu = (unsigned long long)atoi(fld[6]) * 10000ULL;   // 历史里只有均值：当上一档增量用，够判“在算”
                 e.ioSum  = (unsigned long long)atoi(fld[7]) * 1024ULL * (unsigned long long)tk;
                 e.seen = false;                 // 交给第一档采样去确认这进程还在
-                g_idleN++;
+                g_workN++;
             }
         }
         line = nl ? nl + 1 : NULL;
     }
     if (ticks > IDLE_KEEP) ticks = IDLE_KEEP;
     if (ticks < 1) ticks = 1;
-    g_idleTicks = ticks;
-    g_idleResync = true;
-    UiLog("idle hist: carried %d pids, ticks=%d, age=%ds\n", g_idleN, g_idleTicks, ageSec);
+    g_workTicks = ticks;
+    g_workResync = true;
+    UiLog("idle hist: carried %d pids, ticks=%d, age=%ds\n", g_workN, g_workTicks, ageSec);
+    IdlePublish();                          // 继承的历史立刻发布，第一档采样没跑完也能看到
 }
 
 // 一次 NtQuerySystemInformation 拿全表（1–3 ms），比 300 次 OpenProcess 便宜一个数量级。
@@ -1838,7 +1877,7 @@ static void IdleSample(void)
     FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
     unsigned long long nowT = ((unsigned long long)nowFt.dwHighDateTime << 32) | nowFt.dwLowDateTime;
 
-    for (int i = 0; i < g_idleN; i++) g_idle[i].seen = false;
+    for (int i = 0; i < g_workN; i++) g_work[i].seen = false;
 
     const unsigned char* p = sBuf;
     while (p)
@@ -1878,20 +1917,20 @@ static void IdleSample(void)
     EnumWindows(IdleWinProc, 0);
 
     int w = 0;                                  // 这一轮没见到的直接丢掉
-    for (int i = 0; i < g_idleN; i++) if (g_idle[i].seen) g_idle[w++] = g_idle[i];
-    g_idleN = w;
-    if (g_idleTicks < IDLE_KEEP) g_idleTicks++;
-    g_idleResync = false;                       // 第一档走完，后面恢复正常差分
+    for (int i = 0; i < g_workN; i++) if (g_work[i].seen) g_work[w++] = g_work[i];
+    g_workN = w;
+    if (g_workTicks < IDLE_KEEP) g_workTicks++;
+    g_workResync = false;                       // 第一档走完，后面恢复正常差分
 
     // 整轮写一次文件（168 行逐行 WriteFile 要 20 ms，攒起来一次写只要 1 ms）
     static char obuf[96 * 1024];
     int o = 0;
     o += snprintf(obuf + o, sizeof(obuf) - o, "# interval=10 ticks=%d keep=%d ts=%llu\r\n",
-                  g_idleTicks, IDLE_KEEP,
+                  g_workTicks, IDLE_KEEP,
                   (unsigned long long)(nowT / 10000000ULL - 11644473600ULL));
-    for (int i = 0; i < g_idleN && o < (int)sizeof(obuf) - 512; i++)
+    for (int i = 0; i < g_workN && o < (int)sizeof(obuf) - 512; i++)
     {
-        IdleEnt& e = g_idle[i];
+        IdleEnt& e = g_work[i];
         unsigned short m = e.actMask; int act = 0;
         while (m) { act += (m & 1); m >>= 1; }
         char nm[96];
@@ -1904,13 +1943,17 @@ static void IdleSample(void)
 
     HANDLE f = CreateFileW(IDLE_HIST_TXT, GENERIC_WRITE, FILE_SHARE_READ, NULL,
                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) return;
-    DWORD bw = 0;
-    WriteFile(f, obuf, (DWORD)o, &bw, NULL);
-    CloseHandle(f);
+    if (f != INVALID_HANDLE_VALUE)
+    {
+        DWORD bw = 0;
+        WriteFile(f, obuf, (DWORD)o, &bw, NULL);
+        CloseHandle(f);
+    }
+
+    IdlePublish();                      // 扫完 + 写完文件，才让 UI 看见这一档（发布只花一次 memcpy）
 
     static int once = 0;
-    if (!once) { once = 1; UiLog("idle sample: %d pids written, tick=%d\n", g_idleN, g_idleTicks); }
+    if (!once) { once = 1; UiLog("idle sample: %d pids written, tick=%d\n", g_workN, g_workTicks); }
 }
 
 // ================= 结果卡片（自绘，只画一次，不常驻动画） =================
@@ -2768,11 +2811,13 @@ static DWORD WINAPI OptFastThread(LPVOID)
 
         // 从大到小分三档挑：大的收页收益最大，先动它们；小的一次性最多 12 个，别把时间耗在碎块上
         static const int kMinWs[3] = { 256, 96, 32 };
+        static IdleEnt snap[600];                    // 本地快照：后面的 OptTrim 是慢系统调用，不能边读边变
+        int sn = IdleSnap(snap, 600);
         for (int pass = 0; pass < 3 && trims < 12; pass++)
         {
-            for (int i = 0; i < g_idleN && trims < 12; i++)
+            for (int i = 0; i < sn && trims < 12; i++)
             {
-                IdleEnt& e = g_idle[i];
+                IdleEnt& e = snap[i];
                 if (e.wsMB < kMinWs[pass]) continue;
                 if (pass > 0 && e.wsMB >= kMinWs[pass - 1]) continue;   // 上一档已经处理过的别再碰
                 if (!e.seen) continue;               // 最新一档里没有了：pid 可能已被回收，绝不能碰
@@ -3487,6 +3532,14 @@ struct MemLedger
     DWORD at;
 };
 static MemLedger g_led = { 0 };
+
+// 优化起跑时的"待机 + 零页"基线。放在这里是因为 g_led 在上面才定义；
+// 起跑点（托盘 / 面板）都只是调用它，不直接摸 g_led。
+static void OptBaseSnap(void)
+{
+    g_optBaseSb = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
+    g_optBaseFz = (int)g_led.freeZeroMB;
+}
 static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
 static PDH_HCOUNTER g_hCpuQ = NULL;        // \System\Processor Queue Length：agent 模式判“机器在压着”用
@@ -3734,6 +3787,7 @@ static int PanelOptRun(void)
     CloseHandle(pi.hThread);
     g_proc = pi.hProcess;                                   // 挡住重复点击；退出码由主定时器收
     g_optBaseMB = AvailPhysMB();                            // 记账基线（同上）
+    OptBaseSnap();
     GuardLog(L"动作 | 一键优化（面板点击，直跑脚本，未提权）");
     return 1;
 }
@@ -3789,13 +3843,14 @@ static int AgentQueue(void)
 
 static int AgentStreams(void)
 {
-    int n = 0;
-    for (int i = 0; i < g_idleN; i++)
+    static IdleEnt snap[600];
+    int n = IdleSnap(snap, 600), cnt = 0;
+    for (int i = 0; i < n; i++)
     {
-        const IdleEnt& e = g_idle[i];
-        if (e.seen && e.wsMB >= 80 && e.lastCpu >= 1000000ULL) n++;   // 0.1 秒/10 秒 = 1% 单核
+        const IdleEnt& e = snap[i];
+        if (e.seen && e.wsMB >= 80 && e.lastCpu >= 1000000ULL) cnt++;   // 0.1 秒/10 秒 = 1% 单核
     }
-    return n;
+    return cnt;
 }
 
 static void AgentTick(void)
@@ -4374,9 +4429,17 @@ static int LabAct(int act, const char* ver)
         if (!ExpApply(ver, m, 160)) { LabMsgSet(2, m[0] ? m : L"应用失败"); return 0; }
         ParamReset();                                // 参数缓存失效，下一拍按新 params.json 判
         LoadGuardCfg();                              // 阈值立刻换到新的一份（不用重启）
+        // 单键候选派生：应用完就想"下一步试哪一组"。以这份为底稿，把可用触底上下各走一格，
+        // 只进策略库、不排队；等 30 分钟窗口出来，用户自己挑一份再应用（一次只动一组数）。
+        wchar_t dm[160] = L"";
+        int made = ExpDerivePair(ver, dm, 160);
         A2Wv(ver, vw, 40);
         wchar_t b[260];
-        _snwprintf_s(b, 260, _TRUNCATE, L"已应用 %s：阈值已生效；观察 %d 分钟再看收益", vw, EXP_WIN_MIN);
+        if (made > 0)
+            _snwprintf_s(b, 260, _TRUNCATE, L"已应用 %s：阈值已生效；观察 %d 分钟再看收益；已派生 %d 份候选（未应用）",
+                         vw, EXP_WIN_MIN, made);
+        else
+            _snwprintf_s(b, 260, _TRUNCATE, L"已应用 %s：阈值已生效；观察 %d 分钟再看收益", vw, EXP_WIN_MIN);
         LabMsgSet(1, b);
         GuardLog(L"实验 | 应用策略 %s，冷却与阈值即时切换", vw);
         return 1;
@@ -4644,26 +4707,21 @@ static void Panel2Pull(NmPanelInput* in)
     in->poolNonpagedMB = (g_led.nonpagedMB > 0) ? (int)g_led.nonpagedMB : -1;
     in->privMB         = -1;          // 私有合计要逐进程累加，和台账一起在 P3 落
 
-    // 进程判定：正常跑的时候 IdleSample 每 10 s 就填一次 g_idle；--panel2 调试口不跑主定时器，
-    // 这里按同一节拍自己补拍（10 s 最多一次），口径与主循环完全一致，不另写一套枚举。
-    {
-        static DWORD snapAt = 0;
-        DWORD nowS = GetTickCount();
-        if (g_idleN <= 0 || !snapAt || nowS - snapAt >= 10000) {
-            snapAt = nowS;
-            IdleSample();
-        }
-    }
+    // 进程判定：正常跑的时候采样线程每 10 s 发布一档；这里**不再自己补拍**——
+    // 5.9.1 起 IdleSample 只允许在采样线程里跑，界面线程一旦调它就会把整条消息循环
+    // 按内存吃紧时的 1–2 秒卡住（这正是"条子/面板偶尔不动"的真因）。没数就照实空着。
+    (void)0;
 
-    // 进程判定：直接用 IdleSample 的现成枚举（g_idle），按 WS 降序取前 5，不再重扫一遍
+    // 进程判定：直接用 IdleSample 的现成枚举（发布面快照），按 WS 降序取前 5，不再重扫一遍
     {
+        static IdleEnt snap[600];
         int wset = 0;
         int top[5] = { -1, -1, -1, -1, -1 };
-        int n = (g_idleN < 600) ? g_idleN : 600;
+        int n = IdleSnap(snap, 600);
         for (int i = 0; i < n; ++i) {
-            if (g_idle[i].wsMB >= 80) wset++;
+            if (snap[i].wsMB >= 80) wset++;
             for (int k = 0; k < 5; ++k) {
-                if (top[k] < 0 || g_idle[i].wsMB > g_idle[top[k]].wsMB) {
+                if (top[k] < 0 || snap[i].wsMB > snap[top[k]].wsMB) {
                     for (int m = 4; m > k; --m) top[m] = top[m - 1];
                     top[k] = i;
                     break;
@@ -4673,7 +4731,7 @@ static void Panel2Pull(NmPanelInput* in)
         in->wSetCount = wset;
         for (int k = 0; k < 5; ++k) {
             if (top[k] < 0) break;
-            const IdleEnt& e = g_idle[top[k]];
+            const IdleEnt& e = snap[top[k]];
             lstrcpynW(in->procNm[k], e.name, 32);
             int cs = (int)(e.lastCpu / 100000ULL);   // 100ns → 10 s 窗口的 CPU 秒 ×100
             in->procCpuCs[k] = (cs > 99999) ? 99999 : cs;
@@ -4711,24 +4769,9 @@ static void Panel2Pull(NmPanelInput* in)
     for (int i = 0; i < 7; ++i) in->swOn[i] = (i == 3) ? -1 : (g_ruleOn[i] ? 1 : 0);
     in->onSwitch = PanelSetRule;
     // ——— P3：实验台一屏（列表/当前/曲线/反馈），5 秒刷一次文件，避免每秒读 samples.csv ———
-    // 面板打开期间也补采样：--panel2 调试口和"刚开机没等主定时器"都能立刻攒出曲线。
-    if (g_expReady) {
-        static DWORD sampAt = 0;
-        DWORD nowS = GetTickCount();
-        if (!sampAt || nowS - sampAt >= 10000) {
-            sampAt = nowS;
-            if (!g_expSampAt || nowS - g_expSampAt >= 10000) {
-                g_expSampAt = nowS;
-                ExpSample((int)g_led.availMB,
-                          (int)(g_led.standbyNormalMB + g_led.standbyReserveMB),
-                          (int)g_led.freeZeroMB,
-                          (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
-                          (int)g_led.commitMB,
-                          (int)(g_cpuEma + 0.5),
-                          AgentQueue());
-            }
-        }
-    }
+    // 采样只有一处：IdleThreadProc（10 秒一档）。面板不再自己补拍——
+    // 这里原来也调 ExpSample，结果是"同一档被写两次"以及界面线程被文件 IO 拖住。
+    (void)0;
     {
         static DWORD labAt = 0;
         DWORD nowL = GetTickCount();
@@ -5477,6 +5520,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
         { PAINTSTRUCT ps; ZeroMemory(&ps, sizeof(ps)); BeginPaint(h, &ps); EndPaint(h, &ps); }
         return 0;
     case WM_TIMER:
+        g_uiTimer = (LONG)w;            // 停摆时日志能指到具体是哪一拍（1 / 2 / 3 / 4 / 12 / 13）
         if (w == 1)
         {
             // CPU/内存 1 Hz 采样放在这里，而不是任务栏条的健康拍里 ——
@@ -5523,15 +5567,23 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 g_proc = NULL;
                 UiLog("optimize done rc=%lu\n", (unsigned long)rc);
 
-                // 真回收记账：同一次优化，起跑前后可用内存差。这是唯一能对上真实数字的口径，
-                // 有了它，实验报告里的 trueSave 才不再是恒 0。
+                // 真回收记账：起跑前后的可用内存差，并且必须越过噪声线（≥100 MB）才算"真救"。
+                // 5.9.1 之前只判 d>0：脚本刚退出时 ±几十 MB 的抖动都会被记成一次成功，
+                // trueSave 一路虚高；反过来真正有效的清理只要当刻可用没收上来，就白干了。
+                // 现在同时留痕"待机+零页"的削减量：它才是清理动作直接作用的那块内存。
                 if (g_expReady && g_optBaseMB >= 0)
                 {
                     int avNow = AvailPhysMB();
                     int d = (avNow >= 0) ? (avNow - g_optBaseMB) : 0;
-                    ExpAction("clean", "optimize", (d > 0) ? 1 : 0, (d > 0) ? d : 0);
-                    GuardLog(L"账本 | optimize 收尾：可用 %+d MB（%s）", d, (d > 0) ? L"记为真回收" : L"未增，记 0");
-                    g_optBaseMB = -1;
+                    int sb0 = g_optBaseSb, fz0 = g_optBaseFz;
+                    int sbNow = (int)(g_led.standbyNormalMB + g_led.standbyReserveMB);
+                    int fzNow = (int)g_led.freeZeroMB;
+                    int cut = (sb0 >= 0 && fz0 >= 0) ? ((sb0 + fz0) - (sbNow + fzNow)) : 0;
+                    int ok = (d >= 100) ? 1 : 0;              // 噪声线：少于 100 MB 不算救回
+                    ExpAction("clean", "optimize", ok, (ok && d > 0) ? d : 0);
+                    GuardLog(L"账本 | optimize 收尾：可用 %+d MB、待机+零页 %+d MB（%s）",
+                             d, cut, ok ? L"记为真回收" : L"未过 100 MB 噪声线，记 0");
+                    g_optBaseMB = -1; g_optBaseSb = -1; g_optBaseFz = -1;
                 }
 
                 // 脚本退了但卡片还停在“进行中”：说明它没写出结果（早期报错），说清楚，别让进度牌一直转
@@ -5592,24 +5644,10 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
         else if (w == 3) AnimHover();
         else if (w == 4)
         {
+            // 5.9.1：采样（IdleSample / ExpSample）已经搬到工作线程，这里只剩轻活——
+            // 到点提醒、7 天体检、并发提示。它们只读文件与发布面快照，正常都是个位数毫秒。
+            // 仍留一条探针：万一哪天又有东西塞进来，ui.log 会照实写出来，不会悄悄变卡。
             DWORD _t4 = GetTickCount();
-            // agent 模式（自身让路）：10 秒这一档照旧采，但整段采样用最低优先级跑完再还回去。
-            // 不因为忙就把档位拉长：判闲窗口按“一档 10 秒”算（idle_hist 的 interval=10、ticksSeen×10 秒），
-            // 拉长档位省下的只有 30 ms/10 s，代价是历史语义错位，不划算。
-            int prio = GetThreadPriority(GetCurrentThread());
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            IdleSample();
-            if (g_expReady) {  // 实验闭环：每 10 s 一档落进 samples.csv（16 MB 上限自轮转）
-                g_expSampAt = GetTickCount();
-                ExpSample((int)g_led.availMB,
-                          (int)(g_led.standbyNormalMB + g_led.standbyReserveMB),
-                          (int)g_led.freeZeroMB,
-                          (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
-                          (int)g_led.commitMB,
-                          (int)(g_cpuEma + 0.5),
-                          AgentQueue());
-            }
-            SetThreadPriority(GetCurrentThread(), prio);
             if (g_expReady) LabTick();          // 面板不开也要提醒 / 定期体检
             AgentTick();
             DWORD _d4 = GetTickCount() - _t4;
@@ -5704,6 +5742,64 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 
 // ---------------- 入口 ----------------
+// ================= 采样工作线程（5.9.1） =================
+// 只做两件重活：IdleSample（枚举全表 + 写 idle_hist.txt）与 ExpSample（落 samples.csv）。
+// 两者都可能被内存压力拖到 1–2 秒，放在界面线程里就是"条子/面板不动"。
+// 界面侧一律通过 IdleSnap() 拿副本，采样线程持锁的时间只有一次 memcpy。
+static DWORD WINAPI IdleThreadProc(LPVOID)
+{
+    // 原来是 LOWEST：整机被算满时采样会被饿到 6 秒才跑完一档（实测 6281 ms），
+    // 曲线照样稀。改成 BELOW_NORMAL：仍排在普通用户交互之下一档，但不会被饿死。
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;)
+    {
+        WaitForSingleObject(g_evIdle, 10000);
+        if (InterlockedCompareExchange(&g_thQuit, 0, 0)) break;
+        DWORD t0 = GetTickCount();
+        IdleSample();
+        if (g_expReady)
+        {
+            g_expSampAt = GetTickCount();
+            ExpSample((int)g_led.availMB,
+                      (int)(g_led.standbyNormalMB + g_led.standbyReserveMB),
+                      (int)g_led.freeZeroMB,
+                      (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
+                      (int)g_led.commitMB,
+                      (int)(g_cpuEma + 0.5),
+                      AgentQueue());
+        }
+        DWORD d = GetTickCount() - t0;
+        if (d >= 200) UiLog("slow sample %lu ms（在工作线程里，界面不受影响）\n", d);
+    }
+    return 0;
+}
+
+static void IdleThreadStart(void)
+{
+    if (g_thIdle) return;
+    g_evIdle = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_evIdle) { UiLog("idle thread: event create failed err=%lu\n", GetLastError()); return; }
+    g_thIdle = CreateThread(NULL, 0, IdleThreadProc, NULL, 0, NULL);
+    if (!g_thIdle)
+    {
+        UiLog("idle thread: create failed err=%lu\n", GetLastError());
+        CloseHandle(g_evIdle); g_evIdle = NULL;
+        return;
+    }
+    UiLog("idle thread: started (10 s cadence, below-normal priority)\n");
+}
+
+static void IdleThreadStop(void)
+{
+    if (!g_thIdle) return;
+    InterlockedExchange(&g_thQuit, 1);
+    if (g_evIdle) SetEvent(g_evIdle);
+    WaitForSingleObject(g_thIdle, 3000);
+    CloseHandle(g_thIdle); g_thIdle = NULL;
+    if (g_evIdle) { CloseHandle(g_evIdle); g_evIdle = NULL; }
+    UiLog("idle thread: stopped\n");
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 {
     InitPaths();      // 先按 exe 位置把所有绝对路径算出来，后面一律不再写死
@@ -5757,6 +5853,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     // 调试口：NotchMon.exe --panel 单独开管理页（不挂托盘、不过单实例闸门，用来截图验版式）
     // --panel2 是新版两态面板（ADR-7）：同一套初始化，只是换成 NmPanelOpen
+    // --derive=<ver>：只跑一次"单键候选派生"，把结果写 ui.log 后退出（自检用，不开窗）
+    if (wcsstr(GetCommandLineW(), L"--derive="))
+    {
+        const wchar_t* dv = wcsstr(GetCommandLineW(), L"--derive=") + 9;
+        char vb[40] = { 0 };
+        WideCharToMultiByte(CP_ACP, 0, dv, -1, vb, sizeof(vb), NULL, NULL);
+        LabInit();
+        wchar_t dm[200] = L"";
+        int made = ExpDerivePair(vb, dm, 200);
+        char m8[400] = { 0 };
+        WideCharToMultiByte(CP_UTF8, 0, dm, -1, m8, sizeof(m8), NULL, NULL);
+        UiLog("derive(%s): made=%d msg=%s\n", vb, made, m8);
+        return 0;
+    }
     if (wcsstr(GetCommandLineW(), L"--panel"))
     {
         HDC dc0 = GetDC(NULL);
@@ -5764,6 +5874,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         if (g_dpi < 96) g_dpi = 96;
         g_dcScreen = GetDC(NULL);
         IdleLoadHist();                      // 单开也把采样历史读进来，截图才是真实数字
+        LabInit();                           // 实验台数据层：没有它面板只能画空表
+        IdleThreadStart();                   // 单开调试口也走同一个采样线程（否则进程表永远是空的）
         Pan2Open();
         MSG mq;
         while (GetMessageW(&mq, NULL, 0, 0))
@@ -5906,7 +6018,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     SetTimer(g_note, 1, 1000, NULL);
     IdleLoadHist();                                // 先把上一份采样历史继承下来（>6 档就能直接走 6 秒快路径）
     IdleSample();                                  // 再落一档，别让 idle_hist.txt 等到 10 秒后才出现
-    SetTimer(g_note, 4, 10000, NULL);              // 常驻空闲采样：10 秒一档
+    // 常驻采样改由工作线程驱动（5.9.1）：原来挂在窗口定时器 4 上，内存吃紧时
+    // 一次 NtQuerySystemInformation 要 1–2 秒，整条消息循环跟着停摆——采样搬家后界面不再被拖住。
 
     g_icon = MakeTrayIcon();
     g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
@@ -5917,6 +6030,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     EnsureDefaultIni();
     LoadGuardCfg();
     LabInit();                                   // 实验闭环：策略库 + 每 10 s 采样 + 首次体检
+    IdleThreadStart();                           // 采样工作线程（10 秒一档，最低优先级；界面只读发布面）
     HwLoadCfg();
     HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
     {
@@ -5985,6 +6099,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_nmShm.p) { g_nmShm.p->tick = 0; g_nmShm.p->uiRunning = 0; }
     KillTimer(g_note, 1);    KillTimer(g_note, 2);
     KillTimer(g_note, 3);
+    IdleThreadStop();        // 先让采样线程收摊，再拆窗口与 GDI 资源
     UnregisterHotKey(g_msg, ID_HOTKEY);
     UnregisterHotKey(g_msg, ID_HOTKEY_OPT);
     Shell_NotifyIconW(NIM_DELETE, &g_nid);

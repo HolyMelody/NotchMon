@@ -1,8 +1,8 @@
-﻿<#
+<#
   Optimize.ps1 —— NotchMon 一键优化
   用法：
     Optimize.ps1               等价 -Safe（零数据风险，默认）
-    Optimize.ps1 -Safe         结束空闲 node / 重启 audiodg 的 AudioSrv / 重启 WinShun / 退出 Altair
+    Optimize.ps1 -Safe         结束空闲 node / 收拾 WinShun / 退出 Altair / 清待机列表（5.9.3 起不再碰 AudioSrv）
     Optimize.ps1 -Aggressive   在 -Safe 基础上重启 explorer、结束 ImeService（执行前弹确认）
     Optimize.ps1 -Full         在 -Aggressive 基础上，额外统计豆包 / WorkBuddy 占用（只提示不执行）
 
@@ -264,46 +264,12 @@ function Set-State([string]$key, $val = $null) {
     ($o | ConvertTo-Json -Compress) | Set-Content -LiteralPath $StatePath -Encoding UTF8
 }
 
-# ---------------- 提权重入 ----------------
-function Invoke-Elevated([string]$step) {
-    $rf  = Join-Path $env:TEMP ('mmopt_' + [guid]::NewGuid().ToString('N') + '.json')
-    $arg = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-             '-ServiceStep', $step, '-ResultFile', $rf)
-    try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -Verb RunAs -ErrorAction Stop | Out-Null
-    } catch {
-        Say ('  ! 提权被取消或失败：' + $_.Exception.Message)
-        return $null
-    }
-    for ($i = 0; $i -lt 60; $i++) {                 # 最多等 60 秒，等不到就当作跳过，绝不卡死
-        if (Test-Path -LiteralPath $rf) { break }
-        Start-Sleep -Milliseconds 1000
-    }
-    if (Test-Path -LiteralPath $rf) {
-        $r = $null
-        try { $r = Get-Content -LiteralPath $rf -Raw | ConvertFrom-Json } catch { }
-        Remove-Item -LiteralPath $rf -Force -ErrorAction SilentlyContinue
-        return $r
-    }
-    return $null
-}
+# ---------------- 提权重入（5.9.3 已删除：AudioSrv 不再重启，不再需要 UAC） ----------------
 
 function Do-ServiceStep([string]$step) {
     $res = [ordered]@{ step = $step; ok = $false; before = 0; after = 0; message = '' }
-    if ($step -eq 'AudioSrv') {
-        $res.before = (PMOf 'audiodg')
-        try {
-            Stop-Service -Name Audiosrv -Force -ErrorAction Stop
-            Start-Sleep -Seconds 1
-            Start-Service -Name Audiosrv -ErrorAction Stop
-            Start-Sleep -Seconds 5
-            $res.after   = (PMOf 'audiodg')
-            $res.ok      = $true
-            $res.message = 'AudioSrv 已重启'
-        } catch {
-            $res.message = $_.Exception.Message
-        }
-    }
+    # 5.9.3 起这里只留一个拒绝：AudioSrv 的重启已经永久停用（见 Step-Audio 里的现场记录）。
+    $res.message = '已停用：不再停止/重启 AudioSrv'
     ($res | ConvertTo-Json -Compress) | Set-Content -LiteralPath $ResultFile -Encoding UTF8
 }
 
@@ -378,41 +344,15 @@ function Step-Audio {
         Add-Note 'audio' ('audiodg 占 ' + $mb + ' MB；上次重启 AudioSrv 后并没有下降（' + $st.audio_futile + ' MB），说明这是音频流的正常占用，不再尝试（想再试一次就删掉 .optstate.json 里的 audio_futile）')
         return
     }
-    if (Test-Cooldown 'audio') { Add-Note 'audio' '10 分钟内已重启过 AudioSrv，跳过以免反复断音'; return }
+    if (Test-Cooldown 'audio') { Add-Note 'audio' '10 分钟内已检查过 AudioSrv，跳过'; return }
 
-    if ($isAdmin) {
-        try {
-            Stop-Service -Name Audiosrv -Force -ErrorAction Stop
-            Start-Sleep -Seconds 1
-            Start-Service -Name Audiosrv -ErrorAction Stop
-        } catch {
-            Add-Rec 'audio' 'audiodg' $pm $pm ('重启 AudioSrv 失败：' + $_.Exception.Message)
-            return
-        }
-    } else {
-        if ($NoElevate) {
-            Add-Note 'audio' ('audiodg 占 ' + $mb + ' MB，但重启 AudioSrv 要管理员；本次按 -NoElevate 静默跳过，不弹 UAC')
-            return
-        }
-        Say '  audio     需要管理员权限，发起提权重入（会弹一次 UAC）'
-        $r = Invoke-Elevated 'AudioSrv'
-        if (-not $r) { Add-Note 'audio' ('提权未完成，跳过；audiodg 仍占 ' + $mb + ' MB（未改动）'); return }
-        if (-not $r.ok) { Add-Rec 'audio' 'audiodg' $pm $pm ('提权重入失败：' + $r.message); return }
-    }
-
-    Set-State 'audio'
-    $after = Wait-Audiodg
-    if ($after -le 0) {
-        Add-Rec 'audio' 'audiodg' $pm 0 'AudioSrv 已重启（断音 1-2 秒）；25 秒内没有音频流，audiodg 还没重建，等下次播放声音后再看稳态'
-    } else {
-        $amb = MBOf $after
-        if ($amb -lt ($mb * 0.9)) {
-            Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），audiodg 重建后 ' + $amb + ' MB；注意这部分内存会随音频流重建慢慢回涨')
-        } else {
-            Set-State 'audio_futile' ([string]$amb)
-            Add-Rec 'audio' 'audiodg' $pm $after ('重启 AudioSrv（断音 1-2 秒），但 audiodg 重建后仍占 ' + $amb + ' MB —— 这部分是音频流的正常占用，重启不降低；已记档，以后不再对它动手')
-        }
-    }
+    # 5.9.3 起：不再停止/重启 AudioSrv。
+    # 事实（2026-12-13 10:53 现场）：`Stop-Service Audiosrv -Force` 没有超时，
+    # 音频引擎被一个独占流（BASS 播放器）占着时会停在 STOP_PENDING 不出来，
+    # 结果是整个音频服务挂死（"一个或多个音频服务未运行"），脚本自己也卡在里面。
+    # 用整个系统的声音去换那几十 MB，风险和收益完全不对等，这条永久停用。
+    Add-Note 'audio' ('audiodg 占 ' + $mb + ' MB；音频引擎不归优化器管——重启 AudioSrv 会断音、还有挂死的先例（5.9.3 已停用该动作）')
+    return
 }
 
 function Step-WinShun {

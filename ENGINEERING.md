@@ -494,3 +494,17 @@ schtasks /run /tn NotchMonUI
 - 顺手：清掉 `profiles.csv` / `ledger.csv` 里的 6 行 + 4 行 `derive` 自检残留（`params_da_*` / `params_db_*` 早已删除），策略库回到 4 条真实记录。
 - 验证：`-O2` 编过；`--panel` 实拍 `5.9.2`（`diag\v592_panel.png`，页脚 `上一轮 · 救回 — · 未记账`）；`ui stall=0`、`slow timer4=0`；`restore.ps1 -Check` 的 `[new]` 六件全绿。
 - 版本与包：`NotchMon.exe` 559,104 B（sha `C38511D8…`）；`dist\NotchMon-5.9.2-setup.exe` 884,224 B（sha `85A2DC10…`）、`-portable.zip` 359,133 B（sha `E24476A5…`）。
+
+## v5.9.3（2026-12-13）事故：优化器重启 AudioSrv 把音频服务卡死在 STOP_PENDING；该动作永久停用
+
+- 现场（用户 10:53 在托盘和面板各点了一次一键优化，随后系统报"一个或多个音频服务未运行"）：
+  - `guard.log` 10:53:21 `动作 | 一键优化（面板点击，已投递计划任务 NotchMonOptimize）`；同秒 `powershell.exe` pid 18536 起，`schtasks` 一直 `Running`，`ledger.csv` 没有 `clean` 行 → 这一轮从没跑完。
+  - `sc queryex Audiosrv`：`STATE : 3 STOP_PENDING (NOT_STOPPABLE)`，宿主 `svchost` pid 4236（该 svchost 只承载 Audiosrv），`CHECKPOINT 0x48`。
+  - 根因：`Optimize.ps1` 的 `Step-Audio` 在 `audiodg` 私有内存 >150 MB 且是管理员时会 `Stop-Service Audiosrv -Force` → `Start-Service`。`Stop-Service` 没有超时；当时音频设备被 BASS 播放器（Sincerus / Sampan Music）独占，引擎不释放，服务停在 STOP_PENDING 不出来，脚本也一起卡死。
+- 恢复（需管理员，已执行）：结束 `svchost 4236` → 服务转 `Stopped` → `Start-Service Audiosrv` → `Running`；`audiodg` 重建（pid 14596），三个声卡设备状态 `OK`，播放测试有声。
+- 修法（策略层面，不是打补丁）：
+  1. `Step-Audio` 只测不救：audiodg 超阈值时写"音频引擎不归优化器管"并返回，**不再停止/重启 AudioSrv**。
+  2. `Do-ServiceStep` 的 AudioSrv 分支删除，改为直接回"已停用"；`Invoke-Elevated`（UAC 提权重入）整段删除——不再有需要提权的优化步骤。
+  3. 脚本头部的 `-Safe` 说明同步改写。
+- 验证：`pwsh -File Optimize.ps1 -Safe -Idle -NoElevate -NoPurge -ObserveSec 10` 全流程跑通，audio 只出提示不动手（`audiodg 占 577.4 MB；音频引擎不归优化器管…`），结束时 `+=` 正常打印；`Audiosrv` 保持 `Running`。
+- 版本与包：`NotchMon.exe` 559,104 B（sha `3559C6A8…`）；`dist\NotchMon-5.9.3-setup.exe` sha `CD476897…`、`-portable.zip` 359,306 B（sha `B6008485…`）；`src\backup\new\Optimize.ps1` 43,893 B（sha `723123DB…`），`restore.ps1 -Check` 的 `[new]` 六件全绿。

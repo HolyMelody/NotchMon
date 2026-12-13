@@ -598,3 +598,22 @@ NotchMon.exe   559,104 B  C38511D8...9D19D2A54F
 包 NotchMon-5.9.2-setup.exe     884,224 B  85A2DC10...44D701E41
 包 NotchMon-5.9.2-portable.zip  359,133 B  E24476A5...9AE000D35E
 ```
+
+## v5.9.3（2026-12-13）优化器把音频服务卡死了：这条动作永久停用
+
+**发生了什么。** 用户先后在托盘和面板点了"一键优化"，随后系统弹"一个或多个音频服务未运行"。取证：10:53:21 优化任务投递、同秒 `powershell` 起、任务一直 `Running`、台账没有 `clean` 行；`sc queryex Audiosrv` 为 `STOP_PENDING`（`NOT_STOPPABLE`），宿主是只承载它的 `svchost`。
+
+**为什么。** `Step-Audio` 里写着：`audiodg` 超过 150 MB 就用管理员身份 `Stop-Service Audiosrv -Force` 再启动，想把音频引擎的内存收回来。`Stop-Service` 没有超时；当时音频设备被 BASS 播放器独占，引擎不释放，服务卡在"正在停止"，脚本也跟着卡死。
+
+**怎么修的。** 不是给 Stop-Service 加超时，而是**不做这件事**：audiodg 超阈值只记录下来（"音频引擎不归优化器管"），服务一律不碰；提权重入那段（`Invoke-Elevated`）整段删除，优化流程里不再有任何需要 UAC 的步骤。规矩写进论文 §7 第 9 条：拿系统服务换内存，收益再大也不做。
+
+**恢复。** 管理员结束卡住的 `svchost` → 服务回到 `Stopped` → 启动 → `Running`；`audiodg` 重建，声卡设备全部 `OK`，播放测试有声。
+
+**这一版指纹**：
+
+```
+NotchMon.exe   559,104 B  3559C6A8...82B7F0F2A8
+包 NotchMon-5.9.3-setup.exe      CD476897...835686B04
+包 NotchMon-5.9.3-portable.zip   359,306 B  B6008485...E42ABC951
+Optimize.ps1   43,893 B  723123DB...CA66E8C0A7
+```

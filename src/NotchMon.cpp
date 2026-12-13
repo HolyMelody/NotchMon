@@ -134,13 +134,32 @@ static int   g_w = BASE_W, g_h = BASE_H;
 
 // 数据
 static double g_cpu = 0, g_cpuEma = 0, g_memUsed = 0, g_memTotal = 0;
+static volatile LONG g_cpuInst = 0;   // 最近一段实测忙占比 ×10（5.10.4：闸门不能只认 EMA）
+static DWORD g_cpuInstAt = 0;         // 上面那份的采集时刻；超过 3 秒没更新就当失效
 // 情境（5.9.9）：定义在守护段，动作账与面板要提前用，先给声明
 const char* ScenTag(void);
 const wchar_t* ScenNameW(void);
 static double g_tempPkg = 0;          // HWiNFO 共享内存读到的封装温度，0 = 不可用
+// 句柄账缓存（5.10.4）：由采样线程每 10 秒刷一次；面板只读，不再自己调 GetGuiResources
+static DWORD g_gdiObj = 0, g_userObj = 0;
 static void HwEnsure(void);
 static void HwPoll(void);
 static int  HwReadCores(double* out, int cap);
+
+// 压力判据（5.10.4）：EMA 平滑掉毛刺，但也把“压力刚上来”那一刻平滑掉了。
+// 压力下所有跨进程窗口调用都在赌停顿，闸门必须在这一刻就关上，所以取两者的大者：
+// 最近的实测（3 秒内有效）+ 3 秒时间常数的 EMA。阈值统一 85%。
+static bool CpuPressed(void)
+{
+    if (g_cpuEma >= 85.0) return true;
+    DWORD now = GetTickCount();
+    DWORD at  = (DWORD)g_cpuInstAt;
+    if (at && (DWORD)(now - at) < 3000)
+    {
+        if ((double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0 >= 85.0) return true;
+    }
+    return false;
+}
 static double g_temp = 0, g_freq = 0;
 // 温度的"最近一分钟区间"：MSR 只有 1℃ 粒度，空载时 46/47 来回跳，只显示一个数会像是假的。
 // 采样在心跳那一拍推进（每秒一次），面板据此画 46–47℃ 或单值。
@@ -324,14 +343,16 @@ static void IoAccQueue(int d, int cut, int ok, const wchar_t* how)
 static void   OptBaseSnap(void);            // 定义在账本快照之后（那里才拿得到 g_led）
 static int    StandbyLowMB(void);           // 同上：低优先级待机 MB（压力闸门用）
 
-// 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算
+// 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算。
+// 5.10.4：改成读采样线程发布的缓存值。这一句原来是 GlobalMemoryStatusEx ——
+// 点优化那一刻（DoOptimizeDeep 记基线、FinishOptimizeAccounting 收尾）就挂在界面线程上，
+// 而同一对系统查询实测吃过 14.7 秒（ui.log: slow timer1 …cpu=14782…）。
+// 缓存由 SampleThreadProc 每秒刷一次，误差 ≤1 秒，记账口径不变（同一个 ullAvailPhys）。
+static volatile LONG g_availMB = 0;         // 采样线程写，其余人只读；0 = 还没采到
 static int AvailPhysMB(void)
 {
-    MEMORYSTATUSEX ms;
-    ZeroMemory(&ms, sizeof(ms));
-    ms.dwLength = sizeof(ms);
-    if (!GlobalMemoryStatusEx(&ms)) return -1;
-    return (int)(ms.ullAvailPhys / (1024ULL * 1024ULL));
+    int v = (int)InterlockedCompareExchange(&g_availMB, 0, 0);
+    return v > 0 ? v : -1;
 }
 static volatile LONG g_fastBusy = 0;        // 快车道是否正在动手（1 = 忙）
 static volatile LONG g_fastAt = 0;          // 这一轮什么时候开始的：忙的时候能把'卡了多久'说出来
@@ -339,6 +360,7 @@ static volatile LONG g_fastAt = 0;          // 这一轮什么时候开始的：
 // 界面线程心跳：每处理一条消息 +1。看门狗线程靠它抓"窗口未响应"的现场，
 // 省得下次再卡只能靠猜（历史上这条只能看到"某个动作之后弹了未响应框"）。
 static volatile LONG g_uiBeat = 0;
+static volatile LONG g_uiBeatAt = 0;        // 最后一条消息被取走的“时刻”（时间戳，不是计数）
 static volatile LONG g_uiMsg = 0;           // 正在处理的最后一条消息
 static volatile LONG g_uiTimer = 0;         // 正在处理的最后一条 WM_TIMER 的 ID（停摆时能指到具体那一拍）
 static volatile LONG g_uiInPaint = 0;       // 1 = 正卡在绘制里
@@ -545,29 +567,42 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 // 只写日志，不动界面、不杀进程 —— 取证用的，不是自愈用的。
 static DWORD WINAPI UiWatchThread(LPVOID)
 {
-    LONG seen = 0;
-    DWORD since = 0;
+    // 5.10.4 修正：原来靠“计数有没有变”判停摆，而这条看门狗自己也是普通优先级线程，
+    // 整机被算满时它会被延后调度 10 秒以上——于是把“我没看到”记成“界面停了 61 秒”，
+    // 量出来的数是假的（同一段 ui.log 里 Responding 一直是 True）。
+    // 现在比的是时间戳：界面每取一条消息就把时刻写进 g_uiBeatAt，停摆时长 = 现在 - 那个时刻，
+    // 与看门狗自己有没有被饿无关。
+    LONG at = 0;
     bool said = false;
     for (;;)
     {
+        DWORD s0 = GetTickCount();
         Sleep(500);
-        LONG now = g_uiBeat;
+        // 看门狗自己也会被饿：我睡 500 ms、实际过去 58 秒的时候，下面算出来的“停摆时长”
+        // 其实是“我没被调度”，不能当成界面停了。这一行把这种情况直接写明白（5.10.4）。
+        DWORD gap = GetTickCount() - s0;
+        if (gap > 3000)
+            UiLog("watchdog delayed %lu ms（看门狗自己被饿，紧接着的停摆数值不可信）\n", (unsigned long)gap);
         DWORD t = GetTickCount();
-        if (t == 0) t = 1;
-        if (now != seen)
+        if (!t) t = 1;
+        LONG bat = g_uiBeatAt;
+        if (bat == at)
         {
-            if (said) UiLog("ui: recovered after %d ms (last msg 0x%04X)\n",
-                            (int)(t - since), (unsigned)(LONG)g_uiMsg);
-            seen = now; since = t; said = false;
-            continue;
+            if (!at) { at = bat; continue; }
+            if (!said && (DWORD)(t - (DWORD)at) > 2000)
+            {
+                said = true;
+                UiLog("ui stall: %lu ms, last msg 0x%04X, timer=%d, painting=%d\n",
+                      (unsigned long)((DWORD)t - (DWORD)at), (unsigned)(LONG)g_uiMsg,
+                      (int)InterlockedCompareExchange(&g_uiTimer, 0, 0), (int)g_uiInPaint);
+            }
         }
-        if (!since) { since = t; continue; }
-        if (!said && (DWORD)(t - since) > 2000)
+        else
         {
-            said = true;
-            UiLog("ui stall: %d ms, last msg 0x%04X, timer=%d, painting=%d\n",
-                  (int)(t - since), (unsigned)(LONG)g_uiMsg,
-                  (int)InterlockedCompareExchange(&g_uiTimer, 0, 0), (int)g_uiInPaint);
+            if (said)
+                UiLog("ui: recovered after %lu ms (last msg 0x%04X)\n",
+                      (unsigned long)((DWORD)bat - (DWORD)at), (unsigned)(LONG)g_uiMsg);
+            at = bat; said = false;
         }
     }
     return 0;
@@ -590,6 +625,11 @@ static void SampleCpu(void)
             // 3 秒时间常数的 EMA（1 秒采样 ⇒ 系数 1-e^(-1/3) ≈ 0.283）
             if (g_cpuEma <= 0.0) g_cpuEma = g_cpu;
             else g_cpuEma = g_cpuEma * 0.717 + g_cpu * 0.283;
+            // 压力闸不能只认 EMA：3 秒时间常数的 EMA 在负载突然压上来那一拍还停在 40%，
+            // 闸门正好在这一拍是开着的——实测第一次 burn 的 4750/5609 ms 就落在这一刻。
+            // 所以另发一份“最近一段实测”（×10 存整数），闸门取两者的大者；超过 3 秒没更新当它失效。
+            InterlockedExchange(&g_cpuInst, (LONG)(g_cpu * 10.0));
+            g_cpuInstAt = GetTickCount();
         }
     }
     g_pIdle = i; g_pKern = k; g_pUser = u; g_hasPrev = true;
@@ -603,6 +643,8 @@ static void SampleMem(void)
     {
         g_memTotal = ms.ullTotalPhys / 1073741824.0;
         g_memUsed  = (ms.ullTotalPhys - ms.ullAvailPhys) / 1073741824.0;
+        // 记账口径的 MB 版一起发布：界面的 AvailPhysMB() 只读它，绝不自己再问一次内核
+        InterlockedExchange(&g_availMB, (LONG)(ms.ullAvailPhys / (1024ULL * 1024ULL)));
     }
 }
 
@@ -1151,10 +1193,9 @@ static void PushLayer(void)
 
 static void Refresh(void)
 {
-    SampleCpu();
-    SampleMem();
-    ReadSens();
-
+    // 5.10.4：这里原来有三行 SampleCpu(); SampleMem(); ReadSens();
+    // 每次重画都向内核要一次全系统统计 —— 压力下那一对要 14.7 秒（见 ui.log 的 slow timer1 分段）。
+    // 现在改由 SampleThreadProc 每秒采一次、写同一批全局，重画只读现成的数。
     swprintf_s(g_sCpu, 16, L"%.0f%%", g_cpuEma);
     double freeG = g_memTotal - g_memUsed;
     if (freeG < 0) freeG = 0;
@@ -1510,6 +1551,12 @@ static void KillTaskInstance(void)
 
 static void DoOptimize(void)
 {
+    // 分段计时（取证，常驻）：这个处理器是"点下去那一下"的全部代价所在。
+    // 5.10.4 那次 8 核满载复现里，WM_HOTKEY 这一条消息在处理器里吃了 11.5 秒
+    // （ui.log: slow msg 0x0312 11500 ms），外壳探针只报总时长，这里再往下切一层。
+    DWORD _t0 = GetTickCount();
+    DWORD _mA = _t0, _mB = _t0, _mC = _t0, _mD = _t0, _mE = _t0, _mF = _t0, _mG = _t0;
+
     // 反馈先于一切：先把动画与卡片点亮，再去动手
     g_runStart = GetTickCount();
     if (!g_runStart) g_runStart = 1;
@@ -1517,6 +1564,7 @@ static void DoOptimize(void)
     g_runPhase = 0;
     g_doneStart = 0;
     StartVisual();
+    _mA = GetTickCount();
 
     if (InterlockedCompareExchange(&g_fastBusy, 1, 0) != 0)
     {
@@ -1532,7 +1580,13 @@ static void DoOptimize(void)
             PanToast(toast);
             UiLog("fast lane busy: %d s\n", sec);
         }
+        _mB = GetTickCount();
         CardShowRun();
+        _mC = GetTickCount();
+        if (_mC - _t0 >= 300)
+            UiLog("slow optimize %lu ms（visual=%lu gate=%lu toast=%lu card=%lu busy）\n",
+                  (unsigned long)(_mC - _t0), (unsigned long)(_mA - _t0), (unsigned long)(_mB - _mA),
+                  (unsigned long)(_mB - _mA), (unsigned long)(_mC - _mB));
         return;
     }
 
@@ -1548,18 +1602,29 @@ static void DoOptimize(void)
     g_lastOpt = now0 ? now0 : 1;
     g_optNote[0] = 0; g_optNoteAt = 0;
     PanToast(L"已开始一键优化，几秒出结果");
+    _mB = GetTickCount();
 
     CardShowRun();                               // 卡片立刻亮，倒计时从这一刻算
+    _mC = GetTickCount();
     // 立刻把“预计 80–170 秒”改成本轮真实的几秒：不然卡片会先报一个两分钟的假倒计时。
     // 5.10.3：只摆内存 + 交给落盘线程写 —— 这一步原来在界面线程上直接写盘，是"点了就未响应"
     // 的第一趟磁盘操作。
     long long t = (long long)time(NULL);
     ProgSet(L"清待机", 5, t);
     IoSeedProg(L"清待机", 5, t);
+    _mD = GetTickCount();
     CardRunText();
+    _mE = GetTickCount();
     CardPaint();
+    _mF = GetTickCount();
 
     DoOptimizeFast();                            // 快车道：在这只进程里直接清，秒级出结果
+    _mG = GetTickCount();
+    if (_mG - _t0 >= 300)
+        UiLog("slow optimize %lu ms（visual=%lu toast=%lu card=%lu prog=%lu text=%lu paint=%lu fast=%lu）\n",
+              (unsigned long)(_mG - _t0), (unsigned long)(_mA - _t0), (unsigned long)(_mB - _mA),
+              (unsigned long)(_mC - _mB), (unsigned long)(_mD - _mC), (unsigned long)(_mE - _mD),
+              (unsigned long)(_mF - _mE), (unsigned long)(_mG - _mF));
 }
 
 static bool FileStampOf(const wchar_t* p, FILETIME* out)
@@ -1696,6 +1761,17 @@ static bool ScriptGateOK(void)
 static void DoOptimizeDeep(void)
 {
     const wchar_t* kScript = P_OPT_PS1;
+
+    // 压力闸（5.10.4）：这一条路是界面线程直接 CreateProcess（schtasks /run 加 1.5 秒等待），
+    // 还要先读两个脚本过安全闸。整机已经算满的时候按下去，等于拿界面线程去换一次更长的停顿。
+    // 而且深度扫描会关闲进程，本来就该在压力之外做：忙的时候拒绝比硬上更符合这套工具的目的。
+    if (CpuPressed())
+    {
+        UiLog("deep scan refused: cpu=ema %.0f inst %.1f busy\n", g_cpuEma,
+              (double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0);
+        PanToast(L"机器正忙（CPU≥85%），深度扫描只会更慢；等压力落下去再点");
+        return;
+    }
 
     if (GetFileAttributesW(kScript) == INVALID_FILE_ATTRIBUTES)
     {
@@ -2638,9 +2714,37 @@ static void FrameFinish(GfxFrame* f, int rad)
     }
 }
 
+static int g_blitSkip = 0;          // 压力下跳过推帧的次数（5.10.4）
+static DWORD g_blitSkipLog = 0;
+
 static void FrameBlit(HWND hw, GfxFrame* f, int x, int y)
 {
     if (!hw) return;
+    // 压力闸（5.10.4）：UpdateLayeredWindow 不是本地拷贝，它要把像素交给 DWM 合成。
+    // 整机算满时这一步会等合成线程，实测同一张结果卡：平时 312 ms，满载那一刻 27390 ms
+    //（ui.log: slow cardrun … paint=312 / slow optimize … card=27390）。界面线程被这一句按住，
+    // Windows 就画“应用程序没有响应”。压力下只摆位置、不推像素：屏幕停在上一帧，
+    // 等压力落下去的那一拍自己补上（窗口都带 1 Hz 重绘定时器，不需要谁来催）。
+    if (CpuPressed())
+    {
+        if (g_blitSkip++ == 0)
+        {
+            DWORD now = GetTickCount();
+            if (!g_blitSkipLog || now - g_blitSkipLog > 30000)
+            {
+                g_blitSkipLog = now;
+                UiLog("blit skipped under pressure (ema %.0f inst %.1f)\n", g_cpuEma,
+                      (double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0);
+            }
+        }
+        SetWindowPos(hw, NULL, x, y, f->tw, f->th, SWP_NOZORDER | SWP_NOACTIVATE);
+        return;
+    }
+    if (g_blitSkip)
+    {
+        UiLog("blit resumed after %d skipped frames\n", g_blitSkip);
+        g_blitSkip = 0;
+    }
     POINT pt = { x, y }, src = { 0, 0 };
     SIZE sz = { f->tw, f->th };
     BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
@@ -2854,6 +2958,21 @@ static void CardEnsure(void)
     if (!g_card) UiLog("card create failed\n");
 }
 
+// 预热（5.10.4）：分层窗口的第一次 UpdateLayeredWindow 不只是“拷一张图”，它要把这块表面建起来
+// 交给 DWM。整机算满时这一步能吃掉几十秒（测到 27390 ms），而它正好落在“人刚点下优化”那一拍。
+// 启动时先在隐藏状态下画一张占位卡，把表面建好；压力下卡片弹出时只需显示，不必再推第一帧。
+static void CardWarm(void)
+{
+    if (!g_card) return;
+    wcscpy_s(g_cTitleL, 32, L"本次优化");
+    wcscpy_s(g_cTitleR, 48, L"准备中");
+    wcsncpy_s(g_cMute, 180, L"机器正忙，先起卡；数字等压力落下去再刷", _TRUNCATE);
+    g_cRowsN = 0;
+    g_cDelta[0] = 0;
+    CardPaint();          // 窗口还没显示，人看不见这一帧
+    UiLog("card warm: surface ready\n");
+}
+
 // 读 optimize_progress.txt：prog|<阶段名>|<总秒>|<阶段开始的 unix 秒>
 // 返回 true = 读到有效内容；ageSec 回传这个文件多少秒没更新（用来感知“脚本卡住了”）
 static bool CardProgress(wchar_t* label, int cap, int* total, long long* rem, int* ageSec)
@@ -2988,7 +3107,12 @@ static void CardRunText(void)
 
 static void CardShowRun(void)
 {
+    // 分段探针（5.10.4）：这一整块在 8 核满载 + 点击那一拍实测吃掉 27390 ms
+    // （ui.log: slow optimize 28766 … card=27390，随后 Responding 连 4 秒 False）。
+    // 卡是点下去后的第一个反馈，它压在界面线程上，就是把“点了没反应”直接演给人看。
+    DWORD c0 = GetTickCount(), ce = 0, cr = 0, cp = 0, cs = 0, cw = 0, ct = 0;
     CardEnsure();
+    ce = GetTickCount() - c0;
     if (!g_card) return;
     g_cardMode = 1;
     g_runStartUnix = (long long)time(NULL);
@@ -2997,17 +3121,37 @@ static void CardShowRun(void)
     g_runTotal = ProgEstGet();
     ProgSet(L"准备中", g_runTotal, g_runStartUnix);          // 先把整轮总时长摆出来，之后只换阶段名，不重开倒计时
     IoSeedProg(L"准备中", g_runTotal, g_runStartUnix);
+    DWORD c1 = GetTickCount();
     CardRunText();
+    cr = GetTickCount() - c1;
+    c1 = GetTickCount();
     CardPaint();
+    cp = GetTickCount() - c1;
+    c1 = GetTickCount();
     ShowWindow(g_card, SW_SHOWNOACTIVATE);
-    SetWindowPos(g_card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    cs = GetTickCount() - c1;
+    // 这里原来还有一句 SetWindowPos(HWND_TOPMOST | SWP_SHOWWINDOW)。卡在建窗时已经是
+    // WS_EX_TOPMOST + WS_EX_NOACTIVATE，这句只是再走一遍 z 序：同一件事做两次，
+    // 其中一次还要在整机算满时排进窗口管理器的队伍。去掉它，卡只留“画 + 显示”。
+    cw = 0;
+    c1 = GetTickCount();
     SetTimer(g_card, 9, 1000, NULL);
+    ct = GetTickCount() - c1;
     UiLog("card run: shown\n");
+    DWORD ca = GetTickCount() - c0;
+    if (ca >= 200)
+        UiLog("slow cardrun %lu ms（ensure=%lu text=%lu paint=%lu show=%lu setpos=%lu timer=%lu）\n",
+              (unsigned long)ca, (unsigned long)ce, (unsigned long)cr, (unsigned long)cp,
+              (unsigned long)cs, (unsigned long)cw, (unsigned long)ct);
 }
 
 static void CardShow(void)
 {
+    // 分段探针（5.10.4）：实测整机算满时这一段整块吃掉 27390 ms（ui.log: slow optimize … card=27390），
+    // 结果卡正是压死界面的那一句。分段之后再没有“猜”的余地。
+    DWORD c0 = GetTickCount(), ce = 0, cp = 0, cs = 0, cw = 0, ct = 0;
     CardEnsure();
+    ce = GetTickCount() - c0;
     if (!g_card) return;
     if (!g_cHead[0])
     {
@@ -3025,11 +3169,23 @@ static void CardShow(void)
     g_cdLeft = 20;
     g_cdTicks = 0;
     g_cdHover = false;
+    DWORD c1 = GetTickCount();
     CardPaint();
+    cp = GetTickCount() - c1;
+    c1 = GetTickCount();
     ShowWindow(g_card, SW_SHOWNOACTIVATE);
-    SetWindowPos(g_card, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    cs = GetTickCount() - c1;
+    // 同 CardShowRun：建窗时已是 WS_EX_TOPMOST，这里不再重复一次 z 序调用
+    cw = 0;
+    c1 = GetTickCount();
     SetTimer(g_card, 9, 1000, NULL);
+    ct = GetTickCount() - c1;
     UiLog("card show: rows=%d head=%ls\n", g_cRowsN, g_cHead);
+    DWORD ca = GetTickCount() - c0;
+    if (ca >= 200)
+        UiLog("slow cardopen %lu ms（ensure=%lu paint=%lu show=%lu setpos=%lu timer=%lu）\n",
+              (unsigned long)ca, (unsigned long)ce, (unsigned long)cp, (unsigned long)cs,
+              (unsigned long)cw, (unsigned long)ct);
 
     // 给脚本一个“卡片确实画出来了”的回执，脚本据此决定还要不要弹文本框。
     // 5.10.3：写盘挪给落盘线程——这张卡常在"机器最难受"的时刻弹出来，不该在界面线程上再赌一次慢盘
@@ -3268,7 +3424,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
     // 压力闸：CPU 已满且内存仍紧时，收页是负收益 —— 页刚交出去就被立刻摸回来，
     // 每一次都是一次硬缺页。现场实测（2026-12-13 17:56）：一次快车道后硬缺页 96→532/s，
     // 等于我们亲手把机器推去读盘。这种时候只清低优先级待机，不碰任何进程的工作集。
-    bool pressure = (g_cpuEma >= 85.0 && f1 < 1200);
+    bool pressure = (CpuPressed() && f1 < 1200);
     if (pressure)
         UiLog("fast lane: pressure skip trims (cpu=%.0f f1=%d)\n", g_cpuEma, f1);
     if (!pressure && OptFreeMB() < 2560)         // 清完已经够用，就别再去动别人的页
@@ -5344,6 +5500,33 @@ static void LabTick(void)
     }
 }
 
+// 5.10.4：面板每秒要“最近一条动作”，原来由 Panel2Pull 在界面线程里读 actions.csv。
+// 现在落盘线程每秒读一次并把这一行发布成缓存，面板只读内存（界面线程零文件 I/O 的规矩补上这块）。
+static NmActionRow g_actLast;
+static volatile LONG g_actLastOk = 0;
+static volatile LONG g_actLastSeq = 0;      // 奇数 = 正在写（读者看到奇数就重试）
+
+static void ActLastPublish(const NmActionRow* r, int ok)
+{
+    InterlockedIncrement(&g_actLastSeq);
+    g_actLast = *r;
+    InterlockedExchange(&g_actLastOk, ok ? 1 : 0);
+    InterlockedIncrement(&g_actLastSeq);
+}
+
+static int ActLastCache(NmActionRow* out)
+{
+    for (int i = 0; i < 8; i++)
+    {
+        LONG s1 = InterlockedCompareExchange(&g_actLastSeq, 0, 0);
+        if (s1 & 1) { Sleep(0); continue; }
+        *out = g_actLast;
+        LONG s2 = InterlockedCompareExchange(&g_actLastSeq, 0, 0);
+        if (s1 == s2) return (int)InterlockedCompareExchange(&g_actLastOk, 0, 0);
+    }
+    return 0;                                  // 连续撞上写入：这一拍不报（面板本来就每秒重拉）
+}
+
 static void Panel2Pull(NmPanelInput* in)
 {    // 面板可能是第一个来要数的（--panel 调试口），或者应用主定时器还没跑：
     // 超过 4 秒没有新账本就催一发后台采集——注意是"催"，不是"等"。
@@ -5379,8 +5562,8 @@ static void Panel2Pull(NmPanelInput* in)
         in->tempMin = (tp > 0.0) ? mna : -1;
         in->tempMax = (tp > 0.0) ? mxa : -1;
     }
-    in->gdiHandles = (int)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-    in->userHandles = (int)GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    in->gdiHandles = (int)g_gdiObj;            // 缓存值，由采样线程刷新（不再在界面线程现采）
+    in->userHandles = (int)g_userObj;
     in->sampleAgeSec = g_led.at ? (int)((GetTickCount() - g_led.at) / 1000) : -1;
 
     // 台账：优先读动作账（actions.csv，一次动作一行，带 CPU 前后），没有再退回 ledger 的 clean 行
@@ -5389,7 +5572,7 @@ static void Panel2Pull(NmPanelInput* in)
     {
         NmActionRow ar;
         int lok = 0, lmb = 0; long long lts = 0;
-        if (ExpActLast(&ar) && ar.t0 > 0)
+        if (ActLastCache(&ar) && ar.t0 > 0)                        // 缓存行，由落盘线程每秒刷新
         {
             in->recycledMB = ar.mb;                                // 腾出量（fz 差优先，已过 100 MB 线才算真）
             in->trueSave   = (ar.ok == 1 && ar.mb > 0) ? ar.mb : 0;
@@ -5857,15 +6040,19 @@ static void NmSnapPush(void)
     s->cfgStandbyMB = g_cfgStandbyMB;
     s->cfgCooldownS = g_cfgCooldown / 1000;
 
-    // 句柄账：每秒读两次计数是白送的开销，10 秒取一次就够看出趋势
+    // 句柄账：每秒读两次计数是白送的开销，10 秒取一次就够看出趋势。
+    // 5.10.4：GetGuiResources 要枚举整张句柄表，压力下单次实测 2.1 秒，所以只留在这条采样线程里，
+    // 结果另存一份全局供面板取用（面板原来自己现采，正是同一个坑）。
     {
         static DWORD at = 0;
         if (!at || now - at >= 10000)
         {
             at = now;
-            s->gdiObj  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
-            s->userObj = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+            g_gdiObj  = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            g_userObj = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
         }
+        s->gdiObj  = g_gdiObj;
+        s->userObj = g_userObj;
     }
 }
 
@@ -5889,8 +6076,21 @@ static HWND  g_tbLastParent = NULL;
 static HINSTANCE g_tbInst = NULL;   // 重建条子窗口要用（Explorer 重启会把挂在任务栏下的子窗口一起带走）
 static DWORD g_tbParkLogged = 0;    // 停靠/自愈日志节流：同一状态 60 秒只记一行
 static DWORD g_tbCoverLogged = 0;
+static DWORD g_tbRaiseAt = 0;         // 上一次真的去调和 z 序的时刻（5.10.4：抬价 1 秒最多一次）
+static int   g_tbPaintSkipped = 0;    // 压力下跳过过重绘：压力落下后补一帧（5.10.4）
 
-static HWND SysTaskbar(void) { return FindWindowW(L"Shell_TrayWnd", NULL); }
+// 5.10.4：FindWindow 要沿桌面窗口表找一遍（5.10.3 之后它每秒被调两次，还夹在健康拍里）。
+// Explorer 不重启时句柄一直在，缓存 10 秒足够；IsWindow 只查本进程句柄表，不跨进程。
+static HWND SysTaskbar(void)
+{
+    static HWND cached = NULL;
+    static DWORD at = 0;
+    DWORD now = GetTickCount();
+    if (cached && now - at < 10000 && IsWindow(cached)) return cached;
+    cached = FindWindowW(L"Shell_TrayWnd", NULL);
+    at = now;
+    return cached;
+}
 
 static void TbPickColors(void)
 {
@@ -5944,6 +6144,19 @@ static void TbMeasure(void)
 static void TbPaint(void)
 {
     if (!g_tb) return;
+    // 压力闸（5.10.4）：条子是 Shell_TrayWnd 的子窗，它的重绘要跟 Explorer 的窗口管理打交道。
+    // 实测整机算满时这一支 WM_PAINT 吃掉 7125 ms（ui.log: slow msg 0x000F 7125 ms NotchMonTaskBar）。
+    // CPU 到 85% 起就不画了：只把这次重绘验掉（BeginPaint/EndPaint），数字停在上一帧，
+    // 等压力落下去那一拍再重画。少一格数字换不掉一次停顿——这正是这套工具的定义。
+    if (CpuPressed())
+    {
+        PAINTSTRUCT ps0; ZeroMemory(&ps0, sizeof(ps0));
+        BeginPaint(g_tb, &ps0); EndPaint(g_tb, &ps0);
+        g_tbPaintSkipped = 1;
+        return;
+    }
+    if (g_tbPaintSkipped) { g_tbPaintSkipped = 0; InvalidateRect(g_tb, NULL, FALSE); }
+
     PAINTSTRUCT ps; HDC dc = BeginPaint(g_tb, &ps);
     RECT rc; GetClientRect(g_tb, &rc);
     HBRUSH br = CreateSolidBrush(g_tbBg);
@@ -6139,8 +6352,15 @@ static bool TbCoveredBy(void)
 static void TbRaise(void)
 {
     if (!g_tb || !IsWindowVisible(g_tb)) return;
-    if (!TbCoveredBy()) return;
+    // 压力闸（5.10.4）：这一段要沿 z 序问十几个窗口（其中不少属于 Explorer 进程），
+    // 探到被盖住后那句 SetWindowPos 是同步跨进程调用——整机算满时会让我们等好几秒。
+    // 实测 5.10.3 之后的残留那次 5250 ms 停摆就落在 1 Hz 健康拍上（ui.log: slow timer12）。
+    // 条子被盖住只是这一秒看不到数字；为了它赌一次停顿，正是这个工具要消灭的东西。
+    if (CpuPressed()) return;
     DWORD now = GetTickCount();
+    if (g_tbRaiseAt && now - g_tbRaiseAt < 1000) return;   // 1 秒最多调和一次（150 ms 守卫不必每拍都真去抬）
+    g_tbRaiseAt = now ? now : 1;
+    if (!TbCoveredBy()) return;
     if (!g_tbCoverLogged || now - g_tbCoverLogged > 60000)
     {
         UiLog("taskbar: covered by a topmost window, raise again\n");
@@ -6154,43 +6374,69 @@ static void TbRaise(void)
 // 挂在条子上时，条子一没，定时器跟着没，自愈逻辑永远等不到下一次机会。
 static void TbTick(void)
 {
-    HwEnsure();
-    HwPoll();
-    if (!TbEnsure()) return;
-
-    HWND tk = SysTaskbar();
-    bool tkVis = (tk && IsWindowVisible(tk));
-    if (g_showMode == 1)
+    // HwEnsure/HwPoll 已归采样线程（5.10.4）：MSR 驱动 IOCTL 在压力下也要几百毫秒，
+    // 那一拍叫“健康拍”，卡住的是同一条界面线程，照样弹“未响应”。
+    //
+    // 压力闸（5.10.4）：这一拍里的 TbEnsure / ShowWindow / TbRaise / TbLayout 都在跟 Explorer
+    // 的窗口打交道（条子是 Shell_TrayWnd 的子窗），其中 SetWindowPos 是同步调用。
+    // 实测整机算满时这一拍吃到 5250 ms（ui.log: slow timer12 … slow msg 0x0113 5250 ms）。
+    // 所以压力上到 85% 起就只更数字、不碰窗口；等压力落下去的那一拍自己会补齐
+    // （这些复位逻辑本来就是每秒重跑一遍，跳过几次不会留下永久错位）。
+    bool pressed = CpuPressed();
+    DWORD tk0 = GetTickCount();      // 分段探针（5.10.4）：闸门是开的那一拍要能说出卡在哪一句
+    DWORD tkEnsure = 0, tkTaskbar = 0, tkRaise = 0, tkLayout = 0;
+    if (!pressed)
     {
-        if (!tkVis)
+        if (!TbEnsure()) return;
+        tkEnsure = GetTickCount() - tk0;
+
+        DWORD tk1 = GetTickCount();
+        HWND tk = SysTaskbar();
+        bool tkVis = (tk && IsWindowVisible(tk));
+        tkTaskbar = GetTickCount() - tk1;
+        if (g_showMode == 1)
         {
-            DWORD now = GetTickCount();
-            if (!g_tbParkLogged || now - g_tbParkLogged > 60000)
+            if (!tkVis)
             {
-                UiLog("taskbar: shell tray absent/hidden (tk=%p), bar park\n", (void*)tk);
-                g_tbParkLogged = now;
+                DWORD now = GetTickCount();
+                if (!g_tbParkLogged || now - g_tbParkLogged > 60000)
+                {
+                    UiLog("taskbar: shell tray absent/hidden (tk=%p), bar park\n", (void*)tk);
+                    g_tbParkLogged = now;
+                }
+                ShowWindow(g_tb, SW_HIDE);
+                return;
             }
-            ShowWindow(g_tb, SW_HIDE);
-            return;
+            g_tbParkLogged = 0;
+            if (!IsWindowVisible(g_tb))
+            {
+                UiLog("taskbar: bar was hidden, re-show\n");
+                TbShow();
+                return;
+            }
+            DWORD tk2 = GetTickCount();
+            TbRaise();          // 每一拍都查一次有没有被压住，不做无脑 SetWindowPos
+            tkRaise = GetTickCount() - tk2;
+
+            DWORD tk3 = GetTickCount();
+            TbLayout();
+            tkLayout = GetTickCount() - tk3;
         }
-        g_tbParkLogged = 0;
-        if (!IsWindowVisible(g_tb))
-        {
-            UiLog("taskbar: bar was hidden, re-show\n");
-            TbShow();
-            return;
-        }
-        TbRaise();          // 每一拍都查一次有没有被压住，不做无脑 SetWindowPos
-        TbLayout();
     }
     wchar_t t[80]; TbText(t, 80);
     static wchar_t last[80] = L"";
     if (wcscmp(t, last))
     {
         wcscpy_s(last, 80, t);
-        TbMeasure(); TbLayout();
-        InvalidateRect(g_tb, NULL, FALSE);
+        TbMeasure();
+        if (!pressed) TbLayout();       // 宽度变化要跨进程改窗口；压力下先只换字，尺寸等压力过了再补
+        if (g_tb && !pressed) InvalidateRect(g_tb, NULL, FALSE);   // 压力下连重绘都不叫，省一次跨进程绘制
     }
+    DWORD tkAll = GetTickCount() - tk0;
+    if (tkAll >= 200)
+        UiLog("slow tickbreak %lu ms（ensure=%lu taskbar=%lu raise=%lu layout=%lu pressed=%d）\n",
+              (unsigned long)tkAll, (unsigned long)tkEnsure, (unsigned long)tkTaskbar,
+              (unsigned long)tkRaise, (unsigned long)tkLayout, pressed ? 1 : 0);
 }
 
 static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -6357,17 +6603,14 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
         g_uiTimer = (LONG)w;            // 停摆时日志能指到具体是哪一拍（1 / 2 / 3 / 4 / 12 / 13）
         if (w == 1)
         {
-            // CPU/内存 1 Hz 采样放在这里，而不是任务栏条的健康拍里 ——
-            // 条只在「任务栏形态」下 1 Hz 跑，切到刘海/关闭形态后 g_cpuEma 会一直是 0，
-            // 实验台的 cpu 列整段写成 0，两窗 CPU 均值差必超 25%，于是所有策略都被判「不可比」。
-            SampleCpu(); SampleMem();
-            // 温度只有一条口径：每秒对一次源（HWiNFO 封装优先，没接就用 MSR），
-            // 然后把"正在显示的那个值"推进 60 拍环 —— 环画区间，显示画单值，同一个源。
-            HwEnsure(); HwPoll();
-            {
-                double tp = TempDisplay();
-                if (tp > 0.0 && tp < 125.0) TempRingPush((int)(tp + 0.5));
-            }
+            // 分段计时（取证用，常驻）：这一拍里每一步都记一下，慢拍时把“是哪一段吃的”写进日志。
+            // 之前只报总时长，知道“卡了 2 秒”却不知道“卡在哪”，修完靠猜——所以探针留着，别删。
+            DWORD _t0 = GetTickCount();
+            DWORD _mD = _t0, _mE = _t0, _mF = _t0, _mG = _t0, _mH = _t0;
+            // 5.10.4：CPU/内存/温度/HWiNFO/快照这五件全是“向内核要一次全系统统计”，
+            // 已整体交给 SampleThreadProc（1 Hz，BELOW_NORMAL）。界面这一拍不再碰任何系统查询：
+            // 实测那一对调用在 8 核满载时单次要 14.7 秒（ui.log: slow timer1 …cpu=14782…），
+            // 界面线程撞上就是“应用程序没有响应”。
             // 5.10.3：动作账回填、futile 记账、结果卡轮询（stat + 读文件）、进度读取这四件
             // 全部搬进落盘线程（IoThreadProc）。界面这一拍里再也不开任何文件句柄，
             // 也不进账本临界区 ActCs —— 原来这里正是"点优化就未响应"的正面战场。
@@ -6398,6 +6641,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     CardPaint();
                 }
             }
+            _mD = GetTickCount();
 
             // 优化脚本进程收尾：只记退出码、放掉句柄，动画自己走完（2.4 秒固定）
             if (g_proc && WaitForSingleObject(g_proc, 0) == WAIT_OBJECT_0)
@@ -6425,6 +6669,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     CardPaint();
                 }
             }
+            _mE = GetTickCount();
 
             // 计划任务路径：没有进程句柄可等。脚本收尾的唯一硬信号是它重写了 optimize_result.txt。
             // 15 分钟没等到就当超时（和脚本路径的上限一致），复位任务并把这一轮按 ok=0 落账，不虚报。
@@ -6519,6 +6764,7 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                 }
             }
             else if (g_autoHidden) g_autoHidden = false;
+            _mF = GetTickCount();
 
             if (g_showMode == 0 && !g_autoHidden && g_visible)
             {
@@ -6537,9 +6783,22 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
                     SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
+            _mG = GetTickCount();
 
-            // 不管条子现在遮不遮（全屏自动藏起时也在算），每秒推一份快照给外部取数口
-            NmSnapPush();
+            // 快照推送（NmSnapPush，含 HwReadCores 与 GetGuiResources）也已搬到采样线程：
+            // 句柄计数要枚举整张句柄表，压力下单次实测 2125 ms（slow timer1 里 snap=2125）。
+            _mH = GetTickCount();
+
+            // 慢拍才写日志（UiLog 已是异步队列，这里不会再把盘拖进界面线程）。
+            // 分段与代码顺序一一对应：哪一段近似等于总时长，就说明卡在那一步。
+            {
+                DWORD _tot = _mH - _t0;
+                if (_tot >= 300)
+                    UiLog("slow timer1 %lu ms（card=%lu proc=%lu taskfs=%lu paint=%lu）\n",
+                          (unsigned long)_tot,
+                          (unsigned long)(_mD - _t0), (unsigned long)(_mE - _mD),
+                          (unsigned long)(_mF - _mE), (unsigned long)(_mG - _mF));
+            }
         }
         else if (w == 2) AnimStep();
         else if (w == 3) AnimHover();
@@ -6724,6 +6983,14 @@ static DWORD WINAPI IoThreadProc(LPVOID)
         ExpActFinalize();
         FutileTick();
 
+        // 面板的“最近一条动作”：原来是 Panel2Pull 在界面线程里读 actions.csv，
+        // 现在由这条线程每秒读一次、发布成缓存（5.10.4）。
+        {
+            NmActionRow ar; ZeroMemory(&ar, sizeof(ar));
+            int ok = ExpActLast(&ar);
+            ActLastPublish(&ar, ok && ar.t0 > 0);
+        }
+
         // 整轮时长估计：读 idle_hist.txt，原来在点优化那一刻同步读，现在 60 秒刷一次缓存
         DWORD now = GetTickCount();
         if (!lastEst || now - lastEst > 60000)
@@ -6762,6 +7029,87 @@ static void IoThreadStop(void)
 }
 
 // ---------------- 入口 ----------------
+// ================= 系统采样线程（5.10.4） =================
+// 这条线程只干一件事：把“要问内核/驱动做一次全系统统计”的调用从界面线程彻底搬走。
+// 实证（diag\ui.log，8 核 100% 合成负载、点优化那一拍的分段探针）：
+//   slow timer1 17547 ms（cpu=14782 hw=0 temp=0 card=2765 proc=0 taskfs=0 paint=0 snap=0）
+//   slow timer1 2812 ms（cpu=203 hw=484 temp=0 card=0 proc=0 taskfs=0 paint=0 snap=2125）
+// 也就是 GetSystemTimes + GlobalMemoryStatusEx 这一对单次吃掉了 14.7 秒，
+// HWiNFO 共享内存读与句柄计数再吃掉 2 秒。它们都要在整机算满/内存吃紧时等内核锁，
+// 界面线程撞上一次，Windows 就判“应用程序没有响应”。频率仍是 1 Hz，值仍写原来那几个全局，
+// 界面只读不采——这是 5.10.3“界面零落盘”之后同一个方向的第二步：界面零系统查询。
+static HANDLE g_evSamp = NULL, g_evSampReady = NULL, g_thSamp = NULL;
+static LONG   g_sampQuit = 0;
+static DWORD  g_sampBeat = 0;       // 采样线程自己的心跳：界面可以据此判断它是不是还活着
+static DWORD  g_sampLastMs = 0;     // 上一拍整轮耗时（被内核拖住时如实记多少）
+
+static DWORD WINAPI SampleThreadProc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    DWORD next = GetTickCount();
+    bool first = true;
+    for (;;)
+    {
+        if (InterlockedCompareExchange(&g_sampQuit, 0, 0)) break;
+        DWORD t0 = GetTickCount();
+        SampleCpu(); SampleMem(); ReadSens();
+        HwEnsure(); HwPoll();                      // MSR 驱动 IOCTL 与 HWiNFO 映射，别再让界面等
+        {
+            double tp = TempDisplay();
+            if (tp > 0.0 && tp < 125.0) TempRingPush((int)(tp + 0.5));
+        }
+        NmSnapPush();                              // 含 HwReadCores 与 GetGuiResources（后者要枚举句柄表）
+        DWORD spent = GetTickCount() - t0;
+        g_sampBeat = GetTickCount();
+        g_sampLastMs = spent;
+        if (spent >= 300)
+            UiLog("slow sampler %lu ms（采样线程被内核拖住；界面线程不受影响）\n", (unsigned long)spent);
+        if (first) { first = false; if (g_evSampReady) SetEvent(g_evSampReady); }
+
+        next += 1000;
+        DWORD now = GetTickCount();
+        DWORD wait = (next > now) ? (DWORD)(next - now) : 0;
+        if (wait < 100) { wait = 100; next = now + 1000; }   // 真被拖过 1 秒就不再追帧，直接对齐到下一拍
+        WaitForSingleObject(g_evSamp, wait);
+    }
+    return 0;
+}
+
+static void SampleThreadStart(void)
+{
+    if (g_thSamp) return;
+    g_evSamp = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_evSampReady = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_evSamp || !g_evSampReady)
+    {
+        UiLog("sampler: event create failed err=%lu\n", GetLastError());
+        if (g_evSamp) { CloseHandle(g_evSamp); g_evSamp = NULL; }
+        if (g_evSampReady) { CloseHandle(g_evSampReady); g_evSampReady = NULL; }
+        return;
+    }
+    InterlockedExchange(&g_sampQuit, 0);
+    g_thSamp = CreateThread(NULL, 0, SampleThreadProc, NULL, 0, NULL);
+    if (!g_thSamp)
+    {
+        UiLog("sampler: create failed err=%lu\n", GetLastError());
+        CloseHandle(g_evSamp); g_evSamp = NULL;
+        CloseHandle(g_evSampReady); g_evSampReady = NULL;
+        return;
+    }
+    UiLog("sampler: started (1 s cadence, below-normal; 界面线程不再做系统查询)\n");
+}
+
+static void SampleThreadStop(void)
+{
+    if (!g_thSamp) return;
+    InterlockedExchange(&g_sampQuit, 1);
+    if (g_evSamp) SetEvent(g_evSamp);
+    WaitForSingleObject(g_thSamp, 3000);
+    CloseHandle(g_thSamp); g_thSamp = NULL;
+    if (g_evSamp) { CloseHandle(g_evSamp); g_evSamp = NULL; }
+    if (g_evSampReady) { CloseHandle(g_evSampReady); g_evSampReady = NULL; }
+}
+
 // ================= 采样工作线程（5.9.1） =================
 // 只做两件重活：IdleSample（枚举全表 + 写 idle_hist.txt）与 ExpSample（落 samples.csv）。
 // 两者都可能被内存压力拖到 1–2 秒，放在界面线程里就是"条子/面板不动"。
@@ -6771,9 +7119,11 @@ static DWORD WINAPI IdleThreadProc(LPVOID)
     // 原来是 LOWEST：整机被算满时采样会被饿到 6 秒才跑完一档（实测 6281 ms），
     // 曲线照样稀。改成 BELOW_NORMAL：仍排在普通用户交互之下一档，但不会被饿死。
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    DWORD wait = 300;                       // 第一档立刻落（原来要等满 10 秒，启动那一下由界面代跑了）
     for (;;)
     {
-        WaitForSingleObject(g_evIdle, 10000);
+        WaitForSingleObject(g_evIdle, wait);
+        wait = 10000;                       // 之后回到 10 秒一档
         if (InterlockedCompareExchange(&g_thQuit, 0, 0)) break;
         DWORD t0 = GetTickCount();
         IdleSample();
@@ -6875,6 +7225,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         if (!f2 || !f2((HANDLE)-4)) SetProcessDPIAware();
     }
 
+    // 界面线程抬一档（5.10.4）：整机被别的进程占满时，同优先级线程要排队等 CPU，
+    // 实测我等一条消息能等 5–7 秒（ui.log: ui stall 2109–3079 ms + recovered after 6735 ms，
+    // 同一段里 watchdog delayed 3031/4391/5938 ms —— 连每 500 ms 醒一次的看门狗都晚醒）。
+    // 这一档只有一点代价：界面线程醒过来插队一次，它其余时间都睡在 GetMessage 里，不占 CPU。
+    // 一个 1 秒才动一下的窗口，如果连“动一下”都要排在 8 个忙等线程后面，那它迟早会被判定未响应。
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
     // 调试口：NotchMon.exe --panel 单独开管理页（不挂托盘、不过单实例闸门，用来截图验版式）
     // --panel2 是新版两态面板（ADR-7）：同一套初始化，只是换成 NmPanelOpen
     // --derive=<ver>：只跑一次"单键候选派生"，把结果写 ui.log 后退出（自检用，不开窗）
@@ -6916,11 +7273,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         IdleLoadHist();                      // 单开也把采样历史读进来，截图才是真实数字
         LabInit();                           // 实验台数据层：没有它面板只能画空表
         IdleThreadStart();                   // 单开调试口也走同一个采样线程（否则进程表永远是空的）
+        SampleThreadStart();                 // 面板要的那几个数（CPU/内存/温度/句柄）也归采样线程
         Pan2Open();
         MSG mq;
         while (GetMessageW(&mq, NULL, 0, 0))
         {
-            g_uiMsg = (LONG)mq.message; InterlockedIncrement(&g_uiBeat);
+            g_uiMsg = (LONG)mq.message; InterlockedIncrement(&g_uiBeat); g_uiBeatAt = (LONG)GetTickCount();
             TranslateMessage(&mq); DispatchMessageW(&mq);
         }
         return 0;
@@ -7004,7 +7362,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     ApplyDpi(g_dpi, NULL);      // 位图 / alpha 掩码 / 背景 / 字体 / 排版 / 初始位置
 
-    SampleCpu(); SampleMem(); ReadSens();
+    // 采样线程先起，界面只等它有数可用（有上限，绝不在启动上无限等内核）。
+    // 原来这里同步来一发 SampleCpu/SampleMem，压力下那一对要十几秒，等于启动就卡住。
+    SampleThreadStart();
 
     WNDCLASSW wc; ZeroMemory(&wc, sizeof(wc));
     wc.style = CS_DBLCLKS;          // 让系统也合成 WM_LBUTTONDBLCLK（我们另有自判双击兜底）
@@ -7047,6 +7407,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     g_msg = CreateWindowExW(0, CLS_MSG, L"NotchMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 
+    // 结果卡预建（5.10.4）：这张卡每次点击都要立刻弹出来当第一反馈。
+    // 让它第一次点击时才 CreateWindowEx，等于把一次建窗叠在最难受的那一拍上
+    // （实测那一拍 card=27390 ms）。这里先建好、只不显示，点击就只剩画与显示。
+    CardEnsure();
+    CardWarm();
+
     g_posX = (GetSystemMetrics(SM_CXSCREEN) - g_w) / 2;
 
     g_note = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
@@ -7054,11 +7420,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
                              CLS_NOTE, L"NotchMon", WS_POPUP,
                              g_posX, 0, g_w, g_h, NULL, NULL, inst, NULL);
 
+    // 有上限地等第一拍采样：正常几十毫秒；真被内核拖住就先用空值开场，条子不会因为等它而不出现
+    if (g_evSampReady) WaitForSingleObject(g_evSampReady, 400);
     Refresh();
     ShowWindow(g_note, SW_SHOWNOACTIVATE);
     SetTimer(g_note, 1, 1000, NULL);
     IdleLoadHist();                                // 先把上一份采样历史继承下来（>6 档就能直接走 6 秒快路径）
-    IdleSample();                                  // 再落一档，别让 idle_hist.txt 等到 10 秒后才出现
+    // IdleSample 的首档改由采样线程起跑后 300 ms 内落（5.10.4）：它要枚举全表 + NtQuerySystemInformation，
+    // 压力下 1–2 秒，放在界面线程就是条子出来却不动。
     // 常驻采样改由工作线程驱动（5.9.1）：原来挂在窗口定时器 4 上，内存吃紧时
     // 一次 NtQuerySystemInformation 要 1–2 秒，整条消息循环跟着停摆——采样搬家后界面不再被拖住。
 
@@ -7082,7 +7451,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     IdleThreadStart();                           // 采样工作线程（10 秒一档，最低优先级；界面只读发布面）
     IoThreadStart();                             // 落盘线程（5.10.3）：账本回填/卡片轮询/进度/复位全归它
     HwLoadCfg();
-    HwEnsure(); HwPoll();          // HWiNFO 在跑就直接接上；没开就静默，15 秒后才再试
+    // HwEnsure/HwPoll 已归采样线程（5.10.4）：开关 HWiNFO 的配置读完后，下一拍自然接上
     {
         int mode = CfgShowMode();
         if (mode != 0 && mode != 2) mode = 1;
@@ -7101,7 +7470,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         SetTimer(g_msg, 12, 1000, NULL);   // 任务栏条健康拍：常驻在消息窗上，条子没了也照跳
         SetTimer(g_msg, 13, 150, NULL);    // z 序守卫：任务栏抬高时 150 ms 内把条子抢回最顶
     }
-    NmSnapPush();                  // 窗口建好就先推一份，外部工具不必等满 1 秒
+    // 快照已由采样线程每秒推，这里不再重复一推（重复那一推就是一次 HwReadCores + GetGuiResources）
 
     // 主键 Win+Alt+M；被占用（1409 ERROR_HOTKEY_ALREADY_REGISTERED）则降级 Win+Alt+K
     int hkVk = 'M', hkWhich = 0, hkErr = 0;
@@ -7140,8 +7509,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
-        g_uiMsg = (LONG)msg.message; InterlockedIncrement(&g_uiBeat);
+        g_uiMsg = (LONG)msg.message; InterlockedIncrement(&g_uiBeat); g_uiBeatAt = (LONG)GetTickCount();
+        // 处理一条消息到底花了多久（5.10.4 取证）：定时器探针只看得到 timer 体内，
+        // 消息处理里（绘制、菜单、热键）卡住的那几秒它记不到。这一行把它补上，并附窗口类名。
+        DWORD _m0 = GetTickCount();
         TranslateMessage(&msg); DispatchMessageW(&msg);
+        DWORD _md = GetTickCount() - _m0;
+        if (_md >= 300)
+        {
+            wchar_t cls[64] = L"?";
+            if (msg.hwnd) GetClassNameW(msg.hwnd, cls, 64);
+            UiLog("slow msg 0x%04X %lu ms（%ls）\n", (unsigned)msg.message, (unsigned long)_md, cls);
+        }
     }
 
     // 退出留证（5.9.7）：进程"悄悄没了"比"崩了"更难查——崩了有事件日志，悄悄没了什么都没有。
@@ -7151,7 +7530,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
           (unsigned)msg.message, (int)msg.wParam, (unsigned)g_uiMsg, (long)g_uiBeat);
 
     // 退出清理
-    // 先把快照标成“界面不在”，否则外部工具在 5 秒窗口内还会把旧数当实时
+    // 先停系统采样线程：它每秒都在写共享内存快照，不停掉就把下面那两行“界面不在”又覆盖回去
+    SampleThreadStop();
+    // 再把快照标成“界面不在”，否则外部工具在 5 秒窗口内还会把旧数当实时
     if (g_nmShm.p) { g_nmShm.p->tick = 0; g_nmShm.p->uiRunning = 0; }
     KillTimer(g_note, 1);    KillTimer(g_note, 2);
     KillTimer(g_note, 3);

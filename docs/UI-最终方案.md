@@ -1,4 +1,4 @@
-# UI 最终方案（v2.9 · 已建成，2026-12-13，对应 5.10.1）
+# UI 最终方案（v2.10 · 已建成，2026-12-13，对应 5.10.4）
 
 > v1（2026-12-12）是"给外包的施工图"；v2 是"已经跑起来的这件东西"的说明书加判据；v2.1（5.9.0）补"只留一套 UI"的收口；v2.2（5.9.1）补"重活搬出界面线程"与"收益真值"；v2.3（5.9.4/5.9.5）补动作账与简版 CPU；v2.4（5.9.6）补"账本怎么不撒谎"；v2.5（5.9.7）补"安全从约定变成不变量"；v2.6（5.9.8）补"瞬时收益 ≠ 留存收益"；**v2.7（5.9.9）补第一性原理那一层**——先把"优化"定义成可证伪的约束优化问题，再按情境（静置 / 办公 / 重载）分档取参，并把采样成本降到原来的 1/6。第 10 章是新写的理论主干，第 11 章是这一轮对同行的调研与"我们缺什么"（**只列证据，不动手**）；前面九章是它们的实现与证据。
 > **卷一是 `docs/纲领.md`（v3.0）**：只讲"问题怎么定义、用什么尺子、动能动哪四根杆、凭什么说有效"；本文是卷二，负责界面、实现与证据。两卷的分工是硬的：卷二里出现的每个指标，都必须先在卷一定义过。
@@ -520,3 +520,38 @@ t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,h
 - 账本：启动把上一行结算为 `idle=1`，写入 `futile.txt`。
 - 未完成：M3 的 30 分钟 A/B、真实办公负载标注、三张图。本轮不伪造这三项数据；`n<30` 的格子只画点。
 - 待验命题（新增）：P5 —— 在 `CPU ≥ 85%` 且可用 `< 1200 MB` 的压力窗内，跳过收页后的 60 秒硬缺页增量应低于不跳过时（同一情境、同样本量）。样本未到 30 组之前，这条只能作为假设，不能写进结论。
+
+## 14. 5.10.4：把"未响应"拆到调用级（第三次复发之后）
+
+第三次复发证明前两次都没碰到真身：5.10.1 拆的是 PDH，5.10.3 拆的是落盘，而"未响应"是**界面线程上任何一个会等外部系统的调用**都能造成的——内核统计、磁盘、DWM 合成、Explorer 的窗口管理，四个方向各自独立。只修其中一条，换个位置就重新长出来。
+
+### 14.1 取证方法先改：让慢的那一拍自己说卡在哪
+
+前两轮的通病是"猜机制"。这轮改成常驻分段计时探针，分三层往下切：
+
+| 层 | 探针 | 抓到的原文 |
+|---|---|---|
+| 1 定时器分段 | `slow timer1 %lu ms（cpu/hw/temp/card/proc/taskfs/paint/snap）` | `slow timer1 17547 ms（cpu=14782 …）`、`7984 ms（cpu=7984 …）`、`2812 ms（cpu=203 … snap=2125）` |
+| 2 消息级 | `slow msg 0x%04X %lu ms（类名）` + `g_uiBeatAt` 时间戳 | `slow msg 0x000F 7125 ms（NotchMonTaskBar）`、`slow msg 0x0312 11500 ms`、`slow timer12 5250 ms（健康拍卡住）` |
+| 3 处理器内分段 | `slow optimize`（visual/toast/card/prog/text/paint/fast）、`slow cardrun`（ensure/text/paint/show/setpos/timer）、`slow cardopen`、`slow tickbreak`（ensure/taskbar/raise/layout） | `slow optimize 28766 ms（… card=27390 …）`、`slow cardrun 312 ms（ensure=0 text=0 paint=312 …）`、`slow tickbreak 1188 ms（ensure=0 taskbar=0 raise=0 layout=0 pressed=1）` |
+
+一条附带发现：**看门狗自己也会被饿**。`slow msg 0x0312 11500 ms` 同段日志里 `Responding` 一直为 True，说明"界面停了 N 秒"的读数有一半是看门狗没被调度。改成取消息即写 `g_uiBeatAt`、停摆按时戳差计，并在自己迟到 > 3 s 时另记 `watchdog delayed N ms`。此后 `ui stall 2109–3079 ms` 与 `recovered after 6735 ms` 并存，读数才可信。
+
+### 14.2 四类根因与处置
+
+| 根因 | 具体调用 | 处置（5.10.4） |
+|---|---|---|
+| 向内核要全系统统计 | `GetSystemTimes`+`GlobalMemoryStatusEx`（14.7 s）、`HwEnsure/HwPoll`（MSR IOCTL / HWiNFO 共享内存，484 ms）、`GetGuiResources`（2125 ms） | 新增采样线程 `SampleThreadProc`（1 Hz、`BELOW_NORMAL`），全部搬过去；界面只读 `g_availMB / g_gdiObj / g_cpu` 缓存 |
+| 跨进程窗口管理 | `TbEnsure/ShowWindow/TbRaise/TbLayout`（条子是 `Shell_TrayWnd` 的子窗，`SetWindowPos` 同步进 Explorer）、`SysTaskbar()` 每秒 `FindWindow` | 压力闸：`CpuPressed()` 为真就只换文字、不碰窗口；`TbRaise` 1 秒最多一次；`SysTaskbar` 10 s 缓存 |
+| DWM 合成 | `UpdateLayeredWindow`（结果卡首帧 27390 ms，平时 312 ms） | `FrameBlit` 压力闸：只摆位置、不推像素；结果卡**启动时预热**（`CardWarm` 隐藏状态先画一帧把表面建好）；去掉了建窗后重复的一句 `SetWindowPos(HWND_TOPMOST)` |
+| 调度迟到 | 8 个忙等线程占满 8 核时，同优先级界面线程拿不到 CPU（`watchdog delayed 3031/4391/5938 ms`、`ui stall` 同段无任何慢处理器） | 界面线程抬到 `THREAD_PRIORITY_ABOVE_NORMAL`（醒一次插队，其余时间睡在 `GetMessage`） |
+
+压力闸的判据也跟着改：只认 EMA 不够——3 秒时间常数的 EMA 在负载压上来那一拍还停在 40%，闸门正好开着（`slow tickbreak 1188 ms（… pressed=1）` 那行就是闸门迟到的痕迹）。改为 `CpuPressed() = max(EMA, 最近一段实测 3 秒内) ≥ 85%`，六处出口统一走它。
+
+### 14.3 验收（真机，非推断）
+
+- 三单元 `-Wall -Wextra` 零输出；部署件 633,344 B / `CA3ADF13…`。
+- 压力复测 = `burn2`（8 个忙等线程、CPU 100%）+ 期间 4 次点击（t=8/22/36/50），逐秒 `Responding` 共 55 个采样点：**55/55 True，无 `ui stall`、无 `slow timer1`、无 `slow timer12`、无 `slow msg`、无 `slow optimize`**。四次点击都出 `card run: shown`；其中一次 `blit skipped under pressure (ema 100 inst 100.0)` 说明压力闸在点上确实关上了。
+- 未消除但已定性：`slow sampler 7813 ms`、`slow sample 17297 ms（量机器 17297）`、`fast lane … ms=28063 purge_ms=19641` 全在工作线程，界面不受影响；这是"压力下确实很慢"的客观事实，不是挂起。
+- 已知边界：`UpdateLayeredWindow` 无法设超时，压力下只能不做；代价是压力期间条子与卡片的数字停在上一帧，压力落下后 1 Hz 重绘自动补齐（日志 `blit resumed after N skipped frames`）。
+

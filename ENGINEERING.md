@@ -545,6 +545,40 @@ schtasks /run /tn NotchMonUI
 - 验证：`NotchMon 5.9.5` 部署；面板实拍 `diag\v595_panel.png`（`可用 2248 MB · 待机 1142 MB · CPU 92% · 温度 47℃`）。
 - 版本与包：`NotchMon.exe` 569,344 B。
 
+## v5.9.7（2026-12-13）安全从约定变成不变量；进程退出留证
+
+**一、为什么还要动安全这条线**
+
+- 5.9.3 立的规矩是"脚本里永远不许出现停/重启系统服务的语句"，靠 `-SelfCheck` 人工跑。可它证的是"提交那一刻干净"，证不了第二天被谁改过——那次事故本身就是一次"看起来无害"的改动引起的（`Stop-Service Audiosrv -Force` 无超时，音频设备被独占流占着 → `STOP_PENDING` → 整机没声音）。
+- 5.9.6 又发现一个同类漏洞：`schtasks /run` 对僵尸任务回 `SUCCESS`，说明"相信我拉起来了"这类判断都不可靠。两件事指向同一条工程结论：**约定必须变成每次动手前机器自己判的不变量**。
+
+**二、实现**
+
+- `StripPowCode()`：逐字符剥掉注释（`#` 之后）与字符串（单/双引号内，含转义状态），只留"会被执行的代码"，并统一转小写。剥字符串不是讲究，是必需：`Invoke-SelfCheck` 里那句 `-match '^\s*Stop-Service\b'` 就在字符串里，不剥会把自己误判成违规、把功能永久锁死。
+- `ScriptHasBan()`：`CreateFileW` 读整个脚本（上限 256 KB），按行扫；整行注释跳过；命中 `stop-service / restart-service / set-service / sc stop / sc.exe stop / net stop` 即返回 true 并写 `line N: token`。文件不存在 → 不算违规；**存在但读不到 → 按不安全处理**（不猜）。
+- `ScriptGateOK()`：`Optimize.ps1` 与 `IdleScan.ps1` 两个都过（IdleScan 是被 dot-source 进来的，只扫主脚本等于没扫）。命中即 `UiLog("optimize refused: banned statement (…)")` 并返回 false。
+- 两个入口都挂：`DoOptimizeDeep()` 在投递计划任务之前、`StartScriptDirect()` 在拉起进程之前。后者是"任务失效回退"走的路，不挂就等于留了一个后门。
+- `--gate` 调试口：不开窗、不碰托盘、不碰单实例，直接 `printf` 结论，退出码 0/2。闸门必须能被单独验收。
+
+**三、退出留证**
+
+- 13:26 那个实例"悄悄没了"：`ui.log` 停在半句、`guard.log` 断在 13:29、`Get-WinEvent` 干净。没有崩溃记录也没有退出记录，于是"到底谁杀掉的"无法回答。
+- 现在消息循环之后第一行：`UiLog("ui: exit (msg=0x%04X quitcode=%d last msg=0x%04X beat=%ld)")`。`msg.message` 此时是 `WM_QUIT(0x0012)`，`wParam` 是退出码，`g_uiMsg`/`g_uiBeat` 是最后一条消息与心跳数。
+- 验收：临时实例（`diag\nm_exittest.exe`，独立工作目录）`PostMessage(NotchMonMsg, WM_COMMAND 1003)` → 日志 `quit by tray` → `ui: exit (msg=0x0012 quitcode=0 last msg=0x0111 beat=575)` → `idle thread: stopped`。
+
+**四、验证**
+
+- 闸门端到端：`--gate` 基线 `PASS`(rc=0)；`Optimize.ps1` 末尾追加 `Stop-Service -Name Audiosrv -Force` → `REFUSED`(rc=2)、`ui.log` 记 `line 935: stop-service, script #0`；还原脚本（sha `ED0F5DDB…CCABC7AA` 逐字节一致）→ `PASS`(rc=0)。
+- `-Wall -Wextra` 五个编译单元仍为 0 告警（新代码首轮就带了一条 `-Wunused-parameter`，当场修掉：改用 `snprintf(why, cap, …)` 让 `cap` 真正参与）。
+- 静置 60 秒：`ui.log` 零新增；`NotchMon` CPU 0.75 s / 60 s（≈1.2% 单核）；`NotchMonSens` 共享内存 `temp=47/48`、`stamp` 每秒前进。
+- 现场一条副作用记录：`NotchMonSens` 在 13:29–13:51 之间自己退出了（任务 `Status: Ready`、进程不在），`schtasks /run` 拉起后温度立刻恢复。面板对这种情形本来就有"通道断开"状态，不属于本轮改动引入的问题，记在这里以便下次遇到时直接查这一条。
+
+**五、版本与包**
+
+- `NM_VER_STR` → **5.9.7**；`NotchMon.exe` **580,096 B**（sha `A722E30627FED00F0BE6E17D3C46055F95791C151725A507CEE57BFA119EDF1E`）；`NotchMonSens.exe` 43,008 B（sha `6F50692A…29146C80`）、`NotchMonGuard.exe` 44,032 B（sha `5F9E384B…5DCA1634`）、`Optimize.ps1` 47,989 B（sha `ED0F5DDB…CCABC7AA`）、`IdleScan.ps1` 34,376 B、`nm.exe` 27,136 B。
+- `dist\NotchMon-5.9.7-setup.exe` **919,552 B**（sha `327B927F998E7806CA4C85C285F1AA3CC8A2B2D15819C49E89BFFA540957C541`）、`-portable.zip` **375,580 B**（sha `EE86EC4B790067D45C8CA70412AD3D02BDCDE18BB090B19266965C6184B5B7FD`）。
+- `src\backup\new\` 六件已同步，`restore.ps1 -Check` 的 `[new]` 六件全绿、盘上六件"是这一套"。
+
 ## v5.9.6（2026-12-13）账本不撒谎：任务路径真落账、投递≠真跑、重启自愈、告警清零
 
 **一、`ver=optimize` 一直为空的结构性原因（读码 + 实跑确认）**

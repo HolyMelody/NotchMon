@@ -1,4 +1,4 @@
-﻿// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
+// NotchMon —— 顶部刘海监控条（界面进程，普通权限，不弹 UAC）
 // 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
@@ -263,7 +263,7 @@ struct GfxFrame
 // 安装包会把程序放到 Program Files，绿色版可能被解压到任何盘，所以不能再写死 D:\Wu\NotchMon。
 static wchar_t g_root[260] = L"D:\\Wu\\NotchMon";
 static wchar_t P_UI_LOG[520], P_IDLE_HIST[520], P_RESULT[520], P_ACK[520], P_STATE[520];
-static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_DIAG[520], P_GUARD[520], P_INI[520];
+static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_IDLE_PS1[520], P_DIAG[520], P_GUARD[520], P_INI[520];
 
 static void PathUnder(wchar_t* dst, size_t cap, const wchar_t* rel)
 {
@@ -287,6 +287,7 @@ static void InitPaths(void)
     PathUnder(P_POLICY,    520, L"policy.jsonl");
     PathUnder(P_OPT_LOG,   520, L"optimize.log");
     PathUnder(P_OPT_PS1,   520, L"Optimize.ps1");
+    PathUnder(P_IDLE_PS1,  520, L"IdleScan.ps1");
     PathUnder(P_GUARD,     520, L"diag\\guard.log");
     PathUnder(P_INI,       520, L"NotchMon.ini");
     CreateDirectoryW(P_DIAG, NULL);       // 被拷到新目录时 diag 还不存在，先建出来
@@ -1374,6 +1375,108 @@ static bool OptStateFresh(void)
     return CompareFileTime(&now, &g_optStateStamp) > 0;
 }
 
+// ---------------- 运行时安全闸：代码行里不许出现停/重启系统服务的语句 ----------------
+// 事实（2026-12-13 10:53）：那一轮深度扫描里的 `Stop-Service Audiosrv -Force` 没有超时，
+// 音频设备被独占流占着，服务停在 STOP_PENDING 不出来，整机"一个或多个音频服务未运行"。
+// `-SelfCheck` 是作者手工跑的一次性证明；而脚本可能被任何人（包括别的 AI）改过。
+// 所以每次动手前都自己扫一遍：只扫"会被执行的代码"（剥掉注释与字符串），命中就拒绝运行。
+// 代价是读两个不到 60 KB 的文本文件；收益是把"约定"变成"不变量"——宁可不优化，也不拿整机声音去换。
+static void StripPowCode(const char* in, char* out, int cap)
+{
+    bool sq = false, dq = false;                 // 单引号 / 双引号状态：字符串里的字不算代码
+    int o = 0;
+    for (int i = 0; in[i] && o < cap - 1; ++i)
+    {
+        char c = in[i];
+        if (!sq && !dq && c == '#') break;        // 行尾注释
+        if (!sq && c == '"') { dq = !dq; continue; }
+        if (!dq && c == '\'') { sq = !sq; continue; }
+        if (sq || dq) { out[o++] = ' '; continue; }
+        out[o++] = (char)((c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c);
+    }
+    out[o] = 0;
+}
+
+// 返回 true = 命中禁用语句（必须拒绝运行）；why 写"文件名:行号:原文"，便于在 ui.log 里对账
+static bool ScriptHasBan(const wchar_t* path, char* why, int cap)
+{
+    static const char* kBanned[] = {
+        "stop-service", "restart-service", "set-service", "sc stop", "sc.exe stop", "net stop"
+    };
+    why[0] = 0;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        // 文件不在：不算违规（存在的检查在调用方做）；存在但读不到：按"不安全"处理，不猜
+        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)
+            return false;
+        snprintf(why, (size_t)cap, "unreadable script");
+        return true;
+    }
+    const int kCap = 262144;
+    char* buf = (char*)malloc(kCap);
+    char* code = (char*)malloc(kCap);
+    DWORD got = 0;
+    bool gotOK = buf && code && ReadFile(h, buf, kCap - 1, &got, NULL);
+    CloseHandle(h);
+    if (!gotOK) { free(buf); free(code); snprintf(why, (size_t)cap, "read failed"); return true; }
+    buf[got] = 0;
+
+    bool banned = false;
+    int line = 0;
+    const char* p = buf;
+    while (p && *p && !banned)
+    {
+        const char* e = strchr(p, '\n');
+        int len = e ? (int)(e - p) : (int)strlen(p);
+        ++line;
+        // 先看这一行的代码部分（注释与字符串被剥成空格），再逐词匹配
+        if (len < kCap - 1)
+        {
+            char lineBuf[2048];
+            int n = len < 2047 ? len : 2047;
+            memcpy(lineBuf, p, (size_t)n);
+            lineBuf[n] = 0;
+            const char* s = lineBuf;
+            while (*s == ' ' || *s == '\t') ++s;
+            if (*s != '#')                       // 整行注释直接跳过
+            {
+                StripPowCode(lineBuf, code, kCap);
+                for (size_t k = 0; k < sizeof(kBanned) / sizeof(kBanned[0]); ++k)
+                {
+                    if (strstr(code, kBanned[k]))
+                    {
+                        snprintf(why, (size_t)cap, "line %d: %s", line, kBanned[k]);
+                        banned = true;
+                        break;
+                    }
+                }
+            }
+        }
+        p = e ? (e + 1) : NULL;
+    }
+    free(buf);
+    free(code);
+    return banned;
+}
+
+// 深度扫描与直跑共用的闸门：两个脚本都过一遍，任一命中就整轮拒绝
+static bool ScriptGateOK(void)
+{
+    char why[128];
+    const wchar_t* files[2] = { P_OPT_PS1, P_IDLE_PS1 };
+    for (int i = 0; i < 2; ++i)
+    {
+        if (ScriptHasBan(files[i], why, 128))
+        {
+            UiLog("optimize refused: banned statement (%s, script #%d)\n", why, i);
+            return false;
+        }
+    }
+    return true;
+}
+
 // 深度扫描：真的拉起脚本去逐个审进程。慢，但会关掉闲进程。
 static void DoOptimizeDeep(void)
 {
@@ -1385,6 +1488,12 @@ static void DoOptimizeDeep(void)
         wchar_t mb[600];
         swprintf_s(mb, 600, L"找不到 %s，\n优化脚本还没放到这个目录。", kScript);
         MessageBoxW(g_msg, mb, L"NotchMon", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        return;
+    }
+
+    if (!ScriptGateOK())
+    {
+        PanToast(L"脚本里出现停/重启系统服务的语句，已拒绝运行");
         return;
     }
 
@@ -1415,8 +1524,10 @@ static void DoOptimizeDeep(void)
     PanToast(L"深度扫描已启动（会关闲进程）");
     CardShowRun();                               // 立刻给反馈：卡片先当秒表，结果出来再换内容
 
-    // 1) 优先走最高权限计划任务：任务以 Highest 运行，脚本里「重启 AudioSrv」直接生效，全程不弹 UAC。
-    //    任务没装时 schtasks 返回非 0，落到下面的直跑路径。
+    // 1) 优先走最高权限计划任务：任务以 Highest 运行，脚本里的管理员动作（关别的用户的闲进程、
+    //    清系统待机列表）才有权限，全程不弹 UAC。任务没装时 schtasks 返回非 0，落到下面的直跑路径。
+    //    注意：脚本里**没有任何停/重启系统服务的语句**，这是硬边界（5.9.3 事故后立的），
+    //    每次动手前 ScriptGateOK() 还会再自己扫一遍。
     {
         // 先把这个任务的旧实例收掉。任务卡在 Running 时 schtasks /run 一样回 0，
         // 结果是"投递成功、其实什么都没跑"，界面只能干等 15 分钟（5.9.6 之前就是这样丢账的）。
@@ -1468,6 +1579,12 @@ static void DoOptimizeDeep(void)
 // 保证「进程路径」和「任务路径退回进程路径」用的是同一份基线口径。
 static bool StartScriptDirect(const wchar_t* kScript)
 {
+    // 任务路径失效时的回退也会走到这里，所以闸门在这里再守一道（同样的判据，不多一套）
+    if (!ScriptGateOK())
+    {
+        PanToast(L"脚本里出现停/重启系统服务的语句，已拒绝运行");
+        return false;
+    }
     wchar_t cmd[600];
     wsprintfW(cmd, L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%s\" -Safe -Idle -NoElevate", kScript);
 
@@ -6113,6 +6230,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         UiLog("derive(%s): made=%d msg=%s\n", vb, made, m8);
         return 0;
     }
+    // 调试口：--gate 只跑一次"脚本安全闸"，把结论打到控制台与 ui.log 后退出（不开窗、不碰托盘）
+    // 用途：验收"往脚本里塞一条 Stop-Service 会不会被当场拒"，不用真去点深度扫描。
+    if (wcsstr(GetCommandLineW(), L"--gate"))
+    {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+        HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!hOut || hOut == INVALID_HANDLE_VALUE || GetFileType(hOut) == FILE_TYPE_UNKNOWN)
+        {
+            HANDLE c = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (c != INVALID_HANDLE_VALUE) SetStdHandle(STD_OUTPUT_HANDLE, c);
+        }
+        bool ok = ScriptGateOK();
+        printf("gate: %s\n", ok ? "PASS" : "REFUSED");
+        FlushFileBuffers(GetStdHandle(STD_OUTPUT_HANDLE));
+        return ok ? 0 : 2;
+    }
     if (wcsstr(GetCommandLineW(), L"--panel"))
     {
         HDC dc0 = GetDC(NULL);
@@ -6346,6 +6479,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         g_uiMsg = (LONG)msg.message; InterlockedIncrement(&g_uiBeat);
         TranslateMessage(&msg); DispatchMessageW(&msg);
     }
+
+    // 退出留证（5.9.7）：进程"悄悄没了"比"崩了"更难查——崩了有事件日志，悄悄没了什么都没有。
+    // 原来 13:26 那一实例就是这样消失的：ui.log 停在半句、guard.log 断在 13:29、事件日志干净。
+    // 现在收尾第一件事就把退出消息号、GetMessage 返回值、最后一条自报的 msg 写进 ui.log。
+    UiLog("ui: exit (msg=0x%04X quitcode=%d last msg=0x%04X beat=%ld)\n",
+          (unsigned)msg.message, (int)msg.wParam, (unsigned)g_uiMsg, (long)g_uiBeat);
 
     // 退出清理
     // 先把快照标成“界面不在”，否则外部工具在 5 秒窗口内还会把旧数当实时

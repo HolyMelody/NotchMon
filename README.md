@@ -682,3 +682,38 @@ Optimize.ps1           47,989 B  ED0F5DDB...CCABC7AA
 IdleScan.ps1           34,376 B  30AAB5F6...57B20738
 包 NotchMon-5.9.6-setup.exe / -portable.zip
 ```
+
+## v5.9.7（2026-12-13）安全从"约定"变成"不变量"：脚本禁用语句运行期闸门；进程退出留证
+
+**为什么做。** 5.9.3 那次事故的代价是整机没声音——脚本里一句 `Stop-Service Audiosrv -Force` 没有超时，音频设备被独占流占着，服务停在 STOP_PENDING 不出来。当时立的规矩是"脚本里永远不许出现停/重启系统服务的语句"，靠 `-SelfCheck` 人工跑一次。问题在于：那证的是"提交那一刻干净"，证不了明天被谁改成什么样（这次事故本身就来自一次"看起来无害"的改动）。
+
+**改了什么。**
+
+1. **运行期闸门 `ScriptGateOK()`**：每次进深度扫描前（直跑与计划任务两条入口都过）把 `Optimize.ps1` 与 `IdleScan.ps1` 读进来，**只扫"会被执行的代码"**——注释与字符串先剥成空格，再匹配 `stop-service / restart-service / set-service / sc stop / sc.exe stop / net stop`。命中就整轮拒绝，只出一条气泡加一行日志，一行脚本都不跑。剥字符串这一步是必需的：`-SelfCheck` 里那句 `-match '^\s*Stop-Service\b'` 就在字符串里，不剥会把自己判成违规。
+2. **可单独验收**：新增 `--gate` 调试口，不开窗、不碰托盘，直接打印 `gate: PASS / REFUSED`，退出码 0 / 2。闸门如果不能被单独验收，它自己迟早会变成"据说有"。
+3. **退出留证**：消息循环之后第一行写 `ui: exit (msg=… quitcode=… last msg=… beat=N)`。加这条是因为 13:26 那个实例"悄悄没了"：`ui.log` 停在半句、`guard.log` 断在 13:29、事件日志干净——崩溃有事件日志可查，悄悄退出才是不可查的。
+
+**实测（端到端，不是推测）。**
+
+```
+NotchMon.exe --gate                  → gate: PASS     (rc=0)
+Optimize.ps1 末尾塞 Stop-Service …    → gate: REFUSED  (rc=2)
+  ui.log: optimize refused: banned statement (line 935: stop-service, script #0)
+还原脚本（sha 逐字节一致）            → gate: PASS     (rc=0)
+临时实例 PostMessage(WM_COMMAND 1003) → quit by tray
+  → ui: exit (msg=0x0012 quitcode=0 last msg=0x0111 beat=575)
+  → idle thread: stopped
+```
+
+`-Wall -Wextra` 仍为 **0**（五个编译单元）；静置 60 秒 `ui.log` 零新增、CPU 0.75 s/60 s。
+
+**指纹。**
+
+```
+NotchMon.exe          580,096 B  A722E306...9EDF1E
+NotchMonSens.exe       43,008 B  6F50692A...29146C80
+NotchMonGuard.exe      44,032 B  5F9E384B...5DCA1634
+Optimize.ps1           47,989 B  ED0F5DDB...CCABC7AA
+IdleScan.ps1           34,376 B  30AAB5F6...57B20738
+包 NotchMon-5.9.7-setup.exe / -portable.zip
+```

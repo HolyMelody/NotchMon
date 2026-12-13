@@ -79,7 +79,7 @@ int  ExpMakeManual(int avail, int standby, int cooldown, int hf,
 int  ExpDerivePair(const char* baseVer, wchar_t* msg, int cap);
 
 // 导出：report.md / bundle.json / samples.csv / actions.csv 四件套，落到 data\export\ 下
-// 返回 1=成功，outDir 里给出目录
+// 返回 1=成功，0=IO/目录失败，-1=动作账 schema 错误；成功时 outDir 里给出目录
 int  ExpExport(wchar_t* outDir, int cap);
 
 // 采样与台账（主程序按拍调用；内部按文件大小轮转，不无限长）

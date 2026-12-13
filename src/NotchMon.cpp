@@ -5521,7 +5521,12 @@ static int LabAct(int act, const char* ver)
     }
     if (act == 2 || act == 3) {                      // 导出（同一份四件套，只是顺手打开目录）
         wchar_t dir[520] = L"";
-        if (!ExpExport(dir, 520)) { LabMsgSet(2, L"导出失败（磁盘或权限）"); return 0; }
+        int exportRc = ExpExport(dir, 520);
+        if (exportRc <= 0)
+        {
+            LabMsgSet(2, (exportRc == -1) ? L"导出失败（动作账表头或列数异常）" : L"导出失败（磁盘或权限）");
+            return 0;
+        }
         wchar_t b[300];
         _snwprintf_s(b, 300, _TRUNCATE, L"已导出：%s（report.md / bundle.json / samples.csv / actions.csv）", dir);
         LabMsgSet(1, b);
@@ -6246,6 +6251,8 @@ static DWORD g_tbParkLogged = 0;    // 停靠/自愈日志节流：同一状态 
 static DWORD g_tbCoverLogged = 0;
 static DWORD g_tbRaiseAt = 0;         // 上一次真的去调和 z 序的时刻（5.10.4：抬价 1 秒最多一次）
 static int   g_tbPaintSkipped = 0;    // 压力下跳过过重绘：压力落下后补一帧（5.10.4）
+static bool  g_tbTextMeasureDirty = false; // 压力期间文本状态变化，恢复后再测宽和重排
+static bool  g_tbVisibilityDeferred = false; // 压力期间跳过窗口/遮挡检查，恢复后补查
 
 // 5.10.4：FindWindow 要沿桌面窗口表找一遍（5.10.3 之后它每秒被调两次，还夹在健康拍里）。
 // Explorer 不重启时句柄一直在，缓存 10 秒足够；IsWindow 只查本进程句柄表，不跨进程。
@@ -6276,6 +6283,13 @@ static void TbPickColors(void)
 
 static void TbText(wchar_t* out, int cap)
 {
+    DWORD sampleAt = g_cpuInstAt;
+    DWORD sampleAge = sampleAt ? GetTickCount() - sampleAt : 0xFFFFFFFFu;
+    if (sampleAge > 3000)
+    {
+        swprintf_s(out, cap, L"系统数据延迟 · CPU / 内存未刷新");
+        return;
+    }
     double availG = g_memTotal - g_memUsed;
     if (availG < 0) availG = 0;
     double memPct = (g_memTotal > 0) ? (g_memUsed / g_memTotal * 100.0) : 0.0;
@@ -6320,10 +6334,16 @@ static void TbPaint(void)
     {
         PAINTSTRUCT ps0; ZeroMemory(&ps0, sizeof(ps0));
         BeginPaint(g_tb, &ps0); EndPaint(g_tb, &ps0);
+        if (!g_tbPaintSkipped) UiLog("taskbar: paint skipped under pressure; previous frame may be stale\n");
         g_tbPaintSkipped = 1;
         return;
     }
-    if (g_tbPaintSkipped) { g_tbPaintSkipped = 0; InvalidateRect(g_tb, NULL, FALSE); }
+    if (g_tbPaintSkipped)
+    {
+        g_tbPaintSkipped = 0;
+        UiLog("taskbar: paint resumed after pressure\n");
+        InvalidateRect(g_tb, NULL, FALSE);
+    }
 
     PAINTSTRUCT ps; HDC dc = BeginPaint(g_tb, &ps);
     RECT rc; GetClientRect(g_tb, &rc);
@@ -6553,6 +6573,15 @@ static void TbTick(void)
     bool pressed = CpuPressed();
     DWORD tk0 = GetTickCount();      // 分段探针（5.10.4）：闸门是开的那一拍要能说出卡在哪一句
     DWORD tkEnsure = 0, tkTaskbar = 0, tkRaise = 0, tkLayout = 0;
+    if (pressed && !g_tbVisibilityDeferred)
+        UiLog("taskbar: visibility checks deferred under pressure\n");
+    if (!pressed && g_tbVisibilityDeferred)
+    {
+        g_tbVisibilityDeferred = false;
+        UiLog("taskbar: visibility checks resumed after pressure\n");
+        if (g_tb) InvalidateRect(g_tb, NULL, FALSE);
+    }
+    if (pressed) g_tbVisibilityDeferred = true;
     if (!pressed)
     {
         if (!TbEnsure()) return;
@@ -6593,12 +6622,15 @@ static void TbTick(void)
     }
     wchar_t t[80]; TbText(t, 80);
     static wchar_t last[80] = L"";
-    if (wcscmp(t, last))
+    bool textChanged = wcscmp(t, last) != 0;
+    if (textChanged) wcscpy_s(last, 80, t);
+    if (textChanged && pressed) g_tbTextMeasureDirty = true;
+    if (!pressed && (textChanged || g_tbTextMeasureDirty))
     {
-        wcscpy_s(last, 80, t);
         TbMeasure();
-        if (!pressed) TbLayout();       // 宽度变化要跨进程改窗口；压力下先只换字，尺寸等压力过了再补
-        if (g_tb && !pressed) InvalidateRect(g_tb, NULL, FALSE);   // 压力下连重绘都不叫，省一次跨进程绘制
+        TbLayout();
+        if (g_tb) InvalidateRect(g_tb, NULL, FALSE);
+        g_tbTextMeasureDirty = false;
     }
     DWORD tkAll = GetTickCount() - tk0;
     if (tkAll >= 200)

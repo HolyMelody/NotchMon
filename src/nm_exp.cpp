@@ -408,6 +408,44 @@ static int LoadSamples(Samp* out, int cap)
 }
 
 static const char* SAMP_HEADER = "t,avail,standby,free,hardfault,commit,cpu,queue,scen";
+static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a";
+
+static bool ActionCsvSchemaOk(const std::string& text)
+{
+    size_t pos = 0;
+    bool hasHeader = false;
+    while (pos < text.size())
+    {
+        size_t e = text.find('\n', pos);
+        if (e == std::string::npos) e = text.size();
+        std::string line = text.substr(pos, e - pos);
+        if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        pos = (e < text.size()) ? e + 1 : text.size();
+        if (line.empty()) continue;
+        if (!hasHeader)
+        {
+            if (line != ACT_HEADER) return false;
+            hasHeader = true;
+            continue;
+        }
+        std::vector<std::string> c;
+        SplitCSV(line, &c);
+        if (c.size() != 19) return false;
+    }
+    return hasHeader;
+}
+
+static void ExpExportCleanup(const wchar_t* dir)
+{
+    static const wchar_t* files[] = { L"actions.csv", L"report.md", L"bundle.json", L"samples.csv" };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
+    {
+        wchar_t p[560];
+        _snwprintf_s(p, 560, _TRUNCATE, L"%s\\%s", dir, files[i]);
+        DeleteFileW(p);
+    }
+    RemoveDirectoryW(dir);
+}
 
 // 第 9 列只追加情境；旧行没有前台证据，补 "-"，绝不反推 office。
 static void SamplesSchema(void)
@@ -1120,12 +1158,36 @@ int ExpExport(wchar_t* outDir, int cap)
     if (outDir && cap > 0) outDir[0] = 0;
     if (!s_ready) return 0;
     ExpSampleFlush();          // 导出前把攒着的采样写掉（5.9.9 攒批落盘）
+    wchar_t actPath[520]; P(actPath, 520, L"data\\actions.csv");
+    std::string actionsCsv;
+    if (!ReadAll(actPath, &actionsCsv))
+    {
+        if (Exists(actPath)) return 0;
+        actionsCsv = std::string(ACT_HEADER) + "\r\n";
+    }
+    else if (actionsCsv.empty()) actionsCsv = std::string(ACT_HEADER) + "\r\n";
+    if (!ActionCsvSchemaOk(actionsCsv)) return -1;
     char stamp[24];
     FmtTime(Now(), "%Y%m%d-%H%M%S", stamp, (int)sizeof(stamp));
-    wchar_t dir[520], sw[32];
+    wchar_t dir[520], sw[32], suffix[16];
     Wz(stamp, sw, 32);
-    _snwprintf_s(dir, 520, _TRUNCATE, L"%s\\data\\export\\%s", s_root, sw);
-    CreateDirectoryW(dir, NULL);
+    bool dirCreated = false;
+    for (int i = 0; i < 1000; ++i)
+    {
+        if (i == 0) suffix[0] = 0;
+        else _snwprintf_s(suffix, 16, _TRUNCATE, L"-%03d", i);
+        _snwprintf_s(dir, 520, _TRUNCATE, L"%s\\data\\export\\%s%s", s_root, sw, suffix);
+        if (CreateDirectoryW(dir, NULL)) { dirCreated = true; break; }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) return 0;
+    }
+    if (!dirCreated) return 0;
+    wchar_t exportActions[520];
+    _snwprintf_s(exportActions, 520, _TRUNCATE, L"%s\\actions.csv", dir);
+    if (!WriteAll(exportActions, actionsCsv))
+    {
+        ExpExportCleanup(dir);
+        return 0;
+    }
 
     // 机器与当前状态先取一次，report 与 bundle 共用
     std::string pj;
@@ -1254,7 +1316,7 @@ int ExpExport(wchar_t* outDir, int cap)
 
         wchar_t fp[520];
         _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\report.md", dir);
-        WriteAll(fp, md);
+        if (!WriteAll(fp, md)) { ExpExportCleanup(dir); return 0; }
     }
 
     // 2) bundle.json：给 AI 的全量数据（机器 + 策略 + 运行 + 采样 + 动作）
@@ -1342,41 +1404,30 @@ int ExpExport(wchar_t* outDir, int cap)
         // 动作（actions.csv 原样，最多 200 行）
         js += "  \"actions_csv\": \"";
         {
-            wchar_t p[520]; P(p, 520, L"data\\ledger.csv");
-            std::string lg;
-            if (ReadAll(p, &lg)) {
-                std::string outl;
-                int lines = 0;
-                for (size_t i = 0; i < lg.size() && lines < 200; ++i) {
-                    char c = lg[i];
-                    if (c == '\r') continue;
-                    if (c == '\n') { ++lines; outl += "\\n"; continue; }
-                    if (c == '"' || c == '\\') { outl += '\\'; outl += c; continue; }
-                    outl += c;
-                }
-                js += outl;
+            int lines = 0;
+            for (size_t i = 0; i < actionsCsv.size() && lines < 200; ++i) {
+                char c = actionsCsv[i];
+                if (c == '\r') continue;
+                if (c == '\n') { ++lines; js += "\\n"; continue; }
+                if (c == '"' || c == '\\') { js += '\\'; js += c; continue; }
+                js += c;
             }
         }
         js += "\"\r\n}\r\n";
 
         wchar_t fp[520];
         _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\bundle.json", dir);
-        WriteAll(fp, js);
+        if (!WriteAll(fp, js)) { ExpExportCleanup(dir); return 0; }
     }
 
-    // 3) samples.csv / 4) actions.csv：原样搬一份（明细都在里面；空也落表头，AI 才看得懂 schema）
+    // 3) samples.csv：原样搬一份；空表也落表头，AI 才看得懂 schema。
     {
         wchar_t from[520], to[520];
         P(from, 520, L"data\\samples.csv");
         _snwprintf_s(to, 520, _TRUNCATE, L"%s\\samples.csv", dir);
         std::string s;
         if (!ReadAll(from, &s)) s = std::string(SAMP_HEADER) + "\r\n";
-        WriteAll(to, s);
-        P(from, 520, L"data\\ledger.csv");
-        _snwprintf_s(to, 520, _TRUNCATE, L"%s\\actions.csv", dir);
-        s.clear();
-        if (!ReadAll(from, &s)) s = "t,kind,target,ok,mb\r\n";
-        WriteAll(to, s);
+        if (!WriteAll(to, s)) { ExpExportCleanup(dir); return 0; }
     }
 
     if (outDir && cap > 0) wcsncpy_s(outDir, (size_t)cap, dir, _TRUNCATE);
@@ -1398,8 +1449,6 @@ int ExpExport(wchar_t* outDir, int cap)
 //             没有这一对，任何"收益"都只是读数差，不是收益。
 // 写法：动作开始先落一行（后段填 -1）；t0+75 s 之后用 samples 回填。进程中途退出也能在下次启动补上。
 // ---------------------------------------------------------------------------
-static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a";
-
 static void ActSplitAll(const std::string& text, std::vector<std::string>* out)
 {
     out->clear();

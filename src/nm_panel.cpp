@@ -48,6 +48,7 @@
 #include <vector>
 #include <string>
 #include <cwchar>
+#include <time.h>
 
 #include "nm_panel.h"      // 接入版：对外接口（ADR-7）
 
@@ -2256,6 +2257,18 @@ static void DrawLab(HDC dc, int W, int H)
     {
         int px = rx + SZ::P_CARD_PAD_L, pw = rw - SZ::P_CARD_PAD_L * 2;
         std::wstring hint = L"每 10 s 一档 · 竖线=生效点 · 点线=断档";
+        if (g_in.labCurveN > 0 && g_in.labCurveT)
+        {
+            long long newest = g_in.labCurveT[g_in.labCurveN - 1];
+            if (newest > 0)
+            {
+                long long age = (long long)time(NULL) - newest;
+                if (age < 0) age = 0;
+                if (age < 60) hint += L" · 最新样本刚刚";
+                else if (age < 3600) hint += L" · 最新样本 " + Num((int)(age / 60)) + L" 分钟前";
+                else hint += L" · 最新样本 " + Num((int)(age / 3600)) + L" 小时前";
+            }
+        }
         CardTitle(dc, px, cy + 10, pw, L"收益曲线（可用内存）", hint.c_str(), 0);
 
         int N = (g_in.labCurveN > 0) ? g_in.labCurveN : 0;

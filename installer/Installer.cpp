@@ -20,7 +20,10 @@
 #include <string.h>
 #include <wchar.h>
 
-#define APPVERSION L"5.8.2"
+#ifndef APPVERSION
+// Release builds pass this value from NM_VER_STR in src/nm_status.h.
+#define APPVERSION L"5.10.6"
+#endif
 #define REGKEY     L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NotchMon"
 
 struct Entry { int id; const wchar_t* rel; };

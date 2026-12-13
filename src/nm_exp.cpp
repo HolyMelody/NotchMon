@@ -1620,8 +1620,15 @@ static void ExpActFinalizeImpl(void)
                 best0 = smp[k].t; fz0 = smp[k].free;
             }
         }
-        int hfB = ActHfAvg(smp.data(), sn, t0 - 60, t0, NULL);
-        int hfA = ActHfAvg(smp.data(), sn, t0 + 15, t0 + 75, NULL);
+        int nb = 0, na = 0;
+        int hfB = ActHfAvg(smp.data(), sn, t0 - 60, t0, &nb);
+        int hfA = ActHfAvg(smp.data(), sn, t0 + 15, t0 + 75, &na);
+        // 后窗档数不足就先不结算。回填读的是落盘的 samples.csv，而采样是攒 6 档才写一次
+        // （5.9.9 起），t0+75 那一刻文件里常常还差最后 1–2 档；少档会把后窗均值算偏。
+        // 现场证据（#8 行 18:42:37）：6 档窗口只算到 4 档，hf_a 记 6144，按文件 6 档应是 4132；
+        // 同一行 cpu_a 记 83，按 4 档 (100+100+74+58)/4=83、按 6 档 81——两列同时指向"只用了 4 档"。
+        // 处理：留 -1 等下一拍（5 s 后再试，文件写齐即自愈）；等到 t0+300 仍不足就按现有档结算，不悬空。
+        if (na < 4 && now < t0 + 300) continue;
 
         ActSetInt(&c, 1, (int)(t0 + 75));
         ActSetInt(&c, 6, avail1);

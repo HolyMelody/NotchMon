@@ -4861,32 +4861,35 @@ static void AgentTick(void)
     if (cores < 1) cores = 1;
     if (cores > 64) cores = 64;
 
-    g_agentQueue = AgentQueue();
-    g_agentStreams = AgentStreams();
-    g_agentBusy = (g_agentQueue > cores && g_agentStreams >= 2) ? 1 : 0;
+    int queue = AgentQueue();
+    int streams = AgentStreams();
+    int busy = (queue > cores && streams >= 2) ? 1 : 0;
+    InterlockedExchange((volatile LONG*)&g_agentQueue, queue);
+    InterlockedExchange((volatile LONG*)&g_agentStreams, streams);
+    InterlockedExchange((volatile LONG*)&g_agentBusy, busy);
 
     static int firstTick = 1;
     if (firstTick)
     {
         firstTick = 0;
-        GuardLog(L"agent | 首拍：队列=%d 核=%d 在算=%d → %s", g_agentQueue, cores, g_agentStreams,
-                 g_agentBusy ? L"并发（只提示，不加工）" : L"清闲");
+        GuardLog(L"agent | 首拍：队列=%d 核=%d 在算=%d → %s", queue, cores, streams,
+                 busy ? L"并发（只提示，不加工）" : L"清闲");
     }
-    if (!g_agentBusy) return;
+    if (!busy) return;
 
     static int said = 0;
     if (!said)
     {
         said = 1;
         GuardLog(L"agent | 队列>%d 核、%d 条在算：并发提示已亮，采样仍 10 秒一档（已最低优先级）",
-                 cores, g_agentStreams);
+                 cores, streams);
     }
     if (!g_agentHintAt || GetTickCount() - g_agentHintAt > 3600000)
     {
         g_agentHintAt = GetTickCount();
         wchar_t msg[256];
         wsprintfW(msg, L"队列 %d（%d 核）、%d 个进程在算。我把采样压到最低优先级，"
-                       L"但档位不改：判闲要 10 秒一档的历史。", g_agentQueue, cores, g_agentStreams);
+                       L"但档位不改：判闲要 10 秒一档的历史。", queue, cores, streams);
         TrayHintText(L"机器在并发干活", msg);
     }
 }
@@ -5870,7 +5873,7 @@ static void Panel2Pull(NmPanelInput* in)
     in->guardActive = (g_thrashHits > 0) ? 1 : 0;
     in->zeroProc = 0;
     in->failProc = 0;
-    in->streamsActive = g_agentStreams;
+    in->streamsActive = (int)InterlockedCompareExchange((volatile LONG*)&g_agentStreams, 0, 0);
     // ——— P1b：账本三行 / 进程判定 / 趋势，全部取现成口径 ———
     in->poolPagedMB    = (g_led.pagedMB > 0) ? (int)g_led.pagedMB : -1;
     in->poolNonpagedMB = (g_led.nonpagedMB > 0) ? (int)g_led.nonpagedMB : -1;
@@ -7660,6 +7663,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     Refresh();
     ShowWindow(g_note, SW_SHOWNOACTIVATE);
     SetTimer(g_note, 1, 1000, NULL);
+    SetTimer(g_note, 4, 10000, NULL);  // 并发提示读最近一档采样，10 秒刷新一次
     IdleLoadHist();                                // 先把上一份采样历史继承下来（>6 档就能直接走 6 秒快路径）
     // IdleSample 的首档改由采样线程起跑后 300 ms 内落（5.10.4）：它要枚举全表 + NtQuerySystemInformation，
     // 压力下 1–2 秒，放在界面线程就是条子出来却不动。
@@ -7763,7 +7767,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     // 再把快照标成“界面不在”，否则外部工具在 5 秒窗口内还会把旧数当实时
     if (g_nmShm.p) { g_nmShm.p->tick = 0; g_nmShm.p->uiRunning = 0; }
     KillTimer(g_note, 1);    KillTimer(g_note, 2);
-    KillTimer(g_note, 3);
+    KillTimer(g_note, 3);    KillTimer(g_note, 4);
     IoThreadStop();          // 先停落盘线程（它可能在写账本），再停采样线程
     IdleThreadStop();        // 先让采样线程收摊，再拆窗口与 GDI 资源
     UnregisterHotKey(g_msg, ID_HOTKEY);

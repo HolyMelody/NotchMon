@@ -757,3 +757,12 @@ schtasks /run /tn NotchMonUI
 - **验证**：三个 UI 编译单元分别以 `-O2 -Wall -Wextra -mwindows -municode -finput-charset=UTF-8 -c` 编译，输出为空；完整 UI 三单元链接成功；本地 `diag\acttest.cpp` 隔离回归程序通过，验证 CSV 与源动作表一致、bundle 含 19 列动作表头、不会误用 5 列 ledger，错误 schema 返回 `-1` 且不生成导出目录。`git diff --check` 通过。没有部署。
 - **本轮验证补充**：主程序、面板和导出单元分别 `-Wall -Wextra` 编译零输出；三单元完整链接成功。面板工具编译后 `--selftest` 全部通过。安装器使用发布脚本相同的 `APPVERSION` 定义参数编译成功，保留已有 `UNICODE redefined` 与未使用函数警告。版本号宏传递已验证，发布包未重建。
 - **回滚**：代码回滚恢复本节所列源码、构建脚本与文档；不需要回滚运行数据或部署件。当前安装目录仍运行已发布的 5.10.5，本次没有覆盖运行件或安装包。
+
+## 5.10.6（2026-12-14）恢复并发状态刷新
+
+- **现象**：管理面板“在算”始终显示 0，并发提示没有执行。
+- **根因**：`AgentTick()` 只由窗口 timer 4 调用，但启动时未创建 timer 4。采样迁移到工作线程后，旧 timer 的创建调用一并消失，调用分支和逻辑仍留在代码中。
+- **改动**：恢复 10 秒 timer 4，仅驱动并发状态刷新与提示。快照侧用 `InterlockedCompareExchange` 读取活动进程数，避免与 UI 线程写入竞争。
+- **决定与取舍**：保持 agent 判据与采样周期不变；启动初期在下一次 timer 到期前面板仍显示 0。没有在此提交中部署到正在运行的实例。
+- **验证**：完整 UI 三单元链接成功，三个单元分别以 `-O2 -Wall -Wextra` 编译且零输出；`restore.ps1 -Check` 用于核对源码基线与备份。运行时并发触发尚未实测。新 `NotchMon.exe` 为 645,120 B，SHA-256 `AE5E3E19C14D21B081B0E60FC7C86550F4E88F5BEC7767957AD012EB3DAD14E4`。
+- **回滚**：还原本节源代码、`restore.ps1`、`src/backup/new/NotchMon.exe` 与主目录构建产物；无需回滚用户数据。

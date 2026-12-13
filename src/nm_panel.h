@@ -62,6 +62,8 @@ struct NmPanelInput
     int      recycledMB;
     int      trueSave, rebound;
     int      cpuBefore, cpuAfter, cpuPeak;   // 动作账：前 60 s / 后 15–75 s 均值与峰值（-1=没采到）
+    // 同一条动作行的内存面：可用内存与（待机+零页）的前后值。-1 = 这一栏没采到，面板写「—」
+    int      availBefore, availAfter, sbBefore, sbAfter;
 
     // 阈值（params.json / ini 渲染出来的那套；面板只显示，不改判据）
     int      availLowMB, standbyPurgeMB, pagesHighPerSec, cooldownNormalSec, cooldownDangerSec;

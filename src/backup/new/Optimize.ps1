@@ -1,4 +1,4 @@
-<#
+﻿<#
   Optimize.ps1 —— NotchMon 一键优化
   用法：
     Optimize.ps1               等价 -Safe（零数据风险，默认）
@@ -49,6 +49,17 @@ $script:rec   = @()
 $script:notes = @()
 
 # ---------------- 基础 ----------------
+# 活体信号：界面只看这个文件的写入时间。schtasks /run 回 0 不代表脚本真的跑起来了
+# （任务里卡着一个没退出来的旧实例时它照样回 0，界面就只能干等），所以脚本一进门先写它。
+function Write-State([string]$phase) {
+    try {
+        Set-Content -LiteralPath (Join-Path $Root 'optimize_state.txt') `
+            -Value ('{0}|{1}|{2}' -f $phase, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $PID) `
+            -Encoding UTF8 -ErrorAction Stop
+    } catch { }
+}
+# start 标记在自检分支之后写：-SelfCheck 只是体检，不该留下「跑起来了」的信号
+
 function LogLine([string]$s) {
     # [+Ns] = 从脚本进入算起已经过了多少秒；以后看日志就知道慢在哪一段，不用靠猜
     $el = [int]$script:SwAll.Elapsed.TotalSeconds
@@ -118,6 +129,7 @@ if ($script:audioAtStart -ne 'Running') {
     Say ('  ! 音频服务开跑前是 ' + $script:audioAtStart + '（本轮不会碰它）')
 }
 if ($SelfCheck) { exit (Invoke-SelfCheck) }
+Write-State 'start'
 function WriteProg([string]$label, [int]$sec = 0) {      # 只换阶段名：起点和总时长沿用卡片已经报出去的那一份
     try {
         $p = Join-Path $Root 'optimize_progress.txt'
@@ -910,6 +922,7 @@ if ($uiOn) {
 
 Remove-Item -LiteralPath (Join-Path $Root 'optimize_progress.txt') -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath (Join-Path $Root 'diag\optimize.lock') -Force -ErrorAction SilentlyContinue
+Write-State 'done'
 
 if (-not $cardShown) {
     $wsh2 = New-Object -ComObject WScript.Shell

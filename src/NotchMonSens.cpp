@@ -1,4 +1,4 @@
-// NotchMonSens —— 读数进程（计划任务 NotchMonSens 以 HighestAvailable 启动）
+﻿// NotchMonSens —— 读数进程（计划任务 NotchMonSens 以 HighestAvailable 启动）
 // 读 PawnIO + IntelMSR.bin（全程只读，不写任何寄存器）：
 //   0x1A2  TEMP_TARGET            取 Tjmax
 //   0x1B1  IA32_PACKAGE_THERM_STATUS  取温度（bits[22:16] = 距 Tjmax 的偏移，1°C 粒度）
@@ -161,10 +161,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
 
     HMODULE lib = LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll");
     if (!lib) { Log("LoadLibrary PawnIOLib failed %lu", GetLastError()); return 2; }
-    p_open  = (fn_open) GetProcAddress(lib, "pawnio_open");
-    p_load  = (fn_load) GetProcAddress(lib, "pawnio_load");
-    p_exec  = (fn_exec) GetProcAddress(lib, "pawnio_execute");
-    p_close = (fn_close)GetProcAddress(lib, "pawnio_close");
+    p_open  = (fn_open) (void*) GetProcAddress(lib, "pawnio_open");
+    p_load  = (fn_load) (void*) GetProcAddress(lib, "pawnio_load");
+    p_exec  = (fn_exec) (void*) GetProcAddress(lib, "pawnio_execute");
+    p_close = (fn_close)(void*) GetProcAddress(lib, "pawnio_close");
 
     if (p_open && p_load && p_exec)
     {

@@ -35,10 +35,18 @@ Windows 顶部刘海条 + 任务栏贴窗条的轻量监控，加一键内存优
 ## 3. 构建与部署（唯一入口，别自创）
 
 ```powershell
-# 界面（改动 src\NotchMon.cpp 或 src\nm_panel.cpp 后；ADR-7 起两者必须一起编）
+# 界面（改动 src\NotchMon.cpp、src\nm_panel.cpp 或 src\nm_exp.cpp 后；三个都要一起编）
 & "E:\app\MinGW\bin\g++.exe" -O2 -s -mwindows -municode -finput-charset=UTF-8 `
-  -o NotchMon.exe src\NotchMon.cpp src\nm_panel.cpp `
+  -o NotchMon.exe src\NotchMon.cpp src\nm_panel.cpp src\nm_exp.cpp `
   -lgdi32 -luser32 -lshell32 -lpdh -lole32 -loleaut32 -lpsapi -lmsimg32
+
+# 零告警核对（改完必跑；三个单元各自单独编一次，输出必须为空）
+& "E:\app\MinGW\bin\g++.exe" -O2 -Wall -Wextra -mwindows -municode -finput-charset=UTF-8 `
+  -c src\NotchMon.cpp -o diag\w1.o
+& "E:\app\MinGW\bin\g++.exe" -O2 -Wall -Wextra -mwindows -municode -finput-charset=UTF-8 `
+  -c src\nm_panel.cpp -o diag\w2.o
+& "E:\app\MinGW\bin\g++.exe" -O2 -Wall -Wextra -municode -finput-charset=UTF-8 `
+  -c src\nm_exp.cpp -o diag\w3.o
 
 # 面板单独出工具（截图 / --selftest 用；不加 -DNM_PANEL_TOOL 就没有 wWinMain）
 & "E:\app\MinGW\bin\g++.exe" -O2 -s -municode -finput-charset=UTF-8 -DNM_PANEL_TOOL `
@@ -536,3 +544,45 @@ schtasks /run /tn NotchMonUI
 - 改法：`NotchMon.cpp` 加 60 拍温度环（心跳那一拍推进，`TempRingPush`），`TempRange` 算出最近一分钟区间，透传到 `NmPanelInput::tempMin/tempMax`；面板 `aTemp` 有起伏写 `46–47℃`，否则单值。
 - 验证：`NotchMon 5.9.5` 部署；面板实拍 `diag\v595_panel.png`（`可用 2248 MB · 待机 1142 MB · CPU 92% · 温度 47℃`）。
 - 版本与包：`NotchMon.exe` 569,344 B。
+
+## v5.9.6（2026-12-13）账本不撒谎：任务路径真落账、投递≠真跑、重启自愈、告警清零
+
+**一、`ver=optimize` 一直为空的结构性原因（读码 + 实跑确认）**
+
+- `DoOptimizeDeep` 在"最高权限计划任务"分支 `schtasks /run` 回 0 之后直接 `return`：不设 `g_proc`、不落 `g_optBaseMB`、不 `ExpActBegin`。因为这个分支拉起的 powershell 不是我们的子进程，拿不到句柄，所以走路时"以为没开始"，账本一行不写。
+- 修法：新增 `g_optViaTask / g_optTaskAt / g_optResStamp / g_optHasStamp`；投递前记基线（可用 MB + 待机/零页）、`OptBaseSnap()`、`ExpActBegin("clean","optimize",…)`、记 `optimize_result.txt` 的 FILETIME、`g_optViaTask=true`；把记账算式抽成 `FinishOptimizeAccounting(const wchar_t*)`，由 `g_proc` 收尾块与任务心跳两处共用。
+
+**二、真正的卡点：`schtasks /run` 对僵尸任务照样回 SUCCESS**
+
+- 现场：`Get-ScheduledTaskInfo NotchMonOptimize` 返回 `LastRunTime=12/13 10:53:53`、`LastTaskResult=4294967295`（仍在 Running）。这就是 12-13 10:53 音频事故那一轮留下的僵尸实例。`schtasks /run` 只打印 `INFO: … is currently running`，脚本没启动，`optimize.log` 无新行。界面却以为已开跑，干等 15 分钟超时。
+- 三层修法：① 每次深优投递前 `KillTaskInstance()`（`schtasks /end`，等 1500 ms）；② `Optimize.ps1` 加**活体信号** `optimize_state.txt`（`phase|时间|PID`），自检分支之后写 `start`、收尾前写 `done`；界面用 `OptStateFresh()` 看时间戳是否变新；③ 心跳里 `!g_optStarted && el>30` 判"根本没跑" → `KillTaskInstance()` + `ExpActAbort()` 撤掉空行 + `StartScriptDirect()` 直跑（原直跑块抽成函数，与任务路径共用同一套基线口径）。
+- `-SelfCheck` 不再动 state 文件（回归验证：`SELF-CHECK PASS`、rc=0）。
+
+**三、账本三处结构性薄弱点**
+
+- 归属错配：`ExpActEndImpl` 原来只"填最后一条 ok<0 的行"，进程重启后新一跑的结论会写到上一跑头上。加 `s_actT0`（Begin 记自己那行 t0），End 时 `_atoi64(c[0]) != s_actT0` 直接返回 0；Abort 清 `s_actT0`。
+- 撤行：新增 `ExpActAbort()`，只撤最后一行且必须 `ok<0`——"任务没起来改走直跑"不该留永远填不上的空行。
+- 启动自愈：新增 `ExpActSweepStale(int minAgeSec)`，只碰"t1 已回填、ok 仍 -1、已过 minAge"的行，判据与 `FinishOptimizeAccounting` 一致（可用增量 ≥100 MB 才算真救）；`wWinMain` 里 `LabInit()` 之后 `ExpActSweepStale(60)` 并 `UiLog("actions: swept %d stale row(s) at startup")`。实测：塞一行 `1000→1200 MB`，重启后变成 `ok=1 mb=200`，日志出现 `swept 1 stale row(s)`；随后用 `diag\actions_pre_sweep.bak` 回滚。
+
+**四、界面线程与温度口径**
+
+- `KillTaskInstance()` 与 `/run` 都在 UI 线程同步等待，两次叠加实测冻面板 5–10 s（`ui stall: 2047 ms`）。三处等待 5000 → **1500 ms**。
+- 温度只剩一个口径：删掉 `ReadSens()` 里的 `TempRingPush`（HWiNFO 接管后那条环不再推进），改在 1 Hz 心跳 `w==1` 里 `HwEnsure(); HwPoll();` 之后 `TempDisplay()` 入环；`Panel2Pull` 的温度同口径。实测共享内存连读 12 次 `48/47/47/48/48/49/47/47/47/48/48/47`，`stamp` 每 1–2 秒前进 → **真值、在动**，HWiNFO 未开时走 MSR。
+
+**五、面板可见**
+
+- 专业页账本卡加两行：`动作 CPU 前→后 · 峰`、`动作内存 可用 前→后 · 待机 前→后`（读 `actions.csv` 末行，`P_LEDGER_H` 176 → 220）。
+- 简版页脚把"真救/回弹"换成 `CPU 98→100 · 峰 100`（560 宽下前者必然挤爆，而 CPU 才是用户要看的数）。
+
+**六、告警清零（42 → 0）**
+
+- `-Wmisleading-indentation`（单行双 if 全部拆行）、`-Wcast-function-type`（`FARPROC` 强转改 `(T)(void*)`，面板/主程序/传感器 4 处/守护 1 处）、`-Wmissing-field-initializers`（`static MemLedger g_led = {}`）、`-Wunused-function` / `-Wunused-variable`（新增 `NM_MAYBE_UNUSED`，标 `g_shotMode`/`g_fadeAt`/`g_selftest`/`FadeOverlay`/`SaveBmp`/`Ratio`/`Con`；`g_tuneInit` 零引用直接删）、局部 `hi2`/`lo2` 各删一处、`-Wunused-parameter` 加 `(void)elevated;`、`-Wsign-compare` 强转。五个编译单元 `-Wall -Wextra` 全绿。
+
+**七、验证**
+
+- 任务路径端到端：`data\actions.csv` 首条 `ver=optimize` 完整行 `1797138014,1797138089,clean,optimize,3108,2425,3269,2852,98,100,100,1,111,75`；`diag\ui.log` 三行对应 `optimize via task` → `optimize task started: state written` → `optimize task done: result rewritten`。
+- 面板实拍 `diag\v596_simple.png`（840×630，`CPU 93%`、页脚 `救回 111 MB · CPU 98→100 · 峰 100`）、`diag\v596_pro.png`（2100×1290，账本两行动作账、`真救 111`）、`diag\v596_temp_load.png`（温度格 `47℃ 封装`）。
+- 触发手法：`NotchMon` 必须由本地 shell 以**中等权限**启动（计划任务拉起的是 High 完整性级别，我们的 Medium PowerShell `PostMessage` 打不通）；`PostMessage(msgHwnd, 0x0111, 1005, 0)`；`NotchMonMsg` 是 `WS_POPUP` 顶层窗，`FindWindow` 跨完整性级别返回 0，要用 `EnumWindows + GetWindowThreadProcessId`。
+- 版本与包：`NM_VER_STR` → **5.9.6**；`NotchMon.exe` 577,024 B（sha `94CCFA92…20A3216A`）；`NotchMonSens.exe` 43,008 B（sha `6F50692A…29146C80`）、`NotchMonGuard.exe` 44,032 B（sha `5F9E384B…5DCA1634`）、`Optimize.ps1` 47,989 B（sha `ED0F5DDB…CCABC7AA`）、`IdleScan.ps1` 34,376 B（sha `30AAB5F6…57B20738`）、`nm.exe` 27,136 B；`dist\NotchMon-5.9.6-setup.exe` **913,920 B**（sha `7CF2EE14F81B74D9D7758830308C2853D45D9851750315F60687CADDE69824FE`）、`-portable.zip` **373,077 B**（sha `5DECE4E944B0139ED8ADC28295E0A6997B948DF727E949F7A2028222EDD2325C`）；5.9.5 两包已删（旧包入库留档）。`src\backup\new\` 六件已同步，`restore.ps1 -Check` 的 `[new]` 全绿、盘上六件"是这一套"。
+- 出包脚本跑时 `installer\Installer.cpp:12` 有一条 `UNICODE redefined`（命令行的 `-DUNICODE` 与源码里的 `#define UNICODE` 重复）——历史写法，不影响产物，未在 5.9.6 动（改安装器要重测 UAC 与卸载，不在"稳定性优先"的窗口里）。
+

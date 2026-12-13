@@ -26,9 +26,11 @@ data/
 # 空闲扫描的 C# 程序集缓存（首次用时自动重建，不入库）
 bin/
 optimize_progress.txt
+optimize_state.txt
 
 # 改前备份（本地留档，不进仓库）
 *.bak-v*
+src/backup/old_pre*.exe
 
 # 打包中间目录：每次出包重建，入库只会污染 diff
 dist/payload/

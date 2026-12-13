@@ -655,3 +655,30 @@ IdleScan.ps1    34,376 B  30AAB5F6...57B20738
 NotchMon.exe   569,344 B
 包 NotchMon-5.9.5-setup.exe / -portable.zip
 ```
+
+## v5.9.6（2026-12-13）账本不再撒谎：任务路径真落账、投递不等于真跑、重启自愈、告警清零
+
+**为什么做。** 连看两天，`actions.csv` 里只有快车道（`ver=fast`）的行，深度扫描（`ver=optimize`）**一行都没有**，面板于是永远写"救回 0 MB"。读码发现不是优化没干活，而是这条路压根没记账：`DoOptimizeDeep` 走最高权限计划任务时，`schtasks /run` 回 0 就直接 `return`，既不设 `g_proc`、也不落基线与 `ExpActBegin`。拉起的 powershell 不是我们的子进程，拿不到句柄，于是"看起来没开始"。
+
+**改了什么。**
+
+1. **任务路径落账**：投递前记基线（可用 MB + 待机/零页）、落一行 `-1` 开头、记 `optimize_result.txt` 的 FILETIME；记账算式抽成 `FinishOptimizeAccounting()`，直跑与任务两处共用，不写两套口径。
+2. **投递成功 ≠ 任务真跑**：现场抓到一个卡死的旧实例（`LastRunTime 停在 10:53`、`LastTaskResult 0xFFFFFFFF`），`schtasks /run` 对它照样回 `SUCCESS`，界面只能干等 15 分钟。三层修法：投递前 `schtasks /end` 收旧实例；脚本进门第一件事写活体信号 `optimize_state.txt`（`phase|时间|PID`）；30 秒没见它变新就判"根本没跑"，撤掉空行、改走直跑。
+3. **账本三处薄弱点**：`ExpActEnd` 只收"本进程开出的那一行"（比对 `t0`），进程重启后不会把新结论写到上一跑头上；新增 `ExpActAbort` 撤掉填不上的空行；启动时 `ExpActSweepStale(60)` 把"窗口已跑满、`ok` 仍为 -1"的行按已有数据结掉，判据与收尾同一条（可用增量 ≥100 MB 才算真救）。
+4. **界面线程**：深度扫描前后两次 `schtasks` 同步等待从 5000 ms 收到 1500 ms，面板不再被按住两秒（实测 `ui stall 2047 ms`）。
+5. **温度只剩一个口径**：`TempRingPush` 原来只在 MSR 那一拍推进，HWiNFO 接管后温度环就停了。现在统一在 1 Hz 心跳里取 `TempDisplay()` 入环，面板与刘海条同一个数。
+6. **面板可见**：专业页账本卡加两行——`动作 CPU 前→后 · 峰`、`动作内存 可用 前→后 · 待机 前→后`；简版页脚把"真救/回弹"换成 `CPU 98→100 · 峰 100`（560 宽下前者必然挤爆）。
+7. **告警清零**：`-Wall -Wextra` 从 42 条降到 **0**（五个编译单元）。拆单行双 `if`、函数指针统一 `(T)(void*)`、聚合初始化补 `= {}`、只在调试工具构建里用的符号标 `NM_MAYBE_UNUSED`。
+
+**实测。** 首条完整的深度扫描行：`1797138014,1797138089,clean,optimize,3108,2425,3269,2852,98,100,100,1,111,75`——可用 3108→3269 MB、待机 2425→2852 MB、CPU 前 60 秒均值 98、后窗 100、峰值 100、`ok=1 mb=111`；`ui.log` 三行对应 `optimize via task` → `optimize task started: state written` → `optimize task done: result rewritten`。温度连读 12 次 `48/47/47/48/48/49/47/47/47/48/48/47`、`stamp` 每 1–2 秒前进，是真的在动。面板实拍 `diag/v596_simple.png`（`CPU 93%`、页脚 `救回 111 MB · CPU 98→100 · 峰 100`）与 `diag/v596_pro.png`（账本两行动作账、`真救 111`）。
+
+**指纹。**
+
+```
+NotchMon.exe          577,024 B  94CCFA92...20A3216A
+NotchMonSens.exe       43,008 B  6F50692A...29146C80
+NotchMonGuard.exe      44,032 B  5F9E384B...5DCA1634
+Optimize.ps1           47,989 B  ED0F5DDB...CCABC7AA
+IdleScan.ps1           34,376 B  30AAB5F6...57B20738
+包 NotchMon-5.9.6-setup.exe / -portable.zip
+```

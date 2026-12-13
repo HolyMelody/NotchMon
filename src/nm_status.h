@@ -1,4 +1,4 @@
-// nm_status.h —— NotchMon 状态快照（单一取数口径）
+﻿// nm_status.h —— NotchMon 状态快照（单一取数口径）
 //
 // 设计要点（改了会破一致性，别随手改）：
 //   1. 界面进程（NotchMon.exe）每秒把已算好的值写进命名共享内存 Local\NotchMon_Status_v1，
@@ -16,7 +16,7 @@
 #include <string.h>
 #include <stdarg.h>
 
-#define NM_VER_STR      L"5.9.5"
+#define NM_VER_STR      L"5.9.6"
 #define NM_STATUS_MAP   L"Local\\NotchMon_Status_v1"
 #define NM_STATUS_MAGIC 0x4E4D5331u    // 'NMS1'
 #define NM_STATUS_VER   2u             // 2 = 末尾加了 GDI/USER 句柄数（旧快照不认，自动退回现采）
@@ -141,7 +141,8 @@ static void nm_collect_self(NmStatus* s)
         GetSystemTimes((FILETIME*)&i2, (FILETIME*)&k2, (FILETIME*)&u2);
         ULONG64 di = i2 - i1, dt = (k2 - k1) + (u2 - u1);
         double v = dt ? (1.0 - (double)di / (double)dt) * 100.0 : 0.0;
-        if (v < 0) v = 0; if (v > 100) v = 100;
+        if (v < 0) v = 0;
+        if (v > 100) v = 100;
         s->cpu = v; s->cpuEma = v;
     }
 

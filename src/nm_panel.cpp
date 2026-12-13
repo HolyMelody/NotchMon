@@ -29,6 +29,14 @@
 #endif
 #define WIN32_LEAN_AND_MEAN
 
+// 只在 NM_PANEL_TOOL（截图/自测工具）里用到的符号，接进主程序后就是死代码。
+// 用属性标出来而不是删掉：删了工具链就截不了图，两边的验收口径也会分家。
+#if defined(__GNUC__)
+#define NM_MAYBE_UNUSED __attribute__((unused))
+#else
+#define NM_MAYBE_UNUSED
+#endif
+
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -81,7 +89,7 @@ namespace SZ {
     const int P_BANNER_GAP  = 6, P_BANNER_H = 26;
     const int P_GRID_GAP    = 14;
     const int P_BOTTOM_H    = 40, P_BOTTOM_GAP = 14;
-    const int P_GUARD_H     = 208, P_LEDGER_H = 172;
+    const int P_GUARD_H     = 208, P_LEDGER_H = 220;   // 账本卡多两行动作账（CPU / 内存前后）
     const int P_ACTS_H      = 116, P_PROC_H = 214;
     const int P_CARD_PAD    = 12, P_CARD_PAD_L = 14;
     const int P_HDR_H       = 18;
@@ -218,6 +226,10 @@ struct Scen {
     std::wstring coolTxt, nextTick, periodic, permTxt, permMeta;
     std::wstring commitTxt; int commitPct;
     std::wstring recycled, ratio;
+    // 动作账一行（cpuBefore/After/Peak + 内存前后）：主程序算好，面板只排版
+    int  cpuB = -1, cpuA = -1, cpuPk = -1;
+    int  avail0 = -1, avail1 = -1, sb0 = -1, sb1 = -1;
+    std::wstring actCpu, actMem;     // 预排好的两段文字（空 = 这一栏没有数）
     std::wstring ver = L"5.8.1";   // 接入版由 in.ver 覆盖（原型工具版仍是示例串）
     int  ageS = 0;                 // 采样年龄（接入版真值；原型写 0，由 grid 里按 stale 写死）
 
@@ -263,9 +275,9 @@ static int      g_nFull   = 0;
 static int      g_nPart   = 0;
 static int      g_nHidden = 0;
 
-static bool     g_shotMode = false;
-static int      g_fadeAt = 0;         // --fade=N 只用于截中间帧（N=内容不透明度%）
-static bool     g_selftest = false;
+static NM_MAYBE_UNUSED bool g_shotMode = false;
+static NM_MAYBE_UNUSED int  g_fadeAt = 0;   // --fade=N 只用于截中间帧（N=内容不透明度%）
+static NM_MAYBE_UNUSED bool g_selftest = false;
 
 // ---------------------------------------------------------------------------
 // 6) 换算与 GDI 图元（入参一律逻辑像素）
@@ -513,7 +525,6 @@ static int           g_labTop = 0;          // 策略表滚动到的第一行
 static char          g_labPick[4][28];      // 勾选用于并排对比的 ver（最多 4 列）
 static bool          g_tuneOpen = false;    // 手动调参浮层（实验台/现状共用）
 static int           g_tuneV[4] = { 0, 0, 0, 0 };   // 可用/待机/冷却/硬缺页 的当前编辑值
-static bool          g_tuneInit = false;
 static int           g_labPickN = 0;
 static int           g_labRowShow = 9;      // 一屏能放几行（绘图时算出来）
 
@@ -686,6 +697,37 @@ static void BuildLive()
         swprintf(b, 64, L"真救 %d / 回弹 %d", in.trueSave, in.rebound);
         s.ratio = b;
     }
+    // ——— 动作账一行：CPU 与内存两面都摆出来；缺哪面就写「待测」，面板不估算 ———
+    s.cpuB = in.cpuBefore; s.cpuA = in.cpuAfter; s.cpuPk = in.cpuPeak;
+    s.avail0 = in.availBefore; s.avail1 = in.availAfter;
+    s.sb0 = in.sbBefore; s.sb1 = in.sbAfter;
+    s.actCpu.clear(); s.actMem.clear();
+    if (s.cpuB >= 0 || s.cpuA >= 0) {
+        wchar_t b[96];
+        if (s.cpuB >= 0 && s.cpuA >= 0)      swprintf(b, 96, L"%d→%d", s.cpuB, s.cpuA);
+        else if (s.cpuB >= 0)                swprintf(b, 96, L"%d→待测", s.cpuB);
+        else                                 swprintf(b, 96, L"待测→%d", s.cpuA);
+        if (s.cpuPk >= 0) { wcscat_s(b, 96, L" · 峰 "); wcscat_s(b, 96, Num(s.cpuPk).c_str()); }
+        s.actCpu = b;
+    }
+    if (s.avail0 >= 0 || s.sb0 >= 0) {
+        wchar_t b[128] = { 0 }, t[48];
+        if (s.avail0 >= 0) {
+            if (s.avail1 >= 0) swprintf(t, 48, L"可用 %d→%d", s.avail0, s.avail1);
+            else               swprintf(t, 48, L"可用 %d→待测", s.avail0);
+            wcscat_s(b, 128, t);
+        }
+        if (s.sb0 >= 0 && s.sb1 >= 0) {
+            swprintf(t, 48, L"待机 %d→%d", s.sb0, s.sb1);
+            if (b[0]) wcscat_s(b, 128, L" · ");
+            wcscat_s(b, 128, t);
+        } else if (s.sb0 >= 0) {
+            if (b[0]) wcscat_s(b, 128, L" · ");
+            wcscat_s(b, 128, L"待机 后段待测");
+        }
+        s.actMem = b;
+    }
+
     // ——— P1b：账本三行 / 进程判定 / 趋势，一律照抄入参，面板不二次推导 ———
     s.lPool = (in.poolPagedMB < 0 || in.poolNonpagedMB < 0)
                   ? L"—" : (Gb(in.poolPagedMB) + L" / " + Gb(in.poolNonpagedMB));
@@ -967,20 +1009,25 @@ static void DrawSimple(HDC dc, int W, int H)
     {
         std::wstring last;
         if (g_pull) {
-            last = L"上一轮 · 救回 ";
-            last += (g_in.recycledMB < 0) ? L"—" : (Mm(g_in.recycledMB) + L" MB");
-            // CPU 维度：动作前 60 秒均值 → 后 15–75 秒均值。缺数就如实说，不估算
-            wchar_t cb[96];
-            if (g_in.cpuBefore >= 0 && g_in.cpuAfter >= 0)
-                swprintf(cb, 96, L" · CPU %d→%d", g_in.cpuBefore, g_in.cpuAfter);
-            else if (g_in.cpuBefore >= 0)
-                swprintf(cb, 96, L" · CPU %d→窗口待测", g_in.cpuBefore);
-            else
-                wcscpy_s(cb, L" · CPU 未采到");
-            last += cb;
-            last += L" · " + g_scen.ratio;      // 没有台账就写"未记账"，不摆示例值
+            if (g_in.recycledMB < 0) {
+                last = L"上一轮 · 还没跑过（点一键优化，收益会记成一行）";
+            } else {
+                last = L"上一轮 · 救回 ";
+                last += Mm(g_in.recycledMB) + L" MB";
+                // CPU 维度：前 60 秒均值 → 后 15–75 秒均值，再加窗口峰值。缺数就如实说，不估算
+                wchar_t cb[96];
+                if (g_in.cpuBefore >= 0 && g_in.cpuAfter >= 0) {
+                    if (g_in.cpuPeak >= 0) swprintf(cb, 96, L" · CPU %d→%d · 峰 %d", g_in.cpuBefore, g_in.cpuAfter, g_in.cpuPeak);
+                    else                   swprintf(cb, 96, L" · CPU %d→%d", g_in.cpuBefore, g_in.cpuAfter);
+                } else if (g_in.cpuBefore >= 0) {
+                    swprintf(cb, 96, L" · CPU %d→窗口待测", g_in.cpuBefore);
+                } else {
+                    wcscpy_s(cb, L" · CPU 未采到");
+                }
+                last += cb;
+            }
         } else {
-            last = L"上一轮 3 分钟前 · 救回 412 MB · 真救 2 / 回弹 1（33%）";
+            last = L"上一轮 3 分钟前 · 救回 412 MB · CPU 66→64 · 峰 84";
         }
         Seg g[2];
         g[0] = { last.c_str(), CL::DIM, false };
@@ -1248,6 +1295,18 @@ static void DrawLedger(HDC dc, int x, int y, int w, int h)
     g[1] = { L" ", CL::OK, false };
     g[2] = { s.ratio.c_str(), CL::DIM, false };
     KVLine(dc, px, ry + 100, pw, rh, L"本轮回收", g, 3);
+
+    // 动作账两行：一次动作一行的 CPU 面与内存面。没有数就明写「还没跑过」，不拿示例值凑。
+    {
+        const wchar_t* cpuTxt = s.actCpu.empty() ? L"还没跑过" : s.actCpu.c_str();
+        g[0] = { cpuTxt, s.actCpu.empty() ? CL::DIM : CL::TXT, true };
+        KVLine(dc, px, ry + 124, pw, rh, L"动作 CPU", g, 1);
+    }
+    {
+        const wchar_t* memTxt = s.actMem.empty() ? L"还没跑过" : s.actMem.c_str();
+        g[0] = { memTxt, s.actMem.empty() ? CL::DIM : CL::TXT, true };
+        KVLine(dc, px, ry + 148, pw, rh, L"动作内存", g, 1);
+    }
 }
 
 static void DrawTrend(HDC dc, int x, int y, int w, int h)
@@ -2495,7 +2554,7 @@ static void PaintFade(HDC dc)
 }
 
 // 只给 --fade 截图用：把整幅内容按 a/255 的比例压向单色 c（模拟淡入中间帧）
-static void FadeOverlay(Surf* s, BYTE a, COLORREF c)
+static NM_MAYBE_UNUSED void FadeOverlay(Surf* s, BYTE a, COLORREF c)
 {
     if (!s || !s->dc || s->w <= 0 || s->h <= 0 || a == 0) return;
     BITMAPINFO bi;
@@ -2713,7 +2772,7 @@ static void ClickItem(int id)
     if (g_tuneOpen) {
         if (id >= ID_TUNE_MINUS && id < ID_TUNE_MINUS + 4) {
             int i = id - ID_TUNE_MINUS;
-            static const int lo2[4] = { 200, 50, 60, 500 }, hi2[4] = { 8000, 8000, 3600, 20000 },
+            static const int lo2[4] = { 200, 50, 60, 500 },
                              stp[4] = { 50, 100, 30, 500 };
             g_tuneV[i] -= stp[i];
             if (g_tuneV[i] < lo2[i]) g_tuneV[i] = lo2[i];
@@ -2722,7 +2781,7 @@ static void ClickItem(int id)
         }
         if (id >= ID_TUNE_PLUS && id < ID_TUNE_PLUS + 4) {
             int i = id - ID_TUNE_PLUS;
-            static const int lo2[4] = { 200, 50, 60, 500 }, hi2[4] = { 8000, 8000, 3600, 20000 },
+            static const int hi2[4] = { 8000, 8000, 3600, 20000 },
                              stp[4] = { 50, 100, 30, 500 };
             g_tuneV[i] += stp[i];
             if (g_tuneV[i] > hi2[i]) g_tuneV[i] = hi2[i];
@@ -3102,7 +3161,7 @@ static HWND CreateProtoWindow(int lw, int lh)
                            x, y, w, h, nullptr, nullptr, wc.hInstance, nullptr);
 }
 
-static bool SaveBmp(const Surf& s, const wchar_t* path)
+static NM_MAYBE_UNUSED bool SaveBmp(const Surf& s, const wchar_t* path)
 {
     if (!s.bits) return false;
     int w = s.w, h = s.h, sz = w * h * 4;
@@ -3140,14 +3199,14 @@ static double Lum(COLORREF c)
     return 0.2126 * Lin(GetRValue(c)) + 0.7152 * Lin(GetGValue(c)) + 0.0722 * Lin(GetBValue(c));
 }
 
-static double Ratio(COLORREF a, COLORREF b)
+static NM_MAYBE_UNUSED double Ratio(COLORREF a, COLORREF b)
 {
     double la = Lum(a), lb = Lum(b);
     if (la < lb) { double t = la; la = lb; lb = t; }
     return (la + 0.05) / (lb + 0.05);
 }
 
-static void Con()
+static NM_MAYBE_UNUSED void Con()
 {
     // 有控制台就接上（build.bat test / 双击 bat 场景）；被重定向到管道时保持继承句柄
     if (AttachConsole(ATTACH_PARENT_PROCESS)) {

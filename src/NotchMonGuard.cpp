@@ -138,7 +138,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 
     bool priv = EnablePriv();
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    PFN_NtSet fn = ntdll ? (PFN_NtSet)GetProcAddress(ntdll, "NtSetSystemInformation") : NULL;
+    PFN_NtSet fn = ntdll ? (PFN_NtSet)(void*)GetProcAddress(ntdll, "NtSetSystemInformation") : NULL;
 
     long st = 0xFFFFFFFF;
     int cmd = ReadRequestedCmd();   // 5 = 只清低优先级待机（热缓存留着）；4 = 全部待机（救急档）

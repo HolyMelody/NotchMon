@@ -20,6 +20,7 @@
 // ---------------------------------------------------------------------------
 static wchar_t s_root[260] = { 0 };
 static bool    s_ready = false;
+static long long s_actT0 = 0;        // 本进程最近一次 ExpActBegin 开出的那一行的 t0（收尾只认它）
 
 static void P(wchar_t* b, int cap, const wchar_t* rel)
 {
@@ -1362,12 +1363,14 @@ static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int s
     std::vector<std::string> lines; ActSplitAll(text, &lines);
     if (lines.empty() || lines[0].find("t0,") != 0) lines.insert(lines.begin(), std::string(ACT_HEADER));
 
+    long long t0 = Now();
     char row[200];
     _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0",
-                Now(), kind ? kind : "act", ver ? ver : "-", availMB, sbMB);
+                t0, kind ? kind : "act", ver ? ver : "-", availMB, sbMB);
     lines.push_back(row);
     if (lines.size() > 260) lines.erase(lines.begin() + 1, lines.begin() + (int)(lines.size() - 260));
     WriteAll(p, ActJoinAll(lines));
+    s_actT0 = t0;                        // 记住"这一行是本进程开的"，收尾只认这一行
     return 1;
 }
 
@@ -1383,6 +1386,9 @@ static int ExpActEndImpl(int ok, int mb)
         SplitCSV(lines[i - 1], &c);
         if (c.size() >= 14 && atoi(c[11].c_str()) < 0)
         {
+            // 只收自己开的那一行。重启前留下的空行、别人开的行都不许被这一轮的结论覆盖，
+            // 否则「13:00 那一跑」的收益会被写到「12:57 那一跑」头上，账本看起来有数、其实错配。
+            if (s_actT0 > 0 && _atoi64(c[0].c_str()) != s_actT0) return 0;
             char row[200];
             _snprintf_s(row, sizeof(row), _TRUNCATE,
                         "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s",
@@ -1391,10 +1397,65 @@ static int ExpActEndImpl(int ok, int mb)
                         c[10].c_str(), ok, mb, c[13].c_str());
             lines[i - 1] = row;
             WriteAll(p, ActJoinAll(lines));
+            s_actT0 = 0;
             return 1;
         }
     }
     return 0;
+}
+
+// 撤行：只撤最后一行且必须还是「未收尾」状态（ok<0）。已经收尾的行不许撤。
+static int ExpActAbortImpl(void)
+{
+    if (!s_ready) return 0;
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text; if (!ReadAll(p, &text)) return 0;
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    if (lines.size() < 2) return 0;
+    std::vector<std::string> c;
+    SplitCSV(lines.back(), &c);
+    if (c.size() < 14 || atoi(c[11].c_str()) >= 0) return 0;
+    lines.pop_back();
+    WriteAll(p, ActJoinAll(lines));
+    s_actT0 = 0;
+    return 1;
+}
+
+// 自愈：把「上一轮开了头、但本进程（或上一个进程）没来得及收尾」的行按已有数据结掉。
+// 只碰 t1 已经回填（窗口跑满）、ok 还是 -1、并且已经过了 minAge 秒的行：
+// 判据和 FinishOptimizeAccounting 完全一致（可用增量 ≥100 MB 才算真救），不另立标准。
+static int ExpActSweepStaleImpl(int minAge)
+{
+    if (!s_ready) return 0;
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text; if (!ReadAll(p, &text)) return 0;
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    if (lines.size() < 2) return 0;
+    long long now = Now();
+    int fixed = 0;
+    for (size_t i = 1; i < lines.size(); ++i)
+    {
+        std::vector<std::string> c;
+        SplitCSV(lines[i], &c);
+        if (c.size() < 14) continue;
+        if (atoi(c[11].c_str()) >= 0) continue;                  // 已收尾
+        long long t1 = _atoi64(c[1].c_str());
+        if (t1 <= 0) continue;                                   // 窗口还没跑满：交给回填
+        if (now - t1 < minAge) continue;
+        int a0 = atoi(c[4].c_str()), a1 = atoi(c[6].c_str());
+        int ok = 0, mb = 0;
+        if (a0 > 0 && a1 > 0) { int d = a1 - a0; ok = (d >= 100) ? 1 : 0; mb = ok ? d : 0; }
+        char row[220];
+        _snprintf_s(row, sizeof(row), _TRUNCATE,
+                    "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s",
+                    c[0].c_str(), c[1].c_str(), c[2].c_str(), c[3].c_str(), c[4].c_str(),
+                    c[5].c_str(), c[6].c_str(), c[7].c_str(), c[8].c_str(), c[9].c_str(),
+                    c[10].c_str(), ok, mb, c[13].c_str());
+        lines[i] = row;
+        ++fixed;
+    }
+    if (fixed) WriteAll(p, ActJoinAll(lines));
+    return fixed;
 }
 
 // 回填窗口：动作后段 15–75 秒的平均与峰值。5 秒节流，没有待回填行就直接返回（不读 samples）。
@@ -1522,5 +1583,19 @@ int ExpActLast(NmActionRow* out)
 {
     CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
     int r = ExpActLastImpl(out);
+    LeaveCriticalSection(cs); return r;
+}
+
+int ExpActAbort(void)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    int r = ExpActAbortImpl();
+    LeaveCriticalSection(cs); return r;
+}
+
+int ExpActSweepStale(int minAgeSec)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    int r = ExpActSweepStaleImpl(minAgeSec);
     LeaveCriticalSection(cs); return r;
 }

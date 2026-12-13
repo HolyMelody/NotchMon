@@ -98,6 +98,12 @@ struct NmActionRow {
 };
 int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB);
 int  ExpActEnd(int ok, int mb);
+// 撤掉最后一行的「开头已写、但这一轮压根没跑起来」的待回填行：
+// 计划任务没起来改走直跑时用它，不然账本里会留一条永远填不上的空行。
+int  ExpActAbort(void);
+// 自愈：启动时把「开了头没来得及收尾」的行按已有数据结掉（判据同 FinishOptimizeAccounting：
+// 可用增量 ≥100 MB 才算真救）。只碰窗口已跑满、ok 仍为 -1、且已过 minAgeSec 的行。
+int  ExpActSweepStale(int minAgeSec);
 void ExpActFinalize(void);
 int  ExpActLast(NmActionRow* out);
 

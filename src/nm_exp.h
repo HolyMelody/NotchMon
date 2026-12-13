@@ -83,8 +83,9 @@ void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
                int commitMB, int cpuPct, int queue);
 void ExpAction(const char* kind, const char* target, int ok, int mb);
 
-// 曲线：最近 cap 档可用内存；applyIdx 回填「生效点」所在槽（-1=不在窗口内）
-int  ExpCurve(int* out, int cap, int* applyIdx);
+// 曲线：最近 cap 档可用内存；ts 回填每档的 unix 秒（可为 nullptr，面板靠它判断档）；
+// applyIdx 回填「生效点」所在槽（-1=不在窗口内）
+int  ExpCurve(int* out, long long* ts, int cap, int* applyIdx);
 
 // 最近一次应用的 unix 秒（0=从未应用）
 long long ExpAppliedAt(void);

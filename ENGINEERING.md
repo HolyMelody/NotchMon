@@ -421,3 +421,6 @@ schtasks /run /tn NotchMonUI
 - 回弹判定（同日）：`ExpList` 扫 `ledger.csv` 的 `clean` 行（ok 且 mb ≥ 100），以该时刻首档样本的可用内存为起点，取其后 300 s 内最小值；`起点 − 最小 > mb × 0.5` 记一次 `rebound`（脚本侧若自己写了 `rebound` 行也累加）。`NmProfile` 增加 `trueSave` / `rebound`，策略表与 `report.md` 各加「真救 / 回弹」两列（13 列）。
 - 外部 CSV 容错（同日）：`ReadAll` 剥 UTF-8 BOM——PowerShell / 记事本改过的 `profiles.csv`、`samples.csv` 首行不会再被当成一条假版本记录。
 - 验证（合成场景 `diag\rb`，自测 `diag\rb_test.cpp`）：`T,clean,optimize,1,400` + 应用后可用 5000→4600，列表打出 `win=469 cls=2 base=1 gain=-400 tn=1 rb=1`；`ExpExport` 出的 `report.md` 表头 13 列、该行「真救 1 / 回弹 1」。真机 `clean` 行尚未产生（没跑完整优化），所以真仓库里两列仍是 0——这是缺观测窗口，不是逻辑没接。
+- 曲线带时间戳（同日）：`ExpCurve` 签名改为 `(int* avail, long long* ts, int cap, int* applyIdx)`，`ts` 可传 nullptr；面板缓冲区 64 → 96 档，相邻两档时间差 > 20 s 在断开处画点线竖标（`CreatePen(PS_DOT)`，画完即删），曲线分段不再跨缺口连线。顺带修一处老错位：生效点竖线原按整条序列算槽位，N 超过绘制窗口时会和曲线错开，改按截取后下标算。
+- 长跑自检（同日）：面板挂 10 分钟（约 600 次重绘）后 `GetGuiResources` GDI 23 / USER 19，与启动时相同；累计 CPU 4.7 s（≈0.8% 单核），工作集 41 MB。字体走 64 槽缓存（`g_font` 重建前统一 DeleteObject），画笔用完即删，无逐帧泄漏。
+- 导入说明书（同日）：新增 `docs\导入格式.md`——bundle.json 字段表、判断口径、四键 schema 与钳位范围、可直接复制的 AI 提示词、导入后会发生什么、五种常见错误。文档不是代码，但"导出给 AI 再调"这条闭环靠它才成立。

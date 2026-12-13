@@ -4698,7 +4698,8 @@ static NmProfile g_labRows[EXP_PROF_MAX];
 static int       g_labN = 0;
 static char      g_labCur[28] = { 0 };
 static int       g_labAppliedMin = -1;
-static int       g_labCurve[64];
+static int       g_labCurve[96];
+static long long g_labCurveT[96];
 static int       g_labCurveN = 0, g_labApplyIdx = -1;
 static wchar_t   g_labMsg[200] = L"";
 static int       g_labMsgKind = 0;
@@ -5125,7 +5126,7 @@ static void Panel2Pull(NmPanelInput* in)
             g_labN = g_expReady ? ExpList(g_labRows, EXP_PROF_MAX) : 0;
             if (g_expReady) {
                 ExpCurrent(g_labCur, 28);
-                g_labCurveN = ExpCurve(g_labCurve, 64, &g_labApplyIdx);
+                g_labCurveN = ExpCurve(g_labCurve, g_labCurveT, 96, &g_labApplyIdx);
                 long long ap = ExpAppliedAt();
                 g_labAppliedMin = (ap > 0) ? (int)(((long long)time(NULL) - ap) / 60) : -1;
             }
@@ -5137,6 +5138,7 @@ static void Panel2Pull(NmPanelInput* in)
         memcpy(in->labCur, g_labCur, 28);
         in->labAppliedMin   = g_labAppliedMin;
         in->labCurve        = g_labCurve;
+        in->labCurveT       = g_labCurveT;
         in->labCurveN       = g_labCurveN;
         in->labApplyIdx     = g_labApplyIdx;
         in->labMsgKind      = g_labMsgKind;

@@ -436,7 +436,7 @@ void ExpAction(const char* kind, const char* target, int ok, int mb)
     AppendLine(p, line, 8LL * 1024 * 1024);
 }
 
-int ExpCurve(int* out, int cap, int* applyIdx)
+int ExpCurve(int* out, long long* ts, int cap, int* applyIdx)
 {
     if (applyIdx) *applyIdx = -1;
     if (!s_ready) return 0;
@@ -447,7 +447,11 @@ int ExpCurve(int* out, int cap, int* applyIdx)
     if (n <= 0) return 0;
     int start = (n > maxN) ? (n - maxN) : 0;
     int k = 0;
-    for (int i = start; i < n; ++i) out[k++] = v[(size_t)i].avail;
+    for (int i = start; i < n; ++i) {
+        out[k] = v[(size_t)i].avail;
+        if (ts) ts[k] = v[(size_t)i].t;
+        ++k;
+    }
     long long ap = ExpAppliedAt();
     if (applyIdx && ap > 0) {
         for (int i = start; i < n; ++i) {

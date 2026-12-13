@@ -28,7 +28,7 @@
 | `profiles.csv` | ver,src,when,pinned,note | 策略库索引；src = probe / manual / import |
 | `runs.csv` | run,applied_at,ver,prev | 每次「应用」记一行，`prev` 是上一份 |
 | `samples.csv` | t,avail,standby,free,hardfault,commit,cpu,queue | 10 s 一档，16 MB 上限自轮转 |
-| `ledger.csv` | t,kind,target,ok,mb | 动作账（apply / manual / import），8 MB 上限 |
+| `ledger.csv` | t,kind,target,ok,mb | 动作账（apply / manual / import / del / clean），8 MB 上限 |
 
 保留策略：最近 50 份 + 钉住的永久保留；删 params 文件不动 runs。
 
@@ -43,7 +43,7 @@
 ## 5. 三个入口 / 一个出口
 
 - **重新体检**：跑 `tools\nm_probe.ps1`，把机器看一遍，写一份 `params_<ver>.json`（src=probe）。
-- **导入策略**：读固定 schema（`avail_low_mb` / `standby_purge_mb` / `cooldown_normal_s` / `hardfault_high_s`），以当前 params.json 为底稿只换这四键，**只生成候选、不自动应用**。
+- **导入策略**：读固定 schema（`avail_low_mb` / `standby_purge_mb` / `cooldown_normal_s` / `hardfault_high_s`），以当前 params.json 为底稿只换这四键，**只生成候选、不自动应用**。导出物的字段说明与可复制提示词见 `docs\导入格式.md`。
 - **手动调参**：四键小步进浮层（步进 50 / 100 / 30 / 500，范围 200–8000 / 50–8000 / 60–3600 / 500–20000），点「生成并应用」会写一份 `p<时刻>`（src=manual）并立即生效（`ParamReset` + `LoadGuardCfg`，不用重启）。
 - **导出**：`data\export\<stamp>\` 四件套 —— `report.md` / `bundle.json` / `samples.csv` / `actions.csv`，导出后打开目录。
 
@@ -61,7 +61,7 @@
 - `ledger.csv` 记 apply / manual / import / del / clean；`trueSave` 按窗口内真回收累计，`rebound` 按回弹判定累计（见第 8 节末）。
 - 第 4 行「闲置判据」仍标「未接线」：分级收页在 Optimize.ps1，不在本进程。
 - `samples.csv` 要先跑满 10 s 定时（或开着面板 10 s）才开始落档；新装机器第一次进实验台，曲线是空态，这是预期。
-- 曲线只画最近 48 档（10 s 一档，约 8 分钟），不标锁屏/睡眠造成的缺档：断档处连直线，读数时留意横轴时间而不是点数。
+- 曲线画最近 96 档（10 s 一档，约 16 分钟）；相邻两档时间差超过 20 s（锁屏/睡眠/关面板）就在断开处画一条点线竖标，曲线在那里分段，不会把「没采样」连成「内存掉了」。
 
 ## 8. 闭环补齐（2026-12-13 上午）
 
@@ -73,5 +73,7 @@
 - **调参防混淆**：浮层底部按改动键数给即时提示——改 1 键标绿「收益可归因」，改 2 键以上标橙「分不清是谁的功劳」。
 - **回弹判定**：`clean` 记的真回收要看能不能站住。取该次回收时刻的第一档样本为起点，扫其后 5 分钟，若可用内存又掉回去超过回收量的一半（且回收量 ≥ 100 MB），记一次 `rebound`；策略表与导出报告各加「真救 / 回弹」两列，回收大但回弹也大的策略不会被当成好策略。
 - **外部 CSV 容错**：外部编辑器写出的 `profiles.csv` / `samples.csv` 若带 UTF-8 BOM，读入时先剥掉，避免表头被当成一条版本记录。
+- **曲线带时间戳**：`ExpCurve` 增加 `ts` 输出（每档 unix 秒），面板改画最近 96 档，相邻两档差 > 20 s 就在断开处画点线竖标、曲线分段。顺带修了一处老错位：生效点竖线原来按整条序列算槽位，窗口截短后会和曲线错开，现在按截取后的下标算。
+- **长跑自检**：面板挂 10 分钟（约 600 次重绘）后 GDI 23 / USER 19，与启动时一致；累计 CPU 4.7 s（≈0.8% 单核），工作集 41 MB。
 
 几何变化：曲线卡高度 196 → 168（图区 116 → 96），动作卡第三行改为「手动调参 / 采纳 ★ / 删除所选」三列等宽；调参浮层 600×356 → 600×372（多一行提示）。

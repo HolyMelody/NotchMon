@@ -2125,7 +2125,7 @@ static void DrawLab(HDC dc, int W, int H)
     RoundL(dc, rx, cy, rw, curveH, SZ::RAD_CARD, CL::CARD, CL::LINE);
     {
         int px = rx + SZ::P_CARD_PAD_L, pw = rw - SZ::P_CARD_PAD_L * 2;
-        std::wstring hint = L"每 10 s 一档 · 竖线=生效点";
+        std::wstring hint = L"每 10 s 一档 · 竖线=生效点 · 点线=断档";
         CardTitle(dc, px, cy + 10, pw, L"收益曲线（可用内存）", hint.c_str(), 0);
 
         int N = (g_in.labCurveN > 0) ? g_in.labCurveN : 0;
@@ -2152,24 +2152,44 @@ static void DrawLab(HDC dc, int W, int H)
             int top = vmax + span / 8;
 
             // 两段底色：生效点前（灰）/ 后（青）
+            POINT pts[96];
+            int np = (N > 96) ? 96 : N;
+            int start = N - np;                       // 只画最近 96 档（约 16 分钟）
             int ax = -1;
-            if (g_in.labApplyIdx >= 0 && g_in.labApplyIdx < N)
-                ax = x0 + (int)lround((double)w0 * g_in.labApplyIdx / (N - 1));
+            if (g_in.labApplyIdx >= start && g_in.labApplyIdx < N && np > 1)
+                ax = x0 + (int)lround((double)w0 * (g_in.labApplyIdx - start) / (np - 1));
             if (ax >= 0) {
                 FillL(dc, x0, gy2, ax - x0, gh2, Blend(CL::DIM, CL::CARD, 0.06));
                 FillL(dc, ax, gy2, x0 + w0 - ax, gh2, Blend(CL::ACC, CL::CARD, 0.06));
             }
-            POINT pts[64];
-            int np = (N > 48) ? 48 : N;
-            int start = N - np;                       // 只画最近 48 档
             for (int i = 0; i < np; ++i) {
                 int v = g_in.labCurve[start + i];
                 pts[i].x = D(x0 + (int)lround((double)w0 * i / (np - 1)));
                 pts[i].y = D(baseY - (int)lround((double)gh2 * (v - vmin) / (top - vmin)));
             }
+            // 缺档判定：相邻两档时间差超过 2 个采样周期（正常 10 s）就断开；
+            // 断开处画一条点线竖标（横轴是按档压缩的，连线跨过缺口会把「没采样」画成「内存变了」）
+            HPEN dotPen = CreatePen(PS_DOT, 1, CL::DIM);
+            HPEN oldPen = (HPEN)SelectObject(dc, GetStockObject(DC_PEN));
+            int segA = 0;
+            for (int i = 1; i < np; ++i) {
+                bool gap = false;
+                if (g_in.labCurveT && g_in.labCurveT[start + i] > 0 &&
+                    g_in.labCurveT[start + i - 1] > 0)
+                    gap = (g_in.labCurveT[start + i] - g_in.labCurveT[start + i - 1]) > 20;
+                if (!gap) continue;
+                SetDCPenColor(dc, CL::ACC);
+                Polyline(dc, pts + segA, i - segA);
+                SelectObject(dc, dotPen);
+                MoveToEx(dc, pts[i].x, D(gy2), nullptr);
+                LineTo(dc, pts[i].x, D(baseY));
+                SelectObject(dc, GetStockObject(DC_PEN));
+                segA = i;
+            }
             SetDCPenColor(dc, CL::ACC);
-            SelectObject(dc, GetStockObject(DC_PEN));
-            Polyline(dc, pts, np);
+            Polyline(dc, pts + segA, np - segA);
+            SelectObject(dc, oldPen);
+            DeleteObject(dotPen);
             if (ax >= 0) {
                 SetDCPenColor(dc, CL::HINT);
                 MoveToEx(dc, D(ax), D(gy2), nullptr);

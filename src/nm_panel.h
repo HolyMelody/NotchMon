@@ -98,6 +98,7 @@ struct NmPanelInput
     char         labCur[28];        // 当前生效的 ver（空=未应用过）
     int          labAppliedMin;     // 距离上次应用几分钟（-1=从未）
     const int*   labCurve;          // ExpCurve 的可用内存序列
+    const long long* labCurveT;     // 同上，每档 unix 秒（判缺档用）
     int          labCurveN;
     int          labApplyIdx;       // 生效点在曲线上的槽位（-1=不在窗口内）
     int          labMsgKind;        // 0=无 1=成功 2=失败 3=进行中

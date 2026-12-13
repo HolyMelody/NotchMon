@@ -424,3 +424,21 @@ schtasks /run /tn NotchMonUI
 - 曲线带时间戳（同日）：`ExpCurve` 签名改为 `(int* avail, long long* ts, int cap, int* applyIdx)`，`ts` 可传 nullptr；面板缓冲区 64 → 96 档，相邻两档时间差 > 20 s 在断开处画点线竖标（`CreatePen(PS_DOT)`，画完即删），曲线分段不再跨缺口连线。顺带修一处老错位：生效点竖线原按整条序列算槽位，N 超过绘制窗口时会和曲线错开，改按截取后下标算。
 - 长跑自检（同日）：面板挂 10 分钟（约 600 次重绘）后 `GetGuiResources` GDI 23 / USER 19，与启动时相同；累计 CPU 4.7 s（≈0.8% 单核），工作集 41 MB。字体走 64 槽缓存（`g_font` 重建前统一 DeleteObject），画笔用完即删，无逐帧泄漏。
 - 导入说明书（同日）：新增 `docs\导入格式.md`——bundle.json 字段表、判断口径、四键 schema 与钳位范围、可直接复制的 AI 提示词、导入后会发生什么、五种常见错误。文档不是代码，但"导出给 AI 再调"这条闭环靠它才成立。
+
+### 2026-12-13 · v5.8.3-dev · 任务栏条"有时在、有时没了"的根因与修复
+
+- 现场：条子窗口存在、`IsWindowVisible`=1、rect 正好压在工作区 903–933，但人看不见；杀掉 UI 进程只剩 `NotchMonSens` 时更是彻底没有条。
+- 根因一（z 序竞争）：Win10 真嵌 `Shell_TrayWnd` 不渲染，只能独立置顶窗；任务栏同为置顶层，被抬到最顶（点任务栏 / 托盘溢出面板 / 通知 / 退出全屏）就把条子整块盖住。原代码只在每 10 拍重申一次置顶，现场表现为"消失十秒又自己回来"。实测：`SetWindowPos(Shell_TrayWnd, HWND_TOPMOST)` 后条子肉眼消失，最长 10 s 才回。
+- 根因二（自愈载体错了）：1 Hz 采样定时器挂在条子窗口自己身上（`SetTimer(g_tb, 11, …)`），条子被销毁（Explorer 重启带走 / 异常路径）后定时器一起消失，之后所有 `if (!g_tb) return;` 永久静默。
+- 修复：
+  1. 定时器搬到常驻消息窗 `g_msg`：`SetTimer(g_msg, 12, 1000)` 做健康拍（采样 + `TbEnsure` + 停靠 + 文本刷新），`SetTimer(g_msg, 13, 150)` 做 z 序守卫（`TbRaise`）。
+  2. 新增 `TbMake` / `TbEnsure`：窗口不在就按同一套参数重建（`g_tbInst` 保存 HINSTANCE），重建后立刻 `TbShow`。
+  3. 新增 `TbCoveredBy` / `TbRaise`：沿 z 序往上最多 16 个窗口，只认"排在前面 + 可见 + 未最小化 + 中点压在我们身上"的窗口；`NotchMon*` 自家类跳过（面板开着不算遮挡）。
+  4. 启动不再"一失败就把形态钉死成刘海条"，改为记一行日志交给健康拍继续试。
+  5. 停靠/被盖/重建/显示变化日志节流 60 s；`ui.log` 启动轮转成 `ui.log.old`（原为 `CREATE_ALWAYS`，每次撕掉故障证据）。
+  6. 条子窗口 `WM_DISPLAYCHANGE` 重新布局；`WM_TIMER` 分支清空（不再接活）。
+- 验证：① 把 `Shell_TrayWnd` 抬到 `HWND_TOPMOST` 后 120 ms 截屏，条子已可见（修复前 8 s 仍不可见）；② 向条子发 `WM_CLOSE`，1–2 秒内枚举到新窗口且正常绘制（`diag\t4_recreated.png`）；③ `ui.log` 出现 `covered by a topmost window, raise again` 与 `bar window recreated` 两类行。
+- 已知边界（写进文档不出门）：UI 线程 2–8 s 级长阻塞时条子跟着停画，任何守卫都无效；`ui stall` 看门狗已记录，下一步是把进程枚举与脚本拉起移出消息循环。
+- 顺手修一处假警报：简版状态句原用「空闲（零页）<100 MB」判危险、「待机≥阈值」判开始紧，实测 `可用 4840 MB / 待机 3992 MB` 被喊「开始紧」、`可用 4074 MB` 被喊「危险」。改为：危险 = commit ≥95% 或可用 < 阈值一半；开始紧 = 可用 < 阈值或护栏已介入。真机复验显示「还够用」。
+- 论文同步：`docs\UI-最终方案.md` 从"给外包的施工图 v1"改写为"已建成 v2"，新增 §1 八条被真机推翻的判断、§5 任务栏条根因与修法、§6 验收现状（已过 8 条 / 待补 3 条）、§7 三条教训。
+- 版本与包：`NM_VER_STR` 5.8.2 → **5.8.3**；`NotchMon.exe` 564,736 B / sha `6EB774B0…`；`dist\NotchMon-5.8.3-setup.exe` 885,760 B（sha `157E1890…`）、`-portable.zip` 358,986 B（sha `00D06BE3…`）；`src\backup\new\NotchMon.exe` 与新 size/sha 同步，`restore.ps1 -Check` 六件全绿。

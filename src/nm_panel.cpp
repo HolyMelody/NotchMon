@@ -586,13 +586,15 @@ static void BuildLive()
     s.failProc    = in.failProc != 0;
     s.progPct     = in.progPct;
 
-    // 判据三词：只看"容量"（可用 / 空闲 / 待机），队列只影响护栏徽标，不改三词
+    // 判据三词：只认「可用」与「待机」，外加 commit 逼近上限。
+    // 不用「空闲（零页）」当危险信号：那格天然会在 0～300 MB 之间来回跳（系统随手把页丢进待机列表），
+    // 可用还有 4 GB 时按它判「危险」是假警报（2026-12-13 实拍：可用 4074 MB 被判危险）。
     int cores = (in.logicalCores > 0) ? in.logicalCores : 8;
-    bool danger = (in.availMB > 0 && in.availMB < in.availLowMB / 2) ||
-                  (in.freeMB > 0 && in.freeMB < 100);
-    bool tight  = (in.availMB > 0 && in.availMB < in.availLowMB) ||
-                  (in.standbyMB >= in.standbyPurgeMB) ||
-                  (in.freeMB > 0 && in.freeMB < 300);
+    bool commitNear = (in.commitLimitMB > 0 && in.commitMB * 100 / in.commitLimitMB >= 95);
+    bool danger = commitNear || (in.availMB > 0 && in.availMB < in.availLowMB / 2);
+    // 待机大不是压力，是缓存：待机 3.9 GB 而可用 4.8 GB 时喊「开始紧」是误报。
+    // 「开始紧」按文档口径只认两条：可用低于阈值，或护栏已经介入。
+    bool tight  = (in.availMB > 0 && in.availMB < in.availLowMB) || s.guardActive;
     s.head  = danger ? L"危险" : (tight ? L"开始紧" : L"还够用");
 
     std::wstring badge = std::wstring(L"守护") + (in.guardOn ? L"开" : L"关");

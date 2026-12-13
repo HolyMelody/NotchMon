@@ -252,6 +252,12 @@ static void InitPaths(void)
 // ---------------- 诊断日志（追加写，启动时先清空） ----------------
 static void UiLogReset(void)
 {
+    // 启动时不再硬清空：把上一次那份挪成 ui.log.old 再开新档。
+    // 偶发故障（任务栏条不见了、托盘图标没了）唯一能查的就是这一截尾巴，清掉等于自毁证据。
+    wchar_t old[1024];
+    wcscpy_s(old, 1024, P_UI_LOG);
+    wcscat_s(old, 1024, L".old");
+    MoveFileExW(P_UI_LOG, old, MOVEFILE_REPLACE_EXISTING);
     HANDLE f = CreateFileW(P_UI_LOG, GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
     if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
@@ -5440,6 +5446,9 @@ static COLORREF g_tbBg = RGB(31, 31, 31), g_tbFg = RGB(238, 238, 238);
 static bool  g_tbLaid = false;
 static RECT  g_tbLast = { 0, 0, 0, 0 };
 static HWND  g_tbLastParent = NULL;
+static HINSTANCE g_tbInst = NULL;   // 重建条子窗口要用（Explorer 重启会把挂在任务栏下的子窗口一起带走）
+static DWORD g_tbParkLogged = 0;    // 停靠/自愈日志节流：同一状态 60 秒只记一行
+static DWORD g_tbCoverLogged = 0;
 
 static HWND SysTaskbar(void) { return FindWindowW(L"Shell_TrayWnd", NULL); }
 
@@ -5625,6 +5634,126 @@ static void TbShow(void)
 
 static void TbHide(void) { if (g_tb) ShowWindow(g_tb, SW_HIDE); }
 
+// 建条子窗口。启动时建一次，之后窗口没了（Explorer 重启带走 / 被别的东西 DestroyWindow）
+// 还要能照同一套参数再建出来，所以单独抽成一个函数。
+static HWND TbMake(void)
+{
+    HWND tk = SysTaskbar();
+    HWND h = NULL;
+    if (g_tbEmbed && !g_tbFellBack && tk)
+        h = CreateWindowExW(0, CLS_TB, L"NotchMonTaskBar", WS_CHILD,
+                            0, 0, 10, 10, tk, NULL, g_tbInst, NULL);
+    if (!h)
+        h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                            CLS_TB, L"NotchMonTaskBar", WS_POPUP,
+                            0, 0, 10, 10, NULL, NULL, g_tbInst, NULL);
+    return h;
+}
+
+// 自愈第一步：窗口还在不在。原来只在 WinMain 里建一次，一旦句柄失效，
+// 后面无数个 if (!g_tb) return; 就变成永久静默 —— 条子再也不会回来。
+static bool TbEnsure(void)
+{
+    if (g_tb && IsWindow(g_tb)) return true;
+    if (!g_tbInst) return false;
+    g_tb = TbMake();
+    g_tbLaid = false;
+    g_tbLastParent = NULL;
+    if (!g_tb)
+    {
+        UiLog("taskbar: recreate failed err=%lu\n", GetLastError());
+        return false;
+    }
+    UiLog("taskbar: bar window recreated (hwnd=%p)\n", (void*)g_tb);
+    if (g_showMode == 1) TbShow();
+    return true;
+}
+
+// 自愈第二步：z 序。条子是独立置顶窗，正好压在任务栏那块；任务栏自己也是置顶窗，
+// 它一被抬到最顶（点任务栏、托盘溢出面板、通知弹出、退出全屏）就会把条子整个盖住。
+// 这时 IsWindowVisible 仍然是 1，人却什么都看不见 —— 之前只在每 10 拍才重申一次置顶，
+// 于是"有时在、有时没了"，观感就是不稳定。
+static bool TbCoveredBy(void)
+{
+    RECT me;
+    if (!g_tb || !GetWindowRect(g_tb, &me)) return false;
+    POINT mid = { (me.left + me.right) / 2, (me.top + me.bottom) / 2 };
+    int n = 0;
+    // 沿 z 序往上走：比我们更靠前的窗口才可能真盖住我们；普通（非置顶）窗口不可能排在这里
+    for (HWND w = GetWindow(g_tb, GW_HWNDPREV); w && n < 16; w = GetWindow(w, GW_HWNDPREV), n++)
+    {
+        if (!IsWindowVisible(w) || IsIconic(w)) continue;
+        RECT r;
+        if (!GetWindowRect(w, &r)) continue;
+        if (!PtInRect(&r, mid)) continue;
+        wchar_t cls[64] = L"";
+        GetClassNameW(w, cls, 64);
+        // 自家窗口（刘海条、卡片、面板、消息窗……）不算遮挡：面板开着时它本来就压在条子上方，
+        // 跟它抢 z 序只会把条子画到面板脸上
+        if (wcsncmp(cls, L"NotchMon", 8) == 0) continue;
+        return true;
+    }
+    return false;
+}
+
+static void TbRaise(void)
+{
+    if (!g_tb || !IsWindowVisible(g_tb)) return;
+    if (!TbCoveredBy()) return;
+    DWORD now = GetTickCount();
+    if (!g_tbCoverLogged || now - g_tbCoverLogged > 60000)
+    {
+        UiLog("taskbar: covered by a topmost window, raise again\n");
+        g_tbCoverLogged = now;
+    }
+    SetWindowPos(g_tb, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+// 1 Hz 健康拍。挂在常驻的消息窗上，不挂在条子自己身上 ——
+// 挂在条子上时，条子一没，定时器跟着没，自愈逻辑永远等不到下一次机会。
+static void TbTick(void)
+{
+    SampleCpu(); SampleMem();
+    HwEnsure();
+    HwPoll();
+    if (!TbEnsure()) return;
+
+    HWND tk = SysTaskbar();
+    bool tkVis = (tk && IsWindowVisible(tk));
+    if (g_showMode == 1)
+    {
+        if (!tkVis)
+        {
+            DWORD now = GetTickCount();
+            if (!g_tbParkLogged || now - g_tbParkLogged > 60000)
+            {
+                UiLog("taskbar: shell tray absent/hidden (tk=%p), bar park\n", (void*)tk);
+                g_tbParkLogged = now;
+            }
+            ShowWindow(g_tb, SW_HIDE);
+            return;
+        }
+        g_tbParkLogged = 0;
+        if (!IsWindowVisible(g_tb))
+        {
+            UiLog("taskbar: bar was hidden, re-show\n");
+            TbShow();
+            return;
+        }
+        TbRaise();          // 每一拍都查一次有没有被压住，不做无脑 SetWindowPos
+        TbLayout();
+    }
+    wchar_t t[80]; TbText(t, 80);
+    static wchar_t last[80] = L"";
+    if (wcscmp(t, last))
+    {
+        wcscpy_s(last, 80, t);
+        TbMeasure(); TbLayout();
+        InvalidateRect(g_tb, NULL, FALSE);
+    }
+}
+
 static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (g_tbTaskbarMsg && m == g_tbTaskbarMsg)
@@ -5638,45 +5767,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m)
     {
     case WM_TIMER:
-        if (w == 11)
-        {
-            SampleCpu(); SampleMem();
-            HwEnsure();               // 没接上就按 15 秒节流重试；接了以后这里是空转
-            HwPoll();                 // 已接上就只读一个 double；没接上这里是空转
-            // 只有任务栏本身藏起来（自动隐藏）时才跟着藏；不再因为“前台有全屏程序”而藏，
-            // 那是刘海条的逻辑——任务栏条就在任务栏里，真全屏时任务栏自己也看不见。
-            if (g_showMode == 1)
-            {
-                if (!IsWindowVisible(SysTaskbar()))
-                {
-                    static bool said = false;
-                    if (!said) { UiLog("taskbar: shell tray hidden, bar park\n"); said = true; }
-                    ShowWindow(h, SW_HIDE);
-                    return 0;
-                }
-                if (!IsWindowVisible(h))
-                {
-                    UiLog("taskbar: bar was hidden, re-show\n");
-                    TbShow();
-                    return 0;
-                }
-                static int reassert = 0;
-                if (++reassert % 10 == 0)          // 每 10 秒重申置顶，别被别的置顶窗口压住
-                    SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                TbLayout();
-            }
-            wchar_t t[80]; TbText(t, 80);
-            static wchar_t last[80] = L"";
-            if (wcscmp(t, last))
-            {
-                wcscpy_s(last, 80, t);
-                TbMeasure(); TbLayout();
-                InvalidateRect(h, NULL, FALSE);
-            }
-            return 0;
-        }
-        return 0;
+        return 0;                       // 采样/自愈/刷新都搬到消息窗的 1 Hz 健康拍上了，这里不再接活
     case WM_PAINT: TbPaint(); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_LBUTTONDOWN:
@@ -5702,11 +5793,15 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
         if (g_dpi < 96) g_dpi = 96;
         TbFontMake(); TbMeasure(); TbLayout(); InvalidateRect(h, NULL, FALSE);
         return 0;
+    case WM_DISPLAYCHANGE:
+        UiLog("taskbar: display change %dx%d, relay\n", (int)LOWORD(l), (int)HIWORD(l));
+        g_tbLaid = false;
+        TbShow();
+        return 0;
     case WM_SETTINGCHANGE:
         TbPickColors(); TbLayout(); InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_DESTROY:
-        KillTimer(h, 11);
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -5722,11 +5817,9 @@ static void SetShowMode(int mode, bool save)
     if (mode == 1)
     {
         TbShow();
-        SetTimer(g_tb, 11, 1000, NULL);
     }
     else
     {
-        KillTimer(g_tb ? g_tb : NULL, 11);
         TbHide();
     }
     NoteApply();
@@ -5994,6 +6087,12 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
             return 0;
         }
         return 0;
+    case WM_TIMER:
+        if (w == 12) { TbTick(); return 0; }   // 任务栏条的 1 Hz 健康拍（常驻，跟着条子消失也不停）
+        // 150 ms 的 z 序守卫：任务栏一被抬到最顶就把条子盖住，等下一拍 1 秒太久了，
+        // 人眼能看见"闪掉一下"。这里只做最便宜的那件事，不采样、不排版。
+        if (w == 13) { if (g_showMode == 1) TbRaise(); return 0; }
+        return 0;
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -6197,16 +6296,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     g_tbTaskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
     // 定制版：直接以 Shell_TrayWnd 为父窗口创建（WS_CHILD），比事后 SetParent 更稳；
     // 拿不到任务栏（Explorer 未起来）就先做成 popup，靠 TbLayout 里再挂。
-    {
-        HWND tk = SysTaskbar();
-        if (CfgEmbed() && tk)
-            g_tb = CreateWindowExW(0, CLS_TB, L"NotchMonTaskBar", WS_CHILD,
-                                   0, 0, 10, 10, tk, NULL, inst, NULL);
-    }
-    if (!g_tb)
-        g_tb = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-                               CLS_TB, L"NotchMonTaskBar", WS_POPUP,
-                               0, 0, 10, 10, NULL, NULL, inst, NULL);
+    g_tbInst = inst;
+    g_tbEmbed = CfgEmbed();          // 建窗之前就得知道走嵌入还是独立贴窗
+    g_tb = TbMake();
+    if (!g_tb) UiLog("taskbar: create failed err=%lu\n", GetLastError());
 
     g_msg = CreateWindowExW(0, CLS_MSG, L"NotchMonMsg", WS_POPUP, 0, 0, 0, 0, NULL, NULL, inst, NULL);
 
@@ -6229,8 +6322,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     TrayAdd();
     TrayHintOnce();
 
-    // 显示位置：默认按 ini 来（新装默认任务栏），失败自动降级成 overlay，仍失败就回刘海条
-    g_tbEmbed = CfgEmbed();
+    // 显示位置：默认按 ini 来（新装默认任务栏），失败留给健康拍自愈，不再一失败就降级
     EnsureDefaultIni();
     LoadGuardCfg();
     LabInit();                                   // 实验闭环：策略库 + 每 10 s 采样 + 首次体检
@@ -6242,16 +6334,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         g_showMode = mode;
         g_visible = true;
         g_autoHidden = false;
-        if (mode == 1) { TbShow(); SetTimer(g_tb, 11, 1000, NULL); }
+        if (mode == 1) TbShow();
         else TbHide();
         NoteApply();                    // 唯一闸门：任务栏/关形态下，刘海条这里就藏掉
         if (g_showMode == 1 && !IsWindowVisible(g_tb))
         {
-            UiLog("taskbar: not visible, fallback to notch\n");
-            g_showMode = 0;
-            NoteApply();
-            PushLayer();
+            // 不再一失败就把形态钉死成刘海条（那会让"明明选了任务栏、却老是跑出刘海条"）：
+            // 只记一笔，交给 1 Hz 健康拍继续试，任务栏一出现条子自己就回来。
+            UiLog("taskbar: not visible yet, will retry on health tick\n");
         }
+        SetTimer(g_msg, 12, 1000, NULL);   // 任务栏条健康拍：常驻在消息窗上，条子没了也照跳
+        SetTimer(g_msg, 13, 150, NULL);    // z 序守卫：任务栏抬高时 150 ms 内把条子抢回最顶
     }
     NmSnapPush();                  // 窗口建好就先推一份，外部工具不必等满 1 秒
 

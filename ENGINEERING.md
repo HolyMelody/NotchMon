@@ -785,3 +785,11 @@ schtasks /run /tn NotchMonUI
 - **验证**：三个 UI 编译单元分别以 `-O2 -Wall -Wextra` 编译无告警；`diag\labfreshness.cpp` 在临时数据根目录通过末档仍在缓冲、未知硬缺页被排除的回归；面板 `--selftest` 通过（20 次切页、GDI 25→25）；`restore.ps1 -Check` 通过，当前安装件仍为 5.10.7。没有部署，也未触发真实优化。真实运行面板观察受桌面通道权限阻挡。
 - **回滚**：从 Git 还原 `src/NotchMon.cpp`、`src/nm_exp.cpp`、`src/nm_exp.h`、`src/nm_panel.cpp`、`src/nm_panel.h` 与本节。
 - **功能审计补充**：`docs/产品审计处置表.md` 列出逐功能保留/收敛建议与待验收项。自动守护和自动候选派生建议后续收窄，本提交没有改变这两项的当前运行行为。
+
+## 2026-12-14 · 审计记录：纠正架构基线并补齐 Windows 内存证据
+
+- **目标**：按当前源码与本机运行状态重新审视线程预算、实验台数据语义及内存优化效果指标。
+- **改动**：更新 ARCHITECTURE.md 中过期的线程原则、采样入口、体量基线和线程职责；补记两个缺少显式退出协议的长期线程。扩展 docs/产品审计处置表.md，列入 Microsoft 工作集/WPR/RAMMap 文档、桌面 thrashing 论文、Linux/Android 页面回灌论文、论坛症状样本及 ZeroHook 等开源项目，并记录证据边界。收益门槛要求测硬缺页、读盘、前台响应、回灌和无动作对照，不以回收 MB 作为成效。
+- **决定与取舍**：本轮只改审计文档，没有删除功能、改变自动守护行为或运行会影响机器内存状态的清理测试。论文中的旧 Windows XP 和 Linux/Android 结果不外推为现代 Windows 产品收益。论坛与项目 README 只作问题线索。WPR Reference Set 会清空系统工作集并改变被测状态，不作为正常产品动作对照。
+- **验证**：desktop-tree skill 的 doctor 只读检查 16 项通过、1 项可选 OCR 提醒、0 失败；NotchMon 窗口 UIA 观察因私有文件 DACL 返回 PERM_DENIED。nm.exe status --json 与 NotchMon.exe /status --json 分别读到版本 5.10.7 的同一共享快照，年龄约 625 ms 与 515 ms；samples.csv 修改时间 11:53:40。源码行数复核为 7,828 / 3,664 / 1,937。没有重建或部署二进制。回归测试与 restore.ps1 -Check 尚未在本条记录中重跑。
+- **回滚**：仅回滚 ARCHITECTURE.md、docs/产品审计处置表.md 和本记录即可；没有运行数据、配置或二进制改动。

@@ -1575,7 +1575,7 @@ static void RunHidden(const wchar_t* cmd);
 // CREATE_NO_WINDOW：不弹黑框（否则黑框会盖在脚本最后弹出的汇总框上面）
 // 把卡住的计划任务实例收掉。任务实例要是死在半路，状态会一直是 Running，
 // 之后每次 /run 都被系统忽略 —— 表现就是“点了没反应”，所以看门狗超时后先 /end 复位。
-static void DoOptimizeFast(void);
+static int DoOptimizeFast(void);
 
 // 深度扫描（旧脚本那条路）：慢（可能几十秒到几分钟），但会真的评估、关闭闲进程。
 // 顶部气泡动画由调用方点灯，这里只管拉脚本。
@@ -1605,7 +1605,7 @@ static void KillTaskInstance(void)
     }
 }
 
-static void DoOptimize(void)
+static int DoOptimize(void)
 {
     // 分段计时（取证，常驻）：这个处理器是"点下去那一下"的全部代价所在。
     // 5.10.4 那次 8 核满载复现里，WM_HOTKEY 这一条消息在处理器里吃了 11.5 秒
@@ -1643,7 +1643,7 @@ static void DoOptimize(void)
             UiLog("slow optimize %lu ms（visual=%lu gate=%lu toast=%lu card=%lu busy）\n",
                   (unsigned long)(_mC - _t0), (unsigned long)(_mA - _t0), (unsigned long)(_mB - _mA),
                   (unsigned long)(_mB - _mA), (unsigned long)(_mC - _mB));
-        return;
+        return 0;
     }
 
     DWORD now0 = GetTickCount();
@@ -1653,7 +1653,7 @@ static void DoOptimize(void)
         UiLog("optimize cool 10s\n");
         wcsncpy_s(g_optNote, 96, L"刚优化过，10 秒后再试", _TRUNCATE); g_optNoteAt = GetTickCount();
         PanToast(L"刚优化过，10 秒后再试");
-        return;
+        return 0;
     }
     g_lastOpt = now0 ? now0 : 1;
     g_optNote[0] = 0; g_optNoteAt = 0;
@@ -1674,13 +1674,14 @@ static void DoOptimize(void)
     CardPaint();
     _mF = GetTickCount();
 
-    DoOptimizeFast();                            // 快车道：在这只进程里直接清，秒级出结果
+    int accepted = DoOptimizeFast();                            // 快车道：在这只进程里直接清，秒级出结果
     _mG = GetTickCount();
     if (_mG - _t0 >= 300)
         UiLog("slow optimize %lu ms（visual=%lu toast=%lu card=%lu prog=%lu text=%lu paint=%lu fast=%lu）\n",
               (unsigned long)(_mG - _t0), (unsigned long)(_mA - _t0), (unsigned long)(_mB - _mA),
               (unsigned long)(_mC - _mB), (unsigned long)(_mD - _mC), (unsigned long)(_mE - _mD),
               (unsigned long)(_mF - _mE), (unsigned long)(_mG - _mF));
+    return accepted;
 }
 
 static bool FileStampOf(const wchar_t* p, FILETIME* out)
@@ -3621,7 +3622,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
     return 0;
 }
 
-static void DoOptimizeFast(void)
+static int DoOptimizeFast(void)
 {
     HANDLE th = CreateThread(NULL, 256 * 1024, OptFastThread, NULL, 0, NULL);
     if (!th)
@@ -3629,7 +3630,9 @@ static void DoOptimizeFast(void)
         UiLog("fast lane: thread failed %lu\n", GetLastError());
         InterlockedExchange(&g_fastBusy, 0);
     }
-    else CloseHandle(th);
+    if (!th) return 0;
+    CloseHandle(th);
+    return 1;
 }
 
 // 静默跑一条命令（schtasks /run 之类），不弹黑框
@@ -4609,8 +4612,7 @@ static int PanelOptRun(void)
 // 拒绝时 DoOptimize 会写 g_optNote，面板把原因直接印在按钮下面，不再"点了没反应"。
 static int PanelFastRun(void)
 {
-    DoOptimize();
-    return 1;
+    return DoOptimize();
 }
 
 static void PdhInit(void)
@@ -5420,6 +5422,9 @@ static int       g_labAppliedMin = -1;
 static int       g_labCurve[96];
 static long long g_labCurveT[96];
 static int       g_labCurveN = 0, g_labApplyIdx = -1;
+static NmActionRow g_labActions[6], g_labViewActions[6];
+static int g_labActionN = 0;
+static long long g_labAppliedAt = 0;
 static wchar_t   g_labMsg[200] = L"";
 static int       g_labMsgKind = 0;
 static wchar_t   g_labHint[240] = L"";
@@ -5609,11 +5614,15 @@ static void LabTickIo(void)
         n = ExpList(rows, EXP_PROF_MAX);
         ExpCurrent(cur, 28);
         int curveN = ExpCurve(curve, curveT, 96, &applyIdx);
+        NmActionRow actions[6] = {};
+        int actionN = ExpRecentActions(actions, 6);
         long long ap0 = ExpAppliedAt();
         appliedMin = (ap0 > 0) ? (int)(((long long)time(NULL) - ap0) / 60) : -1;
         EnterCriticalSection(IoCs());
         memcpy(g_labRows, rows, sizeof(rows));
         g_labN = n;
+        memcpy(g_labActions, actions, sizeof(actions));
+        g_labActionN = actionN; g_labAppliedAt = ap0;
         memcpy(g_labCur, cur, sizeof(cur));
         g_labAppliedMin = appliedMin;
         memcpy(g_labCurve, curve, sizeof(curve));
@@ -5948,6 +5957,9 @@ static void Panel2Pull(NmPanelInput* in)
         EnterCriticalSection(IoCs());
         memcpy(g_labViewRows, g_labRows, sizeof(g_labViewRows));
         g_labViewN = g_labN;
+        memcpy(g_labViewActions, g_labActions, sizeof(g_labViewActions));
+        in->labActions = g_labViewActions;
+        in->labActionN = g_labActionN; in->labAppliedAt = g_labAppliedAt;
         memcpy(g_labViewCur, g_labCur, sizeof(g_labViewCur));
         g_labViewAppliedMin = g_labAppliedMin;
         memcpy(g_labViewCurve, g_labCurve, sizeof(g_labViewCurve));

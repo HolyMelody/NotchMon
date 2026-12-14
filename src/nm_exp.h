@@ -88,6 +88,10 @@ int  ExpExport(wchar_t* outDir, int cap);
 void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
                int commitMB, int cpuPct, int queue, const char* scen);
 void ExpSampleFlush(void);      // 导出/退出前强制把攒着的行写掉
+// 最新采样时间（unix 秒，包含尚未落盘的采样）；0=从未采样。
+long long ExpLatestSampleAt(void);
+// 策略库文件最近更新时间（unix 秒）；0=尚无策略文件。
+long long ExpProfilesUpdatedAt(void);
 void ExpAction(const char* kind, const char* target, int ok, int mb);
 int  ExpLastAction(const char* kind, int* ok, int* mb, long long* ts);   // 1 = 找到该 kind 的最后一条
 
@@ -113,6 +117,9 @@ int  ExpActAbort(void);
 int  ExpActSweepStale(int minAgeSec);
 void ExpActFinalize(void);
 int  ExpActLast(NmActionRow* out);
+// 最近 cap 条动作，按时间倒序（最新在前）；返回实际条数。
+// state 复用动作账 ok 列：1=通过联合判据，0=未通过，-1=观察窗尚未结算。
+int  ExpRecentActions(NmActionRow* out, int cap);
 
 // 曲线：最近 cap 档可用内存；ts 回填每档的 unix 秒（可为 nullptr，面板靠它判断档）；
 // applyIdx 回填「生效点」所在槽（-1=不在窗口内）

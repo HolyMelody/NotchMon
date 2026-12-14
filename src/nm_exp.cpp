@@ -490,8 +490,17 @@ static void SamplesSchema(void)
 static std::string s_sampPend;
 static int         s_sampN = 0;
 static long long   s_sampAt = 0;
+static volatile LONG64 s_latestSampleAt = 0;
 
-void ExpSampleFlush(void)
+static CRITICAL_SECTION* SampCs(void)
+{
+    static CRITICAL_SECTION cs;
+    static bool once = (InitializeCriticalSection(&cs), true);
+    (void)once;
+    return &cs;
+}
+
+static void ExpSampleFlushImpl(void)
 {
     if (!s_ready || s_sampN == 0) return;
     SamplesSchema();
@@ -500,27 +509,88 @@ void ExpSampleFlush(void)
         std::string h = std::string(SAMP_HEADER) + "\r\n";
         WriteAll(p, h);
     }
-    // 16 MB 上限：到这里已经能覆盖 50 小时以上；满了就不再长，导出会把明细取走
     AppendLine(p, s_sampPend, 16LL * 1024 * 1024);
     s_sampPend.clear();
     s_sampN = 0;
     s_sampAt = Now();
 }
 
+static int LoadPendingSamples(Samp* out, int cap)
+{
+    if (!out || cap <= 0 || s_sampPend.empty()) return 0;
+    int n = 0; size_t pos = 0;
+    while (pos < s_sampPend.size() && n < cap) {
+        size_t e = s_sampPend.find('\n', pos);
+        if (e == std::string::npos) e = s_sampPend.size();
+        std::string line = s_sampPend.substr(pos, e - pos);
+        pos = (e < s_sampPend.size()) ? e + 1 : e;
+        if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        if (line.empty()) continue;
+        std::vector<std::string> c; SplitCSV(line, &c);
+        if (c.size() < 8 || _atoi64(c[0].c_str()) <= 0) continue;
+        Samp& s = out[n++];
+        s.t = _atoi64(c[0].c_str()); s.avail = atoi(c[1].c_str());
+        s.standby = atoi(c[2].c_str()); s.free = atoi(c[3].c_str());
+        s.hf = atoi(c[4].c_str()); s.commit = atoi(c[5].c_str());
+        s.cpu = atoi(c[6].c_str()); s.queue = atoi(c[7].c_str());
+    }
+    return n;
+}
+
+long long ExpLatestSampleAt(void)
+{
+    return InterlockedCompareExchange64(&s_latestSampleAt, 0, 0);
+}
+
+long long ExpProfilesUpdatedAt(void)
+{
+    if (!s_ready) return 0;
+    wchar_t p[520]; P(p, 520, L"data\\profiles.csv");
+    WIN32_FILE_ATTRIBUTE_DATA d; ULARGE_INTEGER latest; latest.QuadPart = 0;
+    if (GetFileAttributesExW(p, GetFileExInfoStandard, &d)) {
+        latest.LowPart = d.ftLastWriteTime.dwLowDateTime;
+        latest.HighPart = d.ftLastWriteTime.dwHighDateTime;
+    }
+    P(p, 520, L"data\\params_*.json");
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(p, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            ULARGE_INTEGER t; t.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            if (t.QuadPart > latest.QuadPart) latest = t;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    const ULONGLONG epoch = 116444736000000000ULL;
+    return latest.QuadPart > epoch ? (long long)((latest.QuadPart - epoch) / 10000000) : 0;
+}
+
+void ExpSampleFlush(void)
+{
+    CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
+    ExpSampleFlushImpl();
+    LeaveCriticalSection(cs);
+}
+
 void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
                int commitMB, int cpuPct, int queue, const char* scen)
 {
     if (!s_ready) return;
+    CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
+    long long sampleAt = Now();
+    InterlockedExchange64(&s_latestSampleAt, sampleAt);
     // 攒批：10 s 一档、攒满 6 档（≈1 分钟）或超过 60 秒才开关一次文件。
     // 代价：进程被硬杀时最多丢 60 秒；动作账的前窗只要 6 档，召回不受影响。
     char line[160];
     _snprintf_s(line, sizeof(line), _TRUNCATE, "%lld,%d,%d,%d,%d,%d,%d,%d,%s\r\n",
-                Now(), availMB, standbyMB, freeMB, hardfault, commitMB, cpuPct, queue,
+                sampleAt, availMB, standbyMB, freeMB, hardfault, commitMB, cpuPct, queue,
                 (scen && scen[0]) ? scen : "-");
     if (s_sampN == 0) s_sampAt = Now();
     s_sampPend += line;
     ++s_sampN;
-    if (s_sampN >= 6 || Now() - s_sampAt >= 60) ExpSampleFlush();
+    if (s_sampN >= 6 || Now() - s_sampAt >= 60) ExpSampleFlushImpl();
+    LeaveCriticalSection(cs);
 }
 
 void ExpAction(const char* kind, const char* target, int ok, int mb)
@@ -593,11 +663,14 @@ int ExpLastAction(const char* kind, int* ok, int* mb, long long* ts)
 int ExpCurve(int* out, long long* ts, int cap, int* applyIdx)
 {
     if (applyIdx) *applyIdx = -1;
-    if (!s_ready) return 0;
+    if (!s_ready || !out) return 0;
     int maxN = (cap > 0) ? cap : 0;
     if (maxN <= 0) return 0;
-    std::vector<Samp> v((size_t)(maxN * 2));
+    std::vector<Samp> v((size_t)(maxN * 2 + 6));
+    CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
     int n = LoadSamples(v.data(), maxN * 2);
+    n += LoadPendingSamples(v.data() + n, 6);
+    LeaveCriticalSection(cs);
     if (n <= 0) return 0;
     int start = (n > maxN) ? (n - maxN) : 0;
     int k = 0;
@@ -663,6 +736,8 @@ int ExpInit(const wchar_t* root)
     if (!Exists(p)) WriteAll(p, std::string("run,applied_at,ver,prev\r\n"));
 
     s_ready = true;
+    Samp latest; int sampleN = LoadSamples(&latest, 1);
+    InterlockedExchange64(&s_latestSampleAt, sampleN ? latest.t : 0);
     ExpRetention();
     return 1;
 }
@@ -1757,36 +1832,38 @@ static void ExpActFinalizeImpl(void)
     }
 }
 
-static int ExpActLastImpl(NmActionRow* out)
+static void ExpActionRowParse(const std::vector<std::string>& c, NmActionRow* out)
 {
-    if (!s_ready || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    out->t0 = _atoi64(c[0].c_str()); out->t1 = _atoi64(c[1].c_str());
+    strncpy_s(out->kind, sizeof(out->kind), c[2].c_str(), _TRUNCATE);
+    strncpy_s(out->ver, sizeof(out->ver), c[3].c_str(), _TRUNCATE);
+    out->avail0 = atoi(c[4].c_str()); out->sb0 = atoi(c[5].c_str());
+    out->avail1 = atoi(c[6].c_str()); out->sb1 = atoi(c[7].c_str());
+    out->cpuB = atoi(c[8].c_str()); out->cpuA = atoi(c[9].c_str());
+    out->cpuPeak = atoi(c[10].c_str()); out->ok = atoi(c[11].c_str());
+    out->mb = atoi(c[12].c_str()); out->sec = atoi(c[13].c_str());
+    out->fz0 = out->fz1 = out->hf0 = out->hf1 = -1;
+    if (c.size() >= 17) { out->fz0 = atoi(c[15].c_str()); out->fz1 = atoi(c[16].c_str()); }
+    if (c.size() >= 19) { out->hf0 = atoi(c[17].c_str()); out->hf1 = atoi(c[18].c_str()); }
+    out->scen[0] = 0;
+    if (c.size() >= 15) strncpy_s(out->scen, sizeof(out->scen), c[14].c_str(), _TRUNCATE);
+}
+
+static int ExpRecentActionsImpl(NmActionRow* out, int cap)
+{
+    if (!s_ready || !out || cap <= 0) return 0;
     wchar_t p[520]; P(p, 520, L"data\\actions.csv");
     std::string text; if (!ReadAll(p, &text)) return 0;
     std::vector<std::string> lines; ActSplitAll(text, &lines);
-    for (size_t i = lines.size(); i > 1; --i)
+    int n = 0;
+    for (size_t i = lines.size(); i > 1 && n < cap; --i)
     {
-        std::vector<std::string> c;
-        SplitCSV(lines[i - 1], &c);
-        if (c.size() < 14) continue;
-        memset(out, 0, sizeof(*out));
-        out->t0 = _atoi64(c[0].c_str());
-        out->t1 = _atoi64(c[1].c_str());
-        strncpy_s(out->kind, sizeof(out->kind), c[2].c_str(), _TRUNCATE);
-        strncpy_s(out->ver, sizeof(out->ver), c[3].c_str(), _TRUNCATE);
-        out->avail0 = atoi(c[4].c_str()); out->sb0 = atoi(c[5].c_str());
-        out->avail1 = atoi(c[6].c_str()); out->sb1 = atoi(c[7].c_str());
-        out->cpuB = atoi(c[8].c_str()); out->cpuA = atoi(c[9].c_str());
-        out->cpuPeak = atoi(c[10].c_str());
-        out->ok = atoi(c[11].c_str()); out->mb = atoi(c[12].c_str());
-        out->sec = atoi(c[13].c_str());
-        out->fz0 = out->fz1 = out->hf0 = out->hf1 = -1;
-        if (c.size() >= 17) { out->fz0 = atoi(c[15].c_str()); out->fz1 = atoi(c[16].c_str()); }
-        if (c.size() >= 19) { out->hf0 = atoi(c[17].c_str()); out->hf1 = atoi(c[18].c_str()); }
-        out->scen[0] = 0;
-        if (c.size() >= 15) strncpy_s(out->scen, sizeof(out->scen), c[14].c_str(), _TRUNCATE);
-        return 1;
+        std::vector<std::string> c; SplitCSV(lines[i - 1], &c);
+        if (c.size() < 14 || _atoi64(c[0].c_str()) <= 0) continue;
+        ExpActionRowParse(c, &out[n++]);
     }
-    return 0;
+    return n;
 }
 
 // 一把临界区：这两张表是"界面 1 Hz 回填"与"快车道线程写行"共用的，不能各写各的
@@ -1822,7 +1899,14 @@ void ExpActFinalize(void)
 int ExpActLast(NmActionRow* out)
 {
     CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
-    int r = ExpActLastImpl(out);
+    int r = ExpRecentActionsImpl(out, 1);
+    LeaveCriticalSection(cs); return r;
+}
+
+int ExpRecentActions(NmActionRow* out, int cap)
+{
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    int r = ExpRecentActionsImpl(out, cap);
     LeaveCriticalSection(cs); return r;
 }
 

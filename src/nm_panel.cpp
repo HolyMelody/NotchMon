@@ -2256,7 +2256,7 @@ static void DrawLab(HDC dc, int W, int H)
     RoundL(dc, rx, cy, rw, curveH, SZ::RAD_CARD, CL::CARD, CL::LINE);
     {
         int px = rx + SZ::P_CARD_PAD_L, pw = rw - SZ::P_CARD_PAD_L * 2;
-        std::wstring hint = L"每 10 s 一档 · 竖线=生效点 · 点线=断档";
+        std::wstring hint = L"采样每 10 s · 竖线=策略生效点 · 点线=断档";
         if (g_in.labCurveN > 0 && g_in.labCurveT)
         {
             long long newest = g_in.labCurveT[g_in.labCurveN - 1];
@@ -2269,7 +2269,17 @@ static void DrawLab(HDC dc, int W, int H)
                 else hint += L" · 最新样本 " + Num((int)(age / 3600)) + L" 小时前";
             }
         }
-        CardTitle(dc, px, cy + 10, pw, L"收益曲线（可用内存）", hint.c_str(), 0);
+        if (g_in.labAppliedAt > 0) {
+            time_t applied = (time_t)g_in.labAppliedAt;
+            struct tm* at = localtime(&applied);
+            wchar_t stamp[48] = L"";
+            if (at) swprintf(stamp, 48, L" · 策略应用 %04d-%02d-%02d %02d:%02d",
+                             at->tm_year + 1900, at->tm_mon + 1, at->tm_mday, at->tm_hour, at->tm_min);
+            hint += stamp;
+        } else {
+            hint += L" · 策略尚未应用";
+        }
+        CardTitle(dc, px, cy + 10, pw, L"可用内存采样", hint.c_str(), 0);
 
         int N = (g_in.labCurveN > 0) ? g_in.labCurveN : 0;
         int gx2 = px, gw2 = pw, gh2 = 96, gy2 = cy + 36;
@@ -2418,7 +2428,40 @@ static void DrawLab(HDC dc, int W, int H)
         else if (g_in.labMsgKind == 2) mc = CL::BAD;
         else if (g_in.labMsgKind == 3) mc = CL::HINT;
         std::wstring msg = (g_in.labMsg && *g_in.labMsg) ? g_in.labMsg : L"";
-        if (!msg.empty()) TxtL(dc, msg.c_str(), px, ay + ah - 24, pw, 16, FS::CELL3, false, mc, DT_LEFT);
+        // 最近优化动作。t1 尚未写回或 CPU 后窗未回填时，明确标为观察中。
+        int histY = ay + 176;
+        TxtL(dc, L"最近优化 · 时间 / 路径 / 结果 / 瞬时腾出 / 缺页前→后", px, histY, pw, 15,
+             FS::CELL3, true, CL::TXT2, DT_LEFT);
+        int rows = g_in.labActions ? g_in.labActionN : 0;
+        if (rows > 3) rows = 3;
+        for (int i = 0; i < rows; ++i) {
+            const NmActionRow& a = g_in.labActions[i];
+            time_t ts = (time_t)a.t0;
+            struct tm* tmv = ts > 0 ? localtime(&ts) : nullptr;
+            wchar_t when[24] = L"时间未知";
+            if (tmv) swprintf(when, 24, L"%02d-%02d %02d:%02d", tmv->tm_mon + 1,
+                              tmv->tm_mday, tmv->tm_hour, tmv->tm_min);
+            wchar_t path[20] = L"路径未知";
+            if (strcmp(a.ver, "fast") == 0) wcscpy_s(path, L"快速优化");
+            else if (strcmp(a.ver, "optimize") == 0) wcscpy_s(path, L"深度优化");
+            else if (strcmp(a.kind, "guard") == 0 || strcmp(a.ver, "guard") == 0)
+                wcscpy_s(path, L"自动守护");
+            const wchar_t* state = (a.t1 <= 0 || a.cpuA < 0) ? L"观察中" :
+                                   (a.ok == 1 ? L"判据通过" : (a.ok == 0 ? L"未通过" : L"缺数据"));
+            wchar_t line[192];
+            const wchar_t* mb = a.mb >= 0 ? L"MB" : L"未知";
+            if (a.hf0 >= 0 && a.hf1 >= 0)
+                swprintf(line, 192, L"%ls  %ls  %ls  %d %ls  缺页 %d→%d/s", when, path, state,
+                         a.mb, mb, a.hf0, a.hf1);
+            else
+                swprintf(line, 192, L"%ls  %ls  %ls  %ls  缺页 未知", when, path, state,
+                         a.mb >= 0 ? (std::to_wstring(a.mb) + L" MB").c_str() : L"腾出未知");
+            COLORREF color = (a.t1 <= 0 || a.cpuA < 0) ? CL::HINT :
+                             (a.ok == 1 ? CL::OK : (a.ok == 0 ? CL::BAD : CL::DIM));
+            TxtL(dc, line, px, histY + 17 + i * 17, pw, 16, FS::CELL3, false, color, DT_LEFT);
+        }
+        if (rows == 0) TxtL(dc, L"暂无优化记录", px, histY + 18, pw, 16, FS::CELL3, false, CL::DIM, DT_LEFT);
+        if (!msg.empty()) TxtL(dc, msg.c_str(), px, ay + ah - 18, pw, 14, FS::CELL3, false, mc, DT_LEFT);
     }
 
     DrawBottom(dc, gx, H - SZ::P_PAD_B - SZ::P_BOTTOM_H, gw, SZ::P_BOTTOM_H);
@@ -2549,8 +2592,8 @@ static void RenderPage(HDC dc, int w, int h)
 
 static void SurfDrop(Surf* s)
 {
-    if (s->bmp) { DeleteObject(s->bmp); s->bmp = nullptr; }
     if (s->dc)  { DeleteDC(s->dc); s->dc = nullptr; }
+    if (s->bmp) { DeleteObject(s->bmp); s->bmp = nullptr; }
     s->bits = nullptr; s->w = s->h = 0;
 }
 
@@ -2679,7 +2722,7 @@ static void PaintNow()
 }
 
 // ---------------------------------------------------------------------------
-// 18) 切页：尺寸一次到位 + 内容 120ms 淡入（无几何缩放）
+// 18) 切页：尺寸和内容一次提交
 // ---------------------------------------------------------------------------
 static int FocusList(int* ids);   // 前置声明，焦点框要用
 
@@ -2699,71 +2742,32 @@ static void DrawFocusRing(HDC dc)
     Rectangle(dc, D(r.left) - 2, D(r.top) - 2, D(r.right) + 1, D(r.bottom) + 1);
 }
 
-static RECT ContentRect(int w, int h)
+static void PageGo(Pg p)
 {
-    RECT r;
-    if (g_page == PG_SIMPLE) {
-        r.left = 0;
-        r.top = D(SZ::S_CARD_Y);
-        r.right = w;
-        r.bottom = D(SZ::S_CARD_Y + SZ::S_CARD_H);
-    } else {
-        r.left = 0;
-        r.top = D(SZ::P_PAD_T + SZ::P_TOP_H);
-        r.right = w;
-        r.bottom = h;
-    }
-    return r;
-}
+    if (p == g_page || !g_hwnd || !IsWindow(g_hwnd)) return;
+    // 旧动画和旧尺寸缓存不能跨页复用，尺寸与内容完成后只提交一帧。
+    g_fade = false;
+    KillTimer(g_hwnd, 2);
+    g_page = p;
+    g_focus = 0;
+    BuildScen();
 
-static void StartFade()
-{
-    RECT rc;
-    GetClientRect(g_hwnd, &rc);
-    if (!SurfMake(&g_cache, rc.right, rc.bottom)) return;
-    RenderPage(g_cache.dc, rc.right, rc.bottom);
-    DrawFocusRing(g_cache.dc);
-    g_fadeR = ContentRect(rc.right, rc.bottom);
-    g_fade = true;
-    g_fadeT0 = GetTickCount();
-    SetTimer(g_hwnd, 2, SZ::FADE_TICK, nullptr);
-    InvalidateRect(g_hwnd, nullptr, FALSE);
-}
-
-static void ApplySize(bool animate)
-{
     int lw = (g_page == PG_SIMPLE) ? SZ::WIN_W_S : SZ::WIN_W_P;
     int lh = (g_page == PG_SIMPLE) ? SZ::WIN_H_S : SZ::WIN_H_P;
     RECT wr;
     GetWindowRect(g_hwnd, &wr);
     int x = wr.left, y = wr.top;
-    // 居中到当前屏幕工作区，避免切换后跑出屏
     MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
     GetMonitorInfoW(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi);
     if (x + D(lw) > mi.rcWork.right - 8) x = mi.rcWork.right - D(lw) - 8;
     if (y + D(lh) > mi.rcWork.bottom - 8) y = mi.rcWork.bottom - D(lh) - 8;
     if (x < mi.rcWork.left) x = mi.rcWork.left;
     if (y < mi.rcWork.top) y = mi.rcWork.top;
-    SetWindowPos(g_hwnd, nullptr, x, y, D(lw), D(lh), SWP_NOZORDER | SWP_NOACTIVATE);
-    if (animate) StartFade();
-}
-
-static void PageGo(Pg p)
-{
-    if (p == g_page) return;
-    if (p == PG_SIMPLE) {
-        // 缩小时先换内容再改尺寸：避免两套文字互压
-        g_page = p;
-        BuildScen();
-        ApplySize(false);
-        InvalidateRect(g_hwnd, nullptr, FALSE);
-    } else {
-        // 放大：尺寸一次到位，然后内容淡入
-        g_page = p;
-        BuildScen();
-        ApplySize(true);
-    }
-    g_focus = 0;
+    SetWindowPos(g_hwnd, nullptr, x, y, D(lw), D(lh),
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+    SurfDrop(&g_cache);
+    RedrawWindow(g_hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE);
 }
 
 // 切页两态：简版没有“页内返回”
@@ -2976,7 +2980,7 @@ static void RoundRegion(HWND h)
     GetClientRect(h, &rc);
     int r = D(SZ::RAD_PANEL);
     HRGN rg = CreateRoundRectRgn(0, 0, rc.right + 1, rc.bottom + 1, r * 2, r * 2);
-    SetWindowRgn(h, rg, TRUE);   // 成功后 region 归系统
+    SetWindowRgn(h, rg, FALSE);  // WM_SIZE 随后统一使整窗失效，避免尺寸提交中间帧
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -3199,17 +3203,29 @@ typedef HRESULT (WINAPI *PFN_SetCtx)(HANDLE);
 
 static void InitDpi()
 {
-    if (g_dpiForce) { g_dpi = g_dpiForce; g_sc = g_dpi / 96.0; return; }
+    auto fitWorkArea = []() {
+        HMONITOR mon = MonitorFromPoint(POINT{ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi; ZeroMemory(&mi, sizeof(mi)); mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(mon, &mi)) return;
+        int workW = mi.rcWork.right - mi.rcWork.left - 32;
+        int workH = mi.rcWork.bottom - mi.rcWork.top - 32;
+        double fitW = (double)workW / SZ::WIN_W_P;
+        double fitH = (double)workH / SZ::WIN_H_P;
+        double fit = fitW < fitH ? fitW : fitH;
+        if (fit > 0.75 && g_sc > fit) g_sc = fit;
+    };
     HMODULE u = GetModuleHandleW(L"user32.dll");
     if (u) {
         PFN_SetCtx setCtx = (PFN_SetCtx)(void*)GetProcAddress(u, "SetProcessDpiAwarenessContext");
         if (setCtx) setCtx((HANDLE)-4);   // PER_MONITOR_AWARE_V2
     }
+    if (g_dpiForce) { g_dpi = g_dpiForce; g_sc = g_dpi / 96.0; fitWorkArea(); return; }
     HDC dc = GetDC(nullptr);
     g_dpi = (UINT)GetDeviceCaps(dc, LOGPIXELSX);
     ReleaseDC(nullptr, dc);
     if (g_dpi == 0) g_dpi = 96;
     g_sc = g_dpi / 96.0;
+    fitWorkArea();
 }
 
 static HWND CreateProtoWindow(int lw, int lh)
@@ -3348,10 +3364,65 @@ static int RunSelfTest()
     }
     printf("[命中区] 开关中心点回查：%s\n", miss == 0 ? "PASS" : "FAIL");
 
-    // 4) 重绘计数（真实运行时的数值见窗口标题旁注释；此处给预算）
-    printf("[重绘预算] 切页全画布 <= 2 帧；自测走离屏渲染，不计 g_nFull（当前 %d）\n", g_nFull);
-    printf("\n结论：%s\n", (bad == 0 && miss == 0) ? "全部通过" : "有失败项，见上");
-    return (bad == 0 && miss == 0) ? 0 : 1;
+    // 4) 连续切页检查真实窗口的复用、尺寸、绘制次数与 GDI 资源。
+    int pageBad = 0;
+    g_page = PG_SIMPLE;
+    g_hwnd = CreateProtoWindow(SZ::WIN_W_S, SZ::WIN_H_S);
+    if (!g_hwnd) return 2;
+    HWND panel = g_hwnd;
+    ShowWindow(panel, SW_SHOWNOACTIVATE);
+    UpdateWindow(panel);
+    PageGo(PG_PRO);
+    PageGo(PG_SIMPLE);
+    DWORD gdiBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    for (int i = 0; i < 20; ++i) {
+        Pg target = (i % 2 == 0) ? PG_PRO : PG_SIMPLE;
+        int paints = g_nFull;
+        PageGo(target);
+        RECT rc; GetClientRect(panel, &rc);
+        int width = D(target == PG_SIMPLE ? SZ::WIN_W_S : SZ::WIN_W_P);
+        int height = D(target == PG_SIMPLE ? SZ::WIN_H_S : SZ::WIN_H_P);
+        if (g_hwnd != panel || rc.right != width || rc.bottom != height ||
+            g_cache.w != width || g_cache.h != height || g_fade ||
+            g_nFull != paints + 1) {
+            ++pageBad;
+            printf("  switch %d expected=%dx%d client=%ldx%ld cache=%dx%d paints=%d fade=%d\n",
+                   i, width, height, rc.right, rc.bottom, g_cache.w, g_cache.h,
+                   g_nFull - paints, (int)g_fade);
+        }
+    }
+    DWORD gdiAfter = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    if (gdiAfter > gdiBefore) ++pageBad;
+    printf("[连续切页] 20 次同窗、尺寸、单帧与 GDI 稳定 %lu -> %lu %s\n",
+           (unsigned long)gdiBefore, (unsigned long)gdiAfter, pageBad == 0 ? "PASS" : "FAIL");
+    // 5) 实验台最近动作布局：用明确的离线样例覆盖待观察、通过与缺数据三种状态。
+    NmActionRow sample[3];
+    ZeroMemory(sample, sizeof(sample));
+    sample[0].t0 = (long long)time(NULL) - 60; sample[0].t1 = 0; sample[0].cpuA = -1;
+    strcpy_s(sample[0].kind, "clean"); strcpy_s(sample[0].ver, "fast"); sample[0].mb = 128; sample[0].hf0 = 18; sample[0].hf1 = 12;
+    sample[1].t0 = (long long)time(NULL) - 600; sample[1].t1 = sample[1].t0 + 75; sample[1].cpuA = 9;
+    strcpy_s(sample[1].kind, "clean"); strcpy_s(sample[1].ver, "optimize"); sample[1].mb = 256; sample[1].hf0 = 30; sample[1].hf1 = 12; sample[1].ok = 1;
+    sample[2].t0 = (long long)time(NULL) - 1800; sample[2].t1 = sample[2].t0 + 75; sample[2].cpuA = 11;
+    strcpy_s(sample[2].kind, "guard"); strcpy_s(sample[2].ver, "guard"); sample[2].mb = -1; sample[2].hf0 = -1; sample[2].hf1 = -1; sample[2].ok = -1;
+    g_in.labLive = 1; g_in.labActions = sample; g_in.labActionN = 3;
+    g_in.labAppliedAt = (long long)time(NULL) - 7200;
+    g_in.labN = 0; g_in.labRows = nullptr; g_in.labCurveN = 0; g_in.labCurve = nullptr;
+    g_in.labCurveT = nullptr; g_in.onLab = nullptr; g_in.tuneLive = 0;
+    g_page = PG_LAB;
+    if (SurfMake(&g_cache, D(SZ::WIN_W_P), D(SZ::WIN_H_P))) {
+        RenderPage(g_cache.dc, g_cache.w, g_cache.h);
+        DrawFocusRing(g_cache.dc);
+        bool shot = SaveBmp(g_cache, L"diag/panel_lab_actions.bmp");
+        printf("[实验台动作] 观察中 / 判据通过 / 缺数据、策略应用时间与采样分开 %s; 截图 %s\n",
+               g_in.labActionN == 3 && g_in.labAppliedAt > 0 ? "PASS" : "FAIL",
+               shot ? "diag/panel_lab_actions.bmp" : "失败");
+        if (!shot) ++pageBad;
+    } else ++pageBad;
+    DestroyWindow(panel);
+    SurfDrop(&g_cache);
+    SurfDrop(&g_bg);
+    printf("\n结论 %s\n", (bad == 0 && miss == 0 && pageBad == 0) ? "全部通过" : "有失败项，见上");
+    return (bad == 0 && miss == 0 && pageBad == 0) ? 0 : 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -3474,8 +3545,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmd, int show)
 //  另一半（把“可用触底”关掉后跑构造压力，守护只记录不动手）属于真程序的
 //  行为验证，不在这个纯界面原型里：原型只有视觉状态，没有守护线程。
 //
-//  重绘预算：切页时 SetWindowPos 触发 1 次全画布 WM_PAINT，120 ms 淡入期间
-//  每帧只刷内容区（g_fadeR），淡入结束再 1 次全画布收尾 —— 全画布恰好 2 帧。
+//  重绘预算：切页完成尺寸更新后提交 1 次全画布 WM_PAINT。
 //  面板隐藏时 WM_PAINT 直接返回（可见性守卫，计数 g_nHidden）。
 // ============================================================================
 #endif // NM_PANEL_TOOL

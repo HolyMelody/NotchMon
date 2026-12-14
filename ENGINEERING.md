@@ -767,3 +767,12 @@ schtasks /run /tn NotchMonUI
 - **验证**：完整 UI 三单元链接成功，三个单元分别以 `-O2 -Wall -Wextra` 编译且零输出；`restore.ps1 -Check` 用于核对源码基线与备份。运行时并发触发尚未实测。新 `NotchMon.exe` 为 645,120 B，SHA-256 `7E8C7E8D1D0D0147B5FFBA515601429336CEB631B42218247A3571B7E3050C52`。
 - **回滚**：还原本节源代码、`restore.ps1`、`src/backup/new/NotchMon.exe` 与主目录构建产物；无需回滚用户数据。
 - **发布补充验证（2026-12-14）**：计划任务启动 5.10.6 后，`NotchMon.exe /status --json` 返回 `source=snapshot`、年龄 46–312 ms、`ui_running=true`、`elevated=true`、`temp_source=sens`；`nm.exe status --json` 同样读取快照。`guard.log` 有本次进程 `agent | 首拍`，计时器链路已实跑，但该拍识别到在算=0，正数面板值未单独验收。`nm.exe` 重新编译为 27,136 B / SHA-256 `C01FD051D303921769347EB37BC587B63C722E74325807D2BBF3B8D9EFF8890B`，任务栏可见性补丁后的 `NotchMon.exe` 为 645,120 B / SHA-256 `7E8C7E8D1D0D0147B5FFBA515601429336CEB631B42218247A3571B7E3050C52`，并同步 `src/backup/new/` 与 restore 指纹。完整安装包 996,352 B / SHA-256 `B14F9F9211478F0B0095711CA9A701B48506282EE8BDCEC2EEDB9CE8E6AEA504`，portable 412,537 B / SHA-256 `B34B95D636AD35B29F683C6C60C751824E9A1E9033D8587BD91986BD1B27ABD9`。运行时当前为 5.10.6；随后纳入的任务栏补丁同步更新 exe 与备份指纹。
+
+## 5.10.7（2026-12-14）修复面板切页与实验台记录
+
+- **现象**：切换专业面板出现卡顿或视觉重影；实验台曲线延迟约一分钟，且不展示最近优化记录与应用时间。面板快车道请求在忙碌或冷却拒绝时仍回报成功。
+- **改动**：页面切换合并尺寸与内容更新，保留同一 HWND；修正 GDI 位图销毁顺序；专业面板按工作区适配高 DPI。动作账的最近三条通过 IoThread 快照发布，实验台显示路径、联合判据、FZ 与硬缺页数据。曲线并入未落盘的采样缓冲，并为该缓冲加锁。优化入口仅在线程确实启动时报告已接受。
+- **决定与取舍**：切页取消淡入中间帧以避免旧内容短暂残留。策略库更新时间通过文件属性读取，调用受限在 5 秒节流的 IoThread 路径。真实优化效果仍由动作账指标判定，不以面板提示代替。
+- **验证**：三个 UI 单元 `-O2 -Wall -Wextra` 编译零输出；完整三单元链接成功。面板自测连续 20 次复用同一 HWND、单帧绘制且 GDI 25→25；96/120/144/192 DPI 通过。隔离实验台测试覆盖旧列、待写样本、曲线、最新采样重启恢复与策略时间；动作账联合判据回归通过。部署后真人点击和真实优化端到端尚未验证。
+- **回滚**：从 Git 还原本节涉及的源码与文档；本地部署文件由 `src/backup/restore.ps1 -To new` 恢复本轮同步的 5.10.7 版本。用户数据不需回滚。
+- **部署补充验证（2026-12-14）**：`NotchMonUI` 任务重启后进程 `Responding=True`；`NotchMon.exe /status --json` 与 `nm.exe status --json` 均返回 `source=snapshot`、`version=5.10.7`、`show=taskbar`、`elevated=true`，快照年龄低于 1 秒，温度来源 `sens`。机器 CPU 满载时 `pages_in_per_sec=-1`，保留无效值语义。正式件 `NotchMon.exe` 649,728 B / SHA-256 `4B276F64DF97DCA16AC191026138AA12DA2EDA9A963DB1BD1AB789FCE4374546`；`nm.exe` 27,136 B / SHA-256 `C2950918627842836B75AD7D341C5D28C287465E07B7A58F25FDB51E9B1C9AE5`。`restore.ps1 -Check` 六件全绿。未触发真实清理优化，因此新动作端到端入账仍待真人点击验收。

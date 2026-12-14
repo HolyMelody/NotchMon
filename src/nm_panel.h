@@ -111,6 +111,9 @@ struct NmPanelInput
     const int*   labCurve;          // ExpCurve 的可用内存序列
     const long long* labCurveT;     // 同上，每档 unix 秒（判缺档用）
     int          labCurveN;
+    const NmActionRow* labActions; // 后台发布的最近优化动作
+    int          labActionN;
+    long long    labAppliedAt; // 策略上次应用时间
     int          labApplyIdx;       // 生效点在曲线上的槽位（-1=不在窗口内）
     int          labMsgKind;        // 0=无 1=成功 2=失败 3=进行中
     const wchar_t* labMsg;          // 上一动作的反馈（主程序持有生命周期）

@@ -6379,6 +6379,14 @@ static void TbPaint(void)
 // 算出该在哪、要不要挂到任务栏上；返回 false 表示任务栏当前不可见（自动隐藏/全屏）
 static bool TbLayout(void)
 {
+    // 任务栏条也只有一个可见性判据：用户选择任务栏形态且没有手动隐藏。
+    // 文本变化、DPI、Explorer 重启等路径都会经过这里，不能让 SWP_SHOWWINDOW
+    // 把 ToggleVisible() 隐藏的条子重新拉出来。
+    if (g_showMode != 1 || !g_visible)
+    {
+        if (g_tb && IsWindowVisible(g_tb)) ShowWindow(g_tb, SW_HIDE);
+        return false;
+    }
     HWND tk = SysTaskbar();
     if (!tk || !IsWindowVisible(tk)) return false;
 
@@ -6465,6 +6473,11 @@ static bool TbLayout(void)
 static void TbShow(void)
 {
     if (!g_tb) return;
+    if (g_showMode != 1 || !g_visible)
+    {
+        ShowWindow(g_tb, SW_HIDE);
+        return;
+    }
     TbPickColors();
     TbFontMake();
     TbMeasure();

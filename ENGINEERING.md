@@ -764,5 +764,6 @@ schtasks /run /tn NotchMonUI
 - **根因**：`AgentTick()` 只由窗口 timer 4 调用，但启动时未创建 timer 4。采样迁移到工作线程后，旧 timer 的创建调用一并消失，调用分支和逻辑仍留在代码中。
 - **改动**：恢复 10 秒 timer 4，仅驱动并发状态刷新与提示。快照侧用 `InterlockedCompareExchange` 读取活动进程数，避免与 UI 线程写入竞争。
 - **决定与取舍**：保持 agent 判据与采样周期不变；启动初期在下一次 timer 到期前面板仍显示 0。没有在此提交中部署到正在运行的实例。
-- **验证**：完整 UI 三单元链接成功，三个单元分别以 `-O2 -Wall -Wextra` 编译且零输出；`restore.ps1 -Check` 用于核对源码基线与备份。运行时并发触发尚未实测。新 `NotchMon.exe` 为 645,120 B，SHA-256 `AE5E3E19C14D21B081B0E60FC7C86550F4E88F5BEC7767957AD012EB3DAD14E4`。
+- **验证**：完整 UI 三单元链接成功，三个单元分别以 `-O2 -Wall -Wextra` 编译且零输出；`restore.ps1 -Check` 用于核对源码基线与备份。运行时并发触发尚未实测。新 `NotchMon.exe` 为 645,120 B，SHA-256 `7E8C7E8D1D0D0147B5FFBA515601429336CEB631B42218247A3571B7E3050C52`。
 - **回滚**：还原本节源代码、`restore.ps1`、`src/backup/new/NotchMon.exe` 与主目录构建产物；无需回滚用户数据。
+- **发布补充验证（2026-12-14）**：计划任务启动 5.10.6 后，`NotchMon.exe /status --json` 返回 `source=snapshot`、年龄 46–312 ms、`ui_running=true`、`elevated=true`、`temp_source=sens`；`nm.exe status --json` 同样读取快照。`guard.log` 有本次进程 `agent | 首拍`，计时器链路已实跑，但该拍识别到在算=0，正数面板值未单独验收。`nm.exe` 重新编译为 27,136 B / SHA-256 `C01FD051D303921769347EB37BC587B63C722E74325807D2BBF3B8D9EFF8890B`，任务栏可见性补丁后的 `NotchMon.exe` 为 645,120 B / SHA-256 `7E8C7E8D1D0D0147B5FFBA515601429336CEB631B42218247A3571B7E3050C52`，并同步 `src/backup/new/` 与 restore 指纹。完整安装包 996,352 B / SHA-256 `B14F9F9211478F0B0095711CA9A701B48506282EE8BDCEC2EEDB9CE8E6AEA504`，portable 412,537 B / SHA-256 `B34B95D636AD35B29F683C6C60C751824E9A1E9033D8587BD91986BD1B27ABD9`。运行时当前为 5.10.6；随后纳入的任务栏补丁同步更新 exe 与备份指纹。

@@ -28,12 +28,12 @@ $oldFiles = @(
     @{ src = Join-Path $Bak 'NotchMonSens.exe.20261210.bak'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 17920; sha = 'DBDBF250DE9520DF2C97D58DD0BF8A4D9B8C7A5D324A37FA0CDAC96BF741A383' }
 )
 $newFiles = @(
-    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 645120; sha = 'AE5E3E19C14D21B081B0E60FC7C86550F4E88F5BEC7767957AD012EB3DAD14E4' }
+    @{ src = Join-Path $NewD 'NotchMon.exe';     dst = Join-Path $Root 'NotchMon.exe';     size = 645120; sha = '7E8C7E8D1D0D0147B5FFBA515601429336CEB631B42218247A3571B7E3050C52' }
     @{ src = Join-Path $NewD 'NotchMonSens.exe'; dst = Join-Path $Root 'NotchMonSens.exe'; size = 43008; sha = '6F50692A6271FD25238256CC8603B23B82297929E2734095182DF78329146C80' }
-    @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 47989; sha = 'ED0F5DDB471A820D86B13CFEC797F538839765AE5F5BED5C3E7736B8CCABC7AA' }
+    @{ src = Join-Path $NewD 'Optimize.ps1'; dst = Join-Path $Root 'Optimize.ps1'; size = 49687; sha = '8939D61AD23D8D3FAFC9E30B40EA5657478F7E2F6CB2B9C253F26CA01479DEEC' }
     @{ src = Join-Path $NewD 'IdleScan.ps1'; dst = Join-Path $Root 'IdleScan.ps1'; size = 34376; sha = '30AAB5F6A0C95732DD3D79F853CB3D4ACB9BEE3BEE3EBB64E476C20557B20738' }
     @{ src = Join-Path $NewD 'NotchMonGuard.exe'; dst = Join-Path $Root 'NotchMonGuard.exe'; size = 44032; sha = '5F9E384B8F17F7437D4906C3AC34CCC1C7631BC43FC104CC8201F6185DCA1634' }
-    @{ src = Join-Path $NewD 'nm.exe';           dst = Join-Path $Root 'nm.exe';           size = 27136; sha = 'CF1163A3D87ACF2F847F86D60D7771AD3D14FE43F1A9DE08DEFE4A5558981313' }
+    @{ src = Join-Path $NewD 'nm.exe';           dst = Join-Path $Root 'nm.exe';           size = 27136; sha = 'C01FD051D303921769347EB37BC587B63C722E74325807D2BBF3B8D9EFF8890B' }
 )
 
 function Show-Set($title, $list) {
@@ -45,7 +45,8 @@ function Show-Set($title, $list) {
         $dstOK = Test-Path -LiteralPath $f.dst
         $dstLen = if ($dstOK) { (Get-Item -LiteralPath $f.dst).Length } else { 0 }
         $newOK = ($srcOK -and $srcLen -eq $f.size -and $srcHash -eq $f.sha)
-        $installed = ($dstOK -and $dstLen -eq $f.size)
+        $dstHash = if ($dstOK) { (Get-FileHash -LiteralPath $f.dst -Algorithm SHA256).Hash } else { '' }
+        $installed = ($dstOK -and $dstLen -eq $f.size -and $dstHash -eq $f.sha)
         Write-Host ("    " + (Split-Path $f.dst -Leaf).PadRight(16) + " 备份 " + $(if ($newOK) { 'OK' } else { '坏/缺' }) + " (" + $srcLen + ")   盘上 " + $(if ($installed) { '是这一套' } else { '不是' }) + " (" + $dstLen + ")")
     }
 }

@@ -290,6 +290,20 @@ function FreeGB {
     return [math]::Round(((FreeMB) * 1MB) / 1GB, 2)
 }
 
+# 空闲 + 零页（MB）：清待机真正"腾出来"的那部分。
+# 为什么不用 FreeMB 记清待机的功：Available = standby + free + zero（微软计数器定义，实测吻合），
+# 把待机页搬进空闲页，Available 几乎不动。用 Available 差记功 = 拿一把对动作不敏感的尺子量收益。
+# 读不到就返回 -1，调用方据此退回旧口径并明说，不估算。
+function FzMB {
+    try {
+        $m = Get-CimInstance Win32_PerfRawData_PerfOS_Memory -ErrorAction Stop
+        if ($m -and $null -ne $m.FreeAndZeroPageListBytes) {
+            return [double]($m.FreeAndZeroPageListBytes / 1MB)
+        }
+    } catch {}
+    return -1
+}
+
 function Add-Rec([string]$step, [string]$target, $beforeBytes, $afterBytes, [string]$note) {
     $b = MBOf $beforeBytes
     $a = MBOf $afterBytes
@@ -656,14 +670,18 @@ if ($isAdmin -and -not $NoPurge -and $free0MB -lt 1536) {
     try {
         WriteProg '清待机'
         $pb = [double](FreeMB)
+        $f0 = FzMB
         Trace 'standby(救急): 开始调用'
         $st = Invoke-PurgeStandby
         Trace ('standby(救急): 返回 0x' + ('{0:X8}' -f $st))
         Start-Sleep -Milliseconds 900
         $pa = [double](FreeMB)
+        $f1 = FzMB
         if ($st -eq 0) {
-            $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; GainMB = [int]($pa - $pb); Status = 0 }
-            LogLine ('standby | 救急清空待机列表：可用 ' + [math]::Round($pb/1024,2) + ' GB -> ' + [math]::Round($pa/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f [int]($pa - $pb)) + ' MB）')
+            # 记功口径：优先用"空闲+零页"差（清待机的真值）；读不到才退回可用差并写成 av
+            $gain = if ($f0 -ge 0 -and $f1 -ge 0) { [int]($f1 - $f0) } else { [int]($pa - $pb) }
+            $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; FzBefore = $f0; FzAfter = $f1; GainMB = $gain; Status = 0 }
+            LogLine ('standby | 救急清空待机列表：空闲+零页 ' + [math]::Round($f0,0) + ' -> ' + [math]::Round($f1,0) + ' MB（腾出 ' + ('{0:+0;-0;0}' -f $gain) + ' MB；可用 ' + [math]::Round($pb/1024,2) + ' -> ' + [math]::Round($pa/1024,2) + ' GB）')
             if ($pa -ge 2560) {
                 $skipAudit = $true
                 LogLine ('===== 已经够用（可用 ' + [math]::Round($pa/1024,2) + ' GB），跳过逐进程审计，收工 =====')
@@ -704,14 +722,17 @@ $isAdmin = Test-Admin
 if (-not $purgeRes -and $isAdmin -and -not $NoPurge -and -not $skipAudit) {
     try {
         $pb = [double](FreeMB)
+        $f0 = FzMB
         Trace 'standby: 开始调用'
         $st = Invoke-PurgeStandby
         Trace ('standby: 返回 0x' + ('{0:X8}' -f $st))
         Start-Sleep -Milliseconds 900
         $pa = [double](FreeMB)
+        $f1 = FzMB
         if ($st -eq 0) {
-            $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; GainMB = [int]($pa - $pb); Status = 0 }
-            LogLine ('standby | 已清空待机列表：可用 ' + [math]::Round($pb/1024,2) + ' GB -> ' + [math]::Round($pa/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f [int]($pa - $pb)) + ' MB）')
+            $gain = if ($f0 -ge 0 -and $f1 -ge 0) { [int]($f1 - $f0) } else { [int]($pa - $pb) }
+            $purgeRes = [pscustomobject]@{ BeforeMB = $pb; AfterMB = $pa; FzBefore = $f0; FzAfter = $f1; GainMB = $gain; Status = 0 }
+            LogLine ('standby | 已清空待机列表：空闲+零页 ' + [math]::Round($f0,0) + ' -> ' + [math]::Round($f1,0) + ' MB（腾出 ' + ('{0:+0;-0;0}' -f $gain) + ' MB；可用 ' + [math]::Round($pb/1024,2) + ' -> ' + [math]::Round($pa/1024,2) + ' GB）')
         } else {
             LogLine ('standby | 调用失败 0x' + ('{0:X8}' -f $st) + '（令牌里没有 SeProfileSingleProcessPrivilege，或系统拒绝）')
         }
@@ -756,7 +777,7 @@ foreach ($r in $script:rec) {
 $freeNow = FreeGB
 
 if ($purgeRes) {
-    $msg += "`r`n清 standby：可用 " + [math]::Round($purgeRes.BeforeMB/1024,2) + ' GB → ' + [math]::Round($purgeRes.AfterMB/1024,2) + ' GB（差 ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB）' + "`r`n"
+    $msg += "`r`n清 standby：空闲+零页 " + [math]::Round($purgeRes.FzBefore,0) + ' → ' + [math]::Round($purgeRes.FzAfter,0) + ' MB（腾出 ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB；可用 ' + [math]::Round($purgeRes.BeforeMB/1024,2) + ' GB → ' + [math]::Round($purgeRes.AfterMB/1024,2) + ' GB）' + "`r`n"
 }
 if ($idleRes) {
     # 以“空闲扫描”这条主线开口径：可用内存从观察起点一路算到此刻，别再用“共回收 0 MB”误导
@@ -765,7 +786,7 @@ if ($idleRes) {
     $msg += "`r`n"
 } elseif ($skipAudit) {
     $msg = '内存已经够用：当前可用 ' + $freeNow + ' GB'
-    if ($purgeRes) { $msg += '（清待机 ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB）' }
+    if ($purgeRes) { $msg += '（腾出 ' + ('{0:+0;-0;0}' -f $purgeRes.GainMB) + ' MB）' }
     $msg += "`r`n这轮只做救急，没再去逐个审进程（省下那一两分钟）。`r`n"
 } else {
     $msg = '共回收 ' + [math]::Round($reclaimed, 0) + ' MB，当前可用 ' + $freeNow + ' GB' + "`r`n"
@@ -818,6 +839,11 @@ $dstyle = if ($deltaMB -ge 60) { 'g' } elseif ($deltaMB -le -60) { 'd' } else { 
 $card.Add(('head|{0:0.00} → {1:0.00} GB' -f ($fromMB / 1024), ($toMB / 1024)))
 $card.Add(('delta|{0}{1} MB|{2}' -f $(if ($deltaMB -ge 0) { '+' } else { '-' }), [math]::Abs($deltaMB), $dstyle))
 $subParts = @()
+if ($purgeRes -and $purgeRes.FzBefore -ge 0 -and $purgeRes.FzAfter -ge 0) {
+    # 双指标：可用里含待机，清待机不会让它涨；真正"腾出来"的是空闲+零页
+    $fzD = [int]($purgeRes.FzAfter - $purgeRes.FzBefore)
+    $subParts += ('腾出空闲页 ' + ('{0:+0;-0;0}' -f $fzD) + ' MB（可用不含待机）')
+}
 if ($idleRes) {
     $obsUsed = $ObserveSec
     if ($idleRes.PSObject.Properties['ObservedSec'] -and [int]$idleRes.ObservedSec -gt 0) { $obsUsed = [int]$idleRes.ObservedSec }
@@ -828,7 +854,7 @@ if ($subParts.Count -gt 0) { $card.Add('sub|' + ($subParts -join ' · ')) }
 # 真回收：常规步骤实测差 + 关掉的进程（驻留大小按关那一刻算，写明是驻留，不冒充“实测差”）
 $gainRows = @()
 if ($purgeRes -and [int]$purgeRes.GainMB -gt 40) {
-    $gainRows += [pscustomobject]@{ MB = [int]$purgeRes.GainMB; Text = '清空待机列表（standby）' }
+    $gainRows += [pscustomobject]@{ MB = [int]$purgeRes.GainMB; Text = '腾出空闲页（待机→空闲）' }
 }
 foreach ($r in $script:rec) {
     $sv = $r.SettledMB

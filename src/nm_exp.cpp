@@ -759,13 +759,23 @@ int ExpList(NmProfile* out, int cap)
 
     static std::vector<Samp> smp;
     static DWORD smpAt = 0, smpSize = 0;
+    static long long smpLatestAt = 0;
     DWORD now = GetTickCount();
     wchar_t sp[520]; P(sp, 520, L"data\\samples.csv");
     DWORD sz = (DWORD)FileSize(sp);
-    if (smpAt == 0 || now - smpAt > 30000 || sz != smpSize) {
-        smpAt = now; smpSize = sz;
-        smp.resize(20000);
+    long long latestAt = ExpLatestSampleAt();
+    if (smpAt == 0 || now - smpAt >= 5000 || sz != smpSize || latestAt != smpLatestAt) {
+        smpAt = now; smpSize = sz; smpLatestAt = latestAt;
+        smp.resize(20006);
         int sn = LoadSamples(smp.data(), 20000);
+        CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
+        sn += LoadPendingSamples(smp.data() + sn, 6);
+        LeaveCriticalSection(cs);
+        std::sort(smp.begin(), smp.begin() + sn, [](const Samp& a, const Samp& b) { return a.t < b.t; });
+        if (sn > 20000) {
+            std::move(smp.begin() + (sn - 20000), smp.begin() + sn, smp.begin());
+            sn = 20000;
+        }
         smp.resize((size_t)sn);
     }
 
@@ -808,26 +818,28 @@ int ExpList(NmProfile* out, int cap)
             if (!smp.empty()) {
                 // 基准窗：应用前同样长度；当前窗：应用后
                 long long t0 = runs[k].t, W = EXP_WIN_SEC;
-                double bAv = 1e18, bSt = -1, bHf = 0; int bCpu = 0, bN = 0, zB = 0;
-                double cAv = 1e18, cSt = -1, cHf = 0; int cCpu = 0, cN = 0, zC = 0;
+                double bAv = 1e18, bSt = -1, bHf = 0; int bHn = 0, bCpu = 0, bN = 0, zB = 0;
+                double cAv = 1e18, cSt = -1, cHf = 0; int cHn = 0, cCpu = 0, cN = 0, zC = 0;
                 for (size_t i = 0; i < smp.size(); ++i) {
                     const Samp& s = smp[i];
                     if (s.t >= t0 - W && s.t < t0) {
                         bAv = (std::min)(bAv, (double)s.avail);
                         bSt = (std::max)(bSt, (double)s.standby);
-                        bHf += s.hf; bCpu += s.cpu; ++bN; if (s.cpu <= 0) ++zB;
+                        if (s.hf >= 0) { bHf += s.hf; ++bHn; }
+                        bCpu += s.cpu; ++bN; if (s.cpu <= 0) ++zB;
                     } else if (s.t >= t0 && s.t <= t0 + W) {
                         cAv = (std::min)(cAv, (double)s.avail);
                         cSt = (std::max)(cSt, (double)s.standby);
-                        cHf += s.hf; cCpu += s.cpu; ++cN; if (s.cpu <= 0) ++zC;
+                        if (s.hf >= 0) { cHf += s.hf; ++cHn; }
+                        cCpu += s.cpu; ++cN; if (s.cpu <= 0) ++zC;
                     }
                 }
                 p.samples = cN;
-                if (bN >= 30 && cN >= 30) {
+                if (bN >= 30 && cN >= 30 && bHn >= 30 && cHn >= 30) {
                     p.hasBase = 1;
                     p.availGainMB = (int)(cAv - bAv);
                     p.standbyCutMB = (int)(bSt - cSt);
-                    double bH = bHf / bN, cH = cHf / cN;
+                    double bH = bHn ? bHf / bHn : 0, cH = cHn ? cHf / cHn : 0;
                     p.hfDeltaPct = (bH > 1.0) ? (int)lround((cH - bH) * 100.0 / bH) : 0;
                     int bC = bCpu / bN, cC = cCpu / cN;
                     // 两窗各应有 180 档（30 分钟 / 10 秒）。窗口满了却少于 90 档，

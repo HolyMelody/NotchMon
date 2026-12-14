@@ -8,7 +8,7 @@
 //    params_<ver>.json   一份策略（体检/导入各生成一份，永不覆盖）
 //    profiles.csv        ver,src,when,pinned,note —— 元数据（src=probe|hand|import）
 //    runs.csv            run,applied_at,ver,prev —— 每次「应用」一行，追加
-//    samples.csv         t,avail,standby,free,hardfault,commit,cpu,queue —— 10 s 一档
+//    samples.csv         t,avail,standby,free,hardfault,commit,cpu,queue,scen —— 10 s 一档
 //    ledger.csv          t,kind,target,ok,mb —— 动作台账（应用/优化/清理）
 //  纪律：窗口只做「等长对比」，样本不足就报「观察中」，负载差太多报「不可比」。
 // ============================================================================
@@ -121,7 +121,7 @@ int  ExpActLast(NmActionRow* out);
 // state 复用动作账 ok 列：1=通过联合判据，0=未通过，-1=观察窗尚未结算。
 int  ExpRecentActions(NmActionRow* out, int cap);
 
-// 曲线：最近 cap 档可用内存；ts 回填每档的 unix 秒（可为 nullptr，面板靠它判断档）；
+// 曲线：最近 cap 档可用内存，包含尚未落盘的缓冲；ts 回填每档的 unix 秒（可为 nullptr）；
 // applyIdx 回填「生效点」所在槽（-1=不在窗口内）
 int  ExpCurve(int* out, long long* ts, int cap, int* applyIdx);
 

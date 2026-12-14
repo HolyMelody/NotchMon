@@ -1529,7 +1529,7 @@ static void BuildRules(RuleRow r[7])
         r[5].res = L"—"; r[5].resNum = L"可用 " + Num(s.availMB); r[5].resC = CL::DIM;
         r[5].state = L"待命"; r[5].stateC = CL::DIM;
 
-        r[6].name = L"Agent 模式"; r[6].key = L"agent_mode";
+        r[6].name = L"并发提示"; r[6].key = L"agent_mode";
         r[6].crit1 = L"W 外 Electron 闲≥30s";
         r[6].crit1Hi = (v.streamsActive > 0) ? (L"在算 " + Num(v.streamsActive)) : L"在算 0";
         r[6].crit2 = L"→ 只让路，不降速";        // ADR-6：对外 EcoQoS 已实测收益 0，砍掉
@@ -1588,7 +1588,7 @@ static void BuildRules(RuleRow r[7])
     r[5].res = L"—"; r[5].resNum = L"可用 " + Num(s.availMB); r[5].resC = CL::DIM;
     r[5].state = L"待命"; r[5].stateC = CL::DIM;
 
-    r[6].name = L"Agent 模式"; r[6].key = L"agent_mode";
+    r[6].name = L"并发提示"; r[6].key = L"agent_mode";
     r[6].crit1 = L"W 外 Electron 闲≥30s"; r[6].crit1Hi = L"W=17";
     r[6].crit2 = L"→ EcoQoS";
     r[6].act1 = L"降速不杀"; r[6].act2 = L"可复原";
@@ -2090,8 +2090,14 @@ static void DrawLab(HDC dc, int W, int H)
     RoundL(dc, gx, ly, lw, bh, SZ::RAD_CARD, CL::CARD, CL::LINE);
     {
         int px = gx + SZ::P_CARD_PAD_L, pw = lw - SZ::P_CARD_PAD_L * 2;
-        wchar_t sub[96];
-        swprintf(sub, 96, L"%d 份 · 窗口 %d 分钟 · 滚轮翻页", g_in.labN, EXP_WIN_MIN);
+        wchar_t sub[128];
+        if (g_in.labProfilesAt > 0) {
+            time_t updated = (time_t)g_in.labProfilesAt;
+            struct tm* ut = localtime(&updated);
+            if (ut) swprintf(sub, 128, L"%d 份 · 更新 %02d-%02d %02d:%02d · 结算窗 %d 分钟",
+                             g_in.labN, ut->tm_mon + 1, ut->tm_mday, ut->tm_hour, ut->tm_min, EXP_WIN_MIN);
+            else swprintf(sub, 128, L"%d 份 · 结算窗 %d 分钟", g_in.labN, EXP_WIN_MIN);
+        } else swprintf(sub, 128, L"%d 份 · 暂无档案 · 结算窗 %d 分钟", g_in.labN, EXP_WIN_MIN);
         CardTitle(dc, px, ly + 10, pw, L"策略库", g_in.labLive ? sub : L"实验数据层未接入", 0);
 
         int cChk = 26, cVer = 152, cSrc = 48, cWhen = 104, cAv = 54, cSt = 54, cCd = 54,
@@ -2430,8 +2436,15 @@ static void DrawLab(HDC dc, int W, int H)
         std::wstring msg = (g_in.labMsg && *g_in.labMsg) ? g_in.labMsg : L"";
         // 最近优化动作。t1 尚未写回或 CPU 后窗未回填时，明确标为观察中。
         int histY = ay + 176;
-        TxtL(dc, L"最近优化 · 时间 / 路径 / 结果 / 瞬时腾出 / 缺页前→后", px, histY, pw, 15,
-             FS::CELL3, true, CL::TXT2, DT_LEFT);
+        TxtL(dc, L"最近优化记录", px, histY, pw / 2, 15, FS::CELL3, true, CL::TXT2, DT_LEFT);
+        wchar_t actionHint[64] = L"暂无优化动作";
+        if (g_in.labActionAt > 0) {
+            time_t action = (time_t)g_in.labActionAt;
+            struct tm* at = localtime(&action);
+            if (at) swprintf(actionHint, 64, L"最近一次 %02d-%02d %02d:%02d",
+                             at->tm_mon + 1, at->tm_mday, at->tm_hour, at->tm_min);
+        }
+        TxtL(dc, actionHint, px + pw / 2, histY, pw / 2, 15, FS::CELL3, false, CL::DIM, DT_RIGHT);
         int rows = g_in.labActions ? g_in.labActionN : 0;
         if (rows > 3) rows = 3;
         for (int i = 0; i < rows; ++i) {

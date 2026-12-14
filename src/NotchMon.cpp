@@ -4355,7 +4355,7 @@ static bool g_ruleOn[7] = { true, true, true, true, true, true, true };
 static const wchar_t* RULE_KEY[7] = { L"r_avail", L"r_hardfault", L"r_standby", L"r_idle",
                                       L"r_queue", L"r_danger", L"r_agent" };
 static const wchar_t* RULE_CN[7]  = { L"可用触底", L"硬缺页", L"待机膨胀", L"闲置判据",
-                                      L"并发护栏", L"危险区放宽", L"Agent 模式" };
+                                      L"并发护栏", L"危险区放宽", L"并发提示" };
 static DWORD g_cfgCooldownDanger = 60000;   // params.json 的 cooldown_danger_s
 static volatile LONG g_refStage = 0;      // 0=空闲 1=PDH 初始化 2=GlobalMemoryStatus 3=GetPerformanceInfo 4=PDH 取值
 static DWORD g_refStartAt = 0;
@@ -5425,12 +5425,14 @@ static int       g_labCurveN = 0, g_labApplyIdx = -1;
 static NmActionRow g_labActions[6], g_labViewActions[6];
 static int g_labActionN = 0;
 static long long g_labAppliedAt = 0;
+static long long g_labProfilesAt = 0, g_labActionAt = 0;
 static wchar_t   g_labMsg[200] = L"";
 static int       g_labMsgKind = 0;
 static wchar_t   g_labHint[240] = L"";
 // IoThread 写 g_lab*，界面只持有这一份视图；LabAct 也只读视图，不与后台刷新抢数组。
 static NmProfile g_labViewRows[EXP_PROF_MAX];
 static int       g_labViewN = 0, g_labViewAppliedMin = -1;
+static long long g_labViewProfilesAt = 0, g_labViewActionAt = 0;
 static char      g_labViewCur[28] = { 0 };
 static int       g_labViewCurve[96];
 static long long g_labViewCurveT[96];
@@ -5617,12 +5619,15 @@ static void LabTickIo(void)
         NmActionRow actions[6] = {};
         int actionN = ExpRecentActions(actions, 6);
         long long ap0 = ExpAppliedAt();
+        long long profilesAt = ExpProfilesUpdatedAt();
+        long long actionAt = actionN > 0 ? actions[0].t0 : 0;
         appliedMin = (ap0 > 0) ? (int)(((long long)time(NULL) - ap0) / 60) : -1;
         EnterCriticalSection(IoCs());
         memcpy(g_labRows, rows, sizeof(rows));
         g_labN = n;
         memcpy(g_labActions, actions, sizeof(actions));
         g_labActionN = actionN; g_labAppliedAt = ap0;
+        g_labProfilesAt = profilesAt; g_labActionAt = actionAt;
         memcpy(g_labCur, cur, sizeof(cur));
         g_labAppliedMin = appliedMin;
         memcpy(g_labCurve, curve, sizeof(curve));
@@ -5960,6 +5965,7 @@ static void Panel2Pull(NmPanelInput* in)
         memcpy(g_labViewActions, g_labActions, sizeof(g_labViewActions));
         in->labActions = g_labViewActions;
         in->labActionN = g_labActionN; in->labAppliedAt = g_labAppliedAt;
+        g_labViewProfilesAt = g_labProfilesAt; g_labViewActionAt = g_labActionAt;
         memcpy(g_labViewCur, g_labCur, sizeof(g_labViewCur));
         g_labViewAppliedMin = g_labAppliedMin;
         memcpy(g_labViewCurve, g_labCurve, sizeof(g_labViewCurve));
@@ -5973,6 +5979,8 @@ static void Panel2Pull(NmPanelInput* in)
         in->labN            = g_labViewN;
         memcpy(in->labCur, g_labViewCur, 28);
         in->labAppliedMin   = g_labViewAppliedMin;
+        in->labProfilesAt   = g_labViewProfilesAt;
+        in->labActionAt     = g_labViewActionAt;
         in->labCurve        = g_labViewCurve;
         in->labCurveT       = g_labViewCurveT;
         in->labCurveN       = g_labViewCurveN;
@@ -7417,7 +7425,8 @@ static DWORD WINAPI IdleThreadProc(LPVOID)
             ExpSample((int)g_led.availMB,
                       (int)(g_led.standbyNormalMB + g_led.standbyReserveMB),
                       (int)g_led.freeZeroMB,
-                      (g_led.pagesInPerSec > 0) ? (int)g_led.pagesInPerSec : 0,
+                      (g_led.pagesInPerSec >= 0 && g_led.pagesInPerSec < 500000)
+                          ? (int)g_led.pagesInPerSec : -1,
                       (int)g_led.commitMB,
                       (int)(g_cpuEma + 0.5),
                       AgentQueue(), ScenTagCached());

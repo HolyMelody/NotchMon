@@ -114,6 +114,8 @@ struct NmPanelInput
     const NmActionRow* labActions; // 后台发布的最近优化动作
     int          labActionN;
     long long    labAppliedAt; // 策略上次应用时间
+    long long    labProfilesAt; // 策略库文件最近更新时间
+    long long    labActionAt;   // 最近优化动作时间（事件时间，不随采样变化）
     int          labApplyIdx;       // 生效点在曲线上的槽位（-1=不在窗口内）
     int          labMsgKind;        // 0=无 1=成功 2=失败 3=进行中
     const wchar_t* labMsg;          // 上一动作的反馈（主程序持有生命周期）

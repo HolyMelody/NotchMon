@@ -1244,7 +1244,10 @@ static void Refresh(void)
     // 5.10.4：这里原来有三行 SampleCpu(); SampleMem(); ReadSens();
     // 每次重画都向内核要一次全系统统计 —— 压力下那一对要 14.7 秒（见 ui.log 的 slow timer1 分段）。
     // 现在改由 SampleThreadProc 每秒采一次、写同一批全局，重画只读现成的数。
-    swprintf_s(g_sCpu, 16, L"%.0f%%", g_cpuEma);
+    DWORD cpuAt = g_cpuInstAt;
+    bool cpuFresh = cpuAt && (GetTickCount() - cpuAt <= 3000);
+    if (cpuFresh) swprintf_s(g_sCpu, 16, L"%.0f%%", g_cpuEma);
+    else           wcscpy_s(g_sCpu, 16, L"—");
     double freeG = g_memTotal - g_memUsed;
     if (freeG < 0) freeG = 0;
     double pct = (g_memTotal > 0) ? (g_memUsed / g_memTotal * 100.0) : 0.0;
@@ -1392,9 +1395,21 @@ static void TbHide(void);
 // 谁都不看 g_showMode —— 任务栏形态下刘海条会被 auto show 反复拉出来（v5.7.8 修的就是这个）。
 static void NoteApply(void)
 {
-    if (!g_note || CpuPressed()) return;  // 外壳窗口管理也让到压力之后；下一拍按同一状态补齐
+    if (!g_note) return;
     bool want = (g_showMode == 0) && g_visible && !g_autoHidden;
     bool shown = IsWindowVisible(g_note) ? true : false;
+    // 互斥隐藏不能受 CPU 压力闸影响：模式切到任务栏/关闭/全屏时，先立即收起刘海。
+    // 只把显示和置顶推迟到压力解除，避免两种形态同时留在屏幕上。
+    if (!want)
+    {
+        if (shown)
+        {
+            ShowWindow(g_note, SW_HIDE);
+            UiLog("note: hide mode=%d want=%d auto=%d\n", g_showMode, (int)g_visible, (int)g_autoHidden);
+        }
+        return;
+    }
+    if (CpuPressed()) return;  // 显示/置顶让到压力之后；隐藏已在上面立即完成
     if (want)
     {
         if (!shown)
@@ -1404,11 +1419,6 @@ static void NoteApply(void)
                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
             UiLog("note: show\n");
         }
-    }
-    else if (shown)
-    {
-        ShowWindow(g_note, SW_HIDE);
-        UiLog("note: hide mode=%d want=%d auto=%d\n", g_showMode, (int)g_visible, (int)g_autoHidden);
     }
 }
 

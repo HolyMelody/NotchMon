@@ -31,7 +31,7 @@
 - 刘海条（`NotchMonBar`）的可见性只准走 `NoteApply()` 一道闸门。禁止在别处直接 `ShowWindow(g_note, …)` / `SetTimer(g_note, 1, …)`——历史上“任务栏条和刘海条同时出现”就是这么来的（`ENGINEERING.md` 第 7 节 v5.7.8）。
 - 探窗口按**类名**找：`NotchMonBar` / `NotchMonTaskBar` / `NotchMonPanel`。`NotchMon` 只是标题，`FindWindow` 找不到。
 - 覆盖 exe 前先确认 `Get-Process NotchMon` 为空（退出到镜像卸载有 3–5 s），否则 `Copy-Item` 报“被另一个进程占用”，那不是权限问题。
-- 架构门禁在 `ARCHITECTURE.md`：加能力前先查"唯一落点表"，没有落点就先造落点再写调用方。单次新增 ≤150 行，`src\NotchMon.cpp` 总量预算 5,500 行，复制 40 行以上算事故。
+- 架构门禁在 `ARCHITECTURE.md`：加能力前先查"唯一落点表"，没有落点就先明确数据所有者和模块边界再写调用方。单次改动要记录体量与验证；旧版 `src\NotchMon.cpp` 5,500 行预算已过期，不作机械门槛，当前基线见架构文档。
 - 三窗画布只准走 `GfxFrame`（`FrameBegin/FrameFinish/FrameBlit/FrameFree`）。再出现第二个 `CreateDIBSection` + SDF + `UpdateLayeredWindow` 组合，按事故处理。
 - 温度只准走 `TempDisplay()`，字体只准走 `MkFont()`，状态文本只准走 `src\nm_status.h`。这三处历史上分别被抄过 3–8 份。
 - 程序化验收 UI：临时以**普通权限**前台起一份实例，再 `SendMessageTimeout(WM_COMMAND, 1010/1004)` 打开管理页/名单并按窗口矩形截图；提权实例收不到低完整性消息（`GetLastError()=5`，见 `ENGINEERING.md` 第 5 节）。

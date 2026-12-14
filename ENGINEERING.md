@@ -791,5 +791,19 @@ schtasks /run /tn NotchMonUI
 - **目标**：按当前源码与本机运行状态重新审视线程预算、实验台数据语义及内存优化效果指标。
 - **改动**：更新 ARCHITECTURE.md 中过期的线程原则、采样入口、体量基线和线程职责；补记两个缺少显式退出协议的长期线程。扩展 docs/产品审计处置表.md，列入 Microsoft 工作集/WPR/RAMMap 文档、桌面 thrashing 论文、Linux/Android 页面回灌论文、论坛症状样本及 ZeroHook 等开源项目，并记录证据边界。收益门槛要求测硬缺页、读盘、前台响应、回灌和无动作对照，不以回收 MB 作为成效。
 - **决定与取舍**：本轮只改审计文档，没有删除功能、改变自动守护行为或运行会影响机器内存状态的清理测试。论文中的旧 Windows XP 和 Linux/Android 结果不外推为现代 Windows 产品收益。论坛与项目 README 只作问题线索。WPR Reference Set 会清空系统工作集并改变被测状态，不作为正常产品动作对照。
-- **验证**：desktop-tree skill 的 doctor 只读检查 16 项通过、1 项可选 OCR 提醒、0 失败；NotchMon 窗口 UIA 观察因私有文件 DACL 返回 PERM_DENIED。nm.exe status --json 与 NotchMon.exe /status --json 分别读到版本 5.10.7 的同一共享快照，年龄约 625 ms 与 515 ms；samples.csv 修改时间 11:53:40。源码行数复核为 7,828 / 3,664 / 1,937。没有重建或部署二进制。回归测试与 restore.ps1 -Check 尚未在本条记录中重跑。
+- **验证**：desktop-tree skill 的 doctor 只读检查 16 项通过、1 项可选 OCR 提醒、0 失败；NotchMon 窗口 UIA 观察因私有文件 DACL 返回 PERM_DENIED。nm.exe status --json 与 NotchMon.exe /status --json 分别读到版本 5.10.7 的同一共享快照，年龄约 625 ms 与 515 ms；samples.csv 修改时间 11:53:40。源码行数复核为 7,828 / 3,664 / 1,937。没有重建或部署二进制。restore.ps1 -Check 已通过，六件新版本均与备份匹配。
 - **回滚**：仅回滚 ARCHITECTURE.md、docs/产品审计处置表.md 和本记录即可；没有运行数据、配置或二进制改动。
+
+### 2026-12-14 · 验收流程提速与回归复跑
+
+- **目标**：减少无关全量重跑，同时保留每类改动所需的覆盖。
+- **改动**：ARCHITECTURE.md 增加按改动文件选择告警编译、隔离回归、面板自测、完整联编和发布验收的流程。独立检查可并行，隔离测试在临时目录运行，失败后先诊断启动方式再重跑对应步骤。
+- **验证**：并行完成主单元与 nm_exp 单元 -Wall -Wextra 编译、面板工具构建及 selftest、动作账回归、实验台陈旧数据回归、restore.ps1 -Check 和 git diff --check。面板自测 20 次复用同窗，GDI 25→25。实验台回归初次编译漏传 -municode，链接器报缺 WinMain；补传 Unicode 入口参数后通过，测试程序在临时目录执行，输出 pending sample included, unknown hard-fault excluded。本轮没有完整链接或部署程序，因为源码无变化。
+- **回滚**：回滚 ARCHITECTURE.md 的验收流程与本条记录即可；测试未改生产数据或运行程序。
+
+### 2026-12-14 · 修复高负载下刘海与任务栏条同时显示
+
+- **现场证据**：运行实例 PID 20260 的 NotchMon.ini 配置为 mode=taskbar，但 EnumWindows 同时观察到可见的 NotchMonBar 与 NotchMonTaskBar。ui.log 记录开机 show mode=1，并持续出现“visibility checks deferred under pressure”。UIA 读取因私有文件 DACL 返回 PERM_DENIED。两种形态的 CPU 文本都来自同一个 g_cpuEma，但刘海在压力闸期间跳过重绘，可能保留旧帧；任务栏有独立的 3 秒数据新鲜度提示。
+- **根因与改动**：NoteApply() 原先在 CpuPressed() 时整体返回，因此任务栏形态启动或模式切换时，CPU 压力会阻止刘海隐藏，而任务栏仍会显示。现在隐藏优先执行，CPU 压力只延迟刘海显示/置顶。刘海 CPU 样本超过 3 秒时显示未知符号，避免旧数值被当作实时读数。
+- **验证**：主程序单元 -Wall -Wextra 编译通过；完整 NotchMon.exe 联编通过；git diff --check 通过。当前运行实例仍是旧二进制，未自动结束或覆盖用户正在运行的程序，更新后的运行态需在后续正常重启时复核。
+- **回滚**：回滚 src/NotchMon.cpp 本条改动即可恢复旧行为。

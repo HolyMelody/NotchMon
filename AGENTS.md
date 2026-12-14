@@ -4,6 +4,8 @@
 
 ## 每次开工前
 
+换窗口接手先读 `docs/交接-2026-12-14.md`，区分源码提交、验证构建、正式运行件与发布验收。用户于该次交接要求先停开发，没有部署交接轮改动。后续动作以新窗口用户指令和当前状态为准。
+
 1. 读 `ENGINEERING.md` 第 2 节（本机事实）与第 3 节（构建链）。机器换过就重测分辨率、DPI、任务栏位置。
 2. 跑 `powershell -NoProfile -ExecutionPolicy Bypass -File src\backup\restore.ps1 -Check`，确认盘上是哪一套、备份是否完整。
 3. 读 `README.md` 最新一节，确认当前行为，不要凭记忆改。

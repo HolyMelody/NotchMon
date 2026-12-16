@@ -72,3 +72,10 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - 主树完整比对：600 对 600 文件，无缺失/多余，596 项完全一致，4 项运行数据不同。四项已独立保全至 preserved/runtime-snapshot-20261216T131930+0800/，共 1,264,204 bytes，源复制前后和目标 size/SHA 均一致；snapshot-manifest.json 保存全部指纹。旧副本保留；不是整树同一时刻的原子快照。
 - C 盘 TEMP 已保全至 preserved/temp/：45 目录、22 独立条目，共 381 文件/28,766,397 bytes，逐项 hash 一致、复制时源稳定。manifest 为 preserved/temp-migration-manifest.json，占用检查为 preserved/temp-occupancy.json；映射模块/目录句柄未穷尽，因此源保留。本轮未新增删除 live 源、worktree 或 TEMP。
 - 对话累计仍为 14 条已删除，愿景/当前执行对话保留；本轮无新增删除回执，不把未找到计入删除。剩余确切卡点是 GitHub HTTPS 连接、live/worktree 运行依赖迁移及 TEMP 完整占用核验。论文、独有代码、dirty 补丁、四分支 bundle 和成功/失败构建证据均继续保留。
+
+## 空间清理交接（2026-12-16 13:35 +08）
+
+- E 盘展开的 7 张 BMP 证据图经逐项 ZIP 内容哈希与源文件核对后移入 preserved/source-main/bmp-evidence.zip（743,389 bytes，SHA 43DA9F265F3E6179E5825310FE5069FF66507D56347D3CB275002294FB27C55D），删除展开副本 7 个、58,957,754 bytes；逻辑净减少 58,214,365 bytes。路径/逐项指纹见 preserved/bmp-compaction-receipt.json。
+- 自动审批明确拒绝两项删除，执行均未启动：worktree 快照目录删除（4 E 盘目录、614 文件/39,629,512 bytes）和 delivery 下 5 个 .o 文件（952,640 bytes）。原回执及精确路径/原因分别在 preserved/git-state/worktree-cleanup-receipt.json、preserved/delivery-object-cleanup.json；实际删除均为 0，未尝试绕过。为保护 CRLF/Git blob 差异与非 Git 文件，worktree receipt 还保留 307 份内容版本，共 6,927,176 bytes。
+- 盘符可用量采样（bytes）：E 13,977,120,768 → 14,597,697,536；D 13,971,181,568 → 13,971,177,472；C 20,233,109,504 → 20,438,835,200。并行清理期间存在其他项目活动；盘级变化不等于 NotchMon 单项释放。NotchMon 已直接确认的释放仅为上述 BMP 净值。
+- 核心档案、论文、EXE、manifest、warning/失败日志、bundle、dirty patch、live 主仓库和 worktree 原件均保留；没有 Cargo/Rust 专属缓存被核实。本轮没有删除对话。

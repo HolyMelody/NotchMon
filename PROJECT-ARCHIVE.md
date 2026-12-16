@@ -14,7 +14,7 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - 四个独有分支仍在原 worktree：`codex/a3-ledger-write-reliability` `23df62324ba6427849631cf98578f1a052108b35`（含未跟踪 fixture）；`codex/a4-control-audit` `04021970bf4298fb08ae28fee4955df270fd8b65`；`codex/cpu-a1-evidence` `400880208a0fcad3e6a940f9625ff02c3b2ad97e`（有 ignored CSV）；`codex/response-a2` `f25edc97a4aa434dd4f5ad7ccf1e41cab5452df1`。worktree 原路径 `C:/Users/xyh/.codex/worktrees/{5901,d1ff,d7ea,e9ec}/NotchMon`。不代表这些分支已合并、发布或部署。
 - 本地保留副本目录：`E:/My_New/NotchMon/preserved/source-main/repository/`、`preserved/worktrees/{a3-ledger-write-reliability,a4-control-audit,cpu-a1-evidence,response-a2}/`。文件夹存在，但截至本更新，尚无与四个原 worktree 及主树逐文件 SHA 对照回执；因此保留原始源树和 worktree，不删除。
 - Gitee 和 GitHub `master` 有分歧：实时 `ls-remote` 分别为 `cff786d69360ed3d809b1ce047b57740e1b80653`、`2eaa92694e9ffed0bff86276a27a64df60ced9f4`。禁止将任一远端跟踪 ref 当成本地实时状态，也不覆盖 master。
-- 归档独立分支 `archive/2026-12-16` 仅提交本文，commit `1e72000258f1d47b3ed3281fa9c790bd39dfe22e`；Gitee 与 GitHub 均已推送并通过 `ls-remote` 核实相同 SHA。独立归档仓库位于 `E:/My_New/NotchMon/archive-repo/`。
+- 归档独立分支 `archive/2026-12-16` 仅提交本文，commit `1e72000258f1d47b3ed3281fa9c790bd39dfe22e`；Gitee 与 GitHub 均已推送并通过 `ls-remote` 核实相同 SHA。独立归档仓库位于 `E:/My_New/NotchMon/`。
 
 ## 关键问题与有效/失败尝试
 
@@ -65,3 +65,10 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - `preserved/NotchMon-all.bundle` 已由 `D:/Wu/NotchMon` 的 `git bundle create --all` 生成并通过 `git bundle verify`，21,698,737 bytes，SHA-256 `6d92ac0f9d91473cb6d374de0029f1d51a47d94de151a7d57d3302d54561a0cf`。内含 18 refs：master、四个独有分支、两条远端跟踪 refs、标签及四个 worktree HEAD。
 - `preserved/git-state/main-dirty.patch` 保存主树 tracked 改动，1,296,427 bytes，SHA-256 `da36b16425e93bea179e19a5bf8359b10cf8ada84a02b1a603f6a0db2008d095`；`main-status.txt`、`worktrees.txt`、`refs.txt` 为同次快照。patch 不包含 untracked 文件内容；这些仍保留在主树及 source-main 副本，主树副本尚未逐文件核验。原四个 worktree 内容副本均已 SHA 对照通过。
 - GitHub HTTPS 推送在本轮连接重置，未通过替代通道重试。最终可见提交/远端结果以归档仓库 `git log` 与 Gitee `ls-remote` 为准；GitHub 尚需后续网络可用时同步。
+
+## 最后收口与可移交版本
+
+- 权威归档与 Git 根现在同为 E:/My_New/NotchMon/；原 archive-repo 的 Git 元数据完整迁至根目录，原提交历史保留。已删除 SHA 相同的 archive-repo/PROJECT-ARCHIVE.md（11,449 bytes）及只含占位任务文字的 preserved/archive-starter/NotchMon-conversation-archive.md（386 bytes），共 2 文件/11,835 bytes。实际回执见 preserved/cleanup-final-receipts.json；不存在自动审批拒绝回执。
+- 主树完整比对：600 对 600 文件，无缺失/多余，596 项完全一致，4 项运行数据不同。四项已独立保全至 preserved/runtime-snapshot-20261216T131930+0800/，共 1,264,204 bytes，源复制前后和目标 size/SHA 均一致；snapshot-manifest.json 保存全部指纹。旧副本保留；不是整树同一时刻的原子快照。
+- C 盘 TEMP 已保全至 preserved/temp/：45 目录、22 独立条目，共 381 文件/28,766,397 bytes，逐项 hash 一致、复制时源稳定。manifest 为 preserved/temp-migration-manifest.json，占用检查为 preserved/temp-occupancy.json；映射模块/目录句柄未穷尽，因此源保留。本轮未新增删除 live 源、worktree 或 TEMP。
+- 对话累计仍为 14 条已删除，愿景/当前执行对话保留；本轮无新增删除回执，不把未找到计入删除。剩余确切卡点是 GitHub HTTPS 连接、live/worktree 运行依赖迁移及 TEMP 完整占用核验。论文、独有代码、dirty 补丁、四分支 bundle 和成功/失败构建证据均继续保留。

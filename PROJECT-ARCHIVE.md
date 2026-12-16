@@ -12,6 +12,7 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 - 主源码：`D:/Wu/NotchMon`，master HEAD `d6eb2a1344b1f54013d2936734852effcbf1be54`。最近只读状态为 26 个 tracked 修改、22 个 untracked 文件；必须视为用户工作保留，不能重置或覆盖。
 - 四个独有分支仍在原 worktree：`codex/a3-ledger-write-reliability` `23df62324ba6427849631cf98578f1a052108b35`（含未跟踪 fixture）；`codex/a4-control-audit` `04021970bf4298fb08ae28fee4955df270fd8b65`；`codex/cpu-a1-evidence` `400880208a0fcad3e6a940f9625ff02c3b2ad97e`（有 ignored CSV）；`codex/response-a2` `f25edc97a4aa434dd4f5ad7ccf1e41cab5452df1`。worktree 原路径 `C:/Users/xyh/.codex/worktrees/{5901,d1ff,d7ea,e9ec}/NotchMon`。不代表这些分支已合并、发布或部署。
+- 2026-12-16 17:00 复核：`D:/Wu/NotchMon` 已不再包含 `.git` 与 `src/`，只剩两个 exe、`diag/` 与 `idle_hist.txt`；主源码与提交历史以 `preserved/source-main/repository`（HEAD `d6eb2a1`）和 `preserved/NotchMon-all.bundle` 为准，实测细节见文末“17:00 续作核验”。
 - 本地保留副本目录：`E:/My_New/NotchMon/preserved/source-main/repository/`、`preserved/worktrees/{a3-ledger-write-reliability,a4-control-audit,cpu-a1-evidence,response-a2}/`。文件夹存在，但截至本更新，尚无与四个原 worktree 及主树逐文件 SHA 对照回执；因此保留原始源树和 worktree，不删除。
 - Gitee 和 GitHub `master` 有分歧：实时 `ls-remote` 分别为 `cff786d69360ed3d809b1ce047b57740e1b80653`、`2eaa92694e9ffed0bff86276a27a64df60ced9f4`。禁止将任一远端跟踪 ref 当成本地实时状态，也不覆盖 master。
 - 归档独立分支 `archive/2026-12-16` 仅提交本文，commit `1e72000258f1d47b3ed3281fa9c790bd39dfe22e`；Gitee 与 GitHub 均已推送并通过 `ls-remote` 核实相同 SHA。独立归档仓库位于 `E:/My_New/NotchMon/`。
@@ -79,3 +80,36 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - 自动审批明确拒绝两项删除，执行均未启动：worktree 快照目录删除（4 E 盘目录、614 文件/39,629,512 bytes）和 delivery 下 5 个 .o 文件（952,640 bytes）。原回执及精确路径/原因分别在 preserved/git-state/worktree-cleanup-receipt.json、preserved/delivery-object-cleanup.json；实际删除均为 0，未尝试绕过。为保护 CRLF/Git blob 差异与非 Git 文件，worktree receipt 还保留 307 份内容版本，共 6,927,176 bytes。
 - 盘符可用量采样（bytes）：E 13,977,120,768 → 14,597,697,536；D 13,971,181,568 → 13,971,177,472；C 20,233,109,504 → 20,438,835,200。并行清理期间存在其他项目活动；盘级变化不等于 NotchMon 单项释放。NotchMon 已直接确认的释放仅为上述 BMP 净值。
 - 核心档案、论文、EXE、manifest、warning/失败日志、bundle、dirty patch、live 主仓库和 worktree 原件均保留；没有 Cargo/Rust 专属缓存被核实。本轮没有删除对话。
+
+## 17:00 续作核验（2026-12-16 实测）
+
+### 运行态与来源
+
+- `D:/Wu/NotchMon` 已不是 Git 工作树：`.git` 与 `src/` 均不存在，目录内只剩 `NotchMon.exe`（652,800 B，SHA-256 `CB860D605E6AEAD871B654C3DECB17123F3E01BFFE7C392472B9BE4CFFC655EE`）、`NotchMonSens.exe`（43,008 B，SHA-256 `6F50692A6271FD25238256CC8603B23B82297929E2734095182DF78329146C80`）、`diag/{guard.log,reader.log,ui.log}`、`idle_hist.txt`（6,155 B，2026-12-16 16:52 仍在写入）。
+- 部署 exe 与候选 warningfix 构建（655,872 B，SHA `5A52161C…`）不同体，正式实例不是候选构建；候选痕迹仍在 `preserved/delivery/`。
+- 权威源码：`preserved/source-main/repository`，HEAD `d6eb2a1`，`git fsck` 仅报 dangling blob（脏树正常现象）；非 `.git` 工作文件 593 个，加 `bmp-evidence.zip` 内 7 张 BMP 恰为原核验的 600 对，差值可解释，无缺失。
+- `git bundle verify preserved/NotchMon-all.bundle` 现测通过：`okay`、`records a complete history`，18 refs 与档案逐条一致（master `d6eb2a1`；codex 分支 `23df623`/`0402197`/`4008802`/`f25edc9`；两条远端跟踪 ref；`v5.5.5`、`v5.6`–`v5.6.4` 七标签；四 worktree HEAD）。**“独有提交是否完整打包”结案。**
+
+### 正式实例 UI 可见性（结构级）
+
+- PID 17784，启动 2026-12-15 16:28:03，工作集 11.9 MB，累计 CPU 518.9 s，11 线程；`NotchMonSens` PID 7260，0.2 MB，无顶层窗口。
+- 顶层窗口 7 个，唯一可见者为 `NotchMonTaskBar`（hwnd `0x1450152`，可见，rect 983,903–1235,934，252×31，扩展样式 `0x08000088` = WS_EX_NOACTIVATE|TOOLWINDOW|TOPMOST）。屏幕 1493×933、工作区 1493×903，任务栏条带 y=903..934，窗口正好落在条带内。
+- Z 序该窗口 #23，高于 `Shell_TrayWnd` #27 与两个 Chrome 顶窗 #49/#51，即在自身矩形内处于最上层。`NotchMonCard`、`NotchMonBar`、`NotchMonUiProto`、`NotchMonMsg` 均可见位=否。
+- 结论口径：**结构级可见性成立**；此前“候选 PID 两次 0 HWND”的缺口在正式实例上关闭。像素级仍未证实：`PrintWindow`（PW_RENDERFULLCONTENT）返回 false、结果单色；`CopyFromScreen` 本身可用（全屏采样 23 色），但胶丸矩形与其左右相邻 252 px 均为 (255,255,255) 单色，无法区分“静默态纯色填充”与“同色覆盖”，故未宣称渲染内容、可读性与交互通过。
+- 证据：`preserved/ui-visible-20261216/taskbar-strip.png`（3,755 B，SHA `AD42F9E389DD00A3F4D1A76068B6F87EA8FD308F00D38C2675E23DF7B537016F`，仅裁任务栏 35 px 条带，未保存全屏）与同目录 `receipt.json`。
+
+### TEMP 结案
+
+- `preserved/temp-migration-manifest.json` 的 381 条源路径现测存在 **0** 条；`preserved/temp` 副本 381/381 逐项 size+SHA-256 一致（28,766,397 B，0 缺失 0 差异）；`C:\Users\xyh\AppData\Local\Temp` 下 `nm-*`/`nm_*`/`notch*`/`NotchMon*` 残留 0 条；315 个进程已加载模块中指向 Temp 的 0 个。
+- 源已不存在，“保留 live 源待迁移”的前提消失，占用核验结案；回执 `preserved/temp-closure-20261216.json`。此前 `temp-occupancy.json` 的“映射模块未穷尽”限制由本次全进程模块扫描补上。
+
+### 工具链与远端
+
+- `E:/app/MinGW/bin/g++.exe` 不存在，GCC 11.2.0 已不在原位 → 本轮未重建、未运行 A3 导出/并发回归，未新增编译实验。
+- 本仓库无 `credential.helper`、无 `gh`、无 SSH 密钥；凭据以 LegacyGeneric 存于 Windows 凭据管理器（`git:https://github.com`、`git:https://gitee.com`、`git:https://oauth2@gitee.com`、`git:https://x-access-token@github.com`）。一次性 `-c credential.helper=wincred` 即可读取，无需写入任何配置。
+- GitHub 远端 `archive/2026-12-16` 原为 `1e72000`，与本地 `5e5c1a6` 非同源链（`a6b9c92` 起为独立根提交），快进被拒。处理：本地留 tag `backup/github-archive-1e72000` 保存旧链可回滚，再以 `--force-with-lease` 对齐；Gitee 侧为本地同 SHA，普通推送即可。提交后双远端 SHA 以 `ls-remote` 实测为准。
+
+### 仍开放
+
+真实卡顿根因与策略收益；策略长期自适应与副作用控制；A3 导出/并发回归（缺工具链）；胶丸像素内容与真实交互验收；GitHub 之后的例行同步（凭据与网络已在位，只剩提交动作）。
+

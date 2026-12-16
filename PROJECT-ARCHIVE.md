@@ -88,6 +88,7 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - `D:/Wu/NotchMon` 已不是 Git 工作树：`.git` 与 `src/` 均不存在，目录内只剩 `NotchMon.exe`（652,800 B，SHA-256 `CB860D605E6AEAD871B654C3DECB17123F3E01BFFE7C392472B9BE4CFFC655EE`）、`NotchMonSens.exe`（43,008 B，SHA-256 `6F50692A6271FD25238256CC8603B23B82297929E2734095182DF78329146C80`）、`diag/{guard.log,reader.log,ui.log}`、`idle_hist.txt`（6,155 B，2026-12-16 16:52 仍在写入）。
 - 部署 exe 与候选 warningfix 构建（655,872 B，SHA `5A52161C…`）不同体，正式实例不是候选构建；候选痕迹仍在 `preserved/delivery/`。
 - 权威源码：`preserved/source-main/repository`，HEAD `d6eb2a1`，`git fsck` 仅报 dangling blob（脏树正常现象）；非 `.git` 工作文件 593 个，加 `bmp-evidence.zip` 内 7 张 BMP 恰为原核验的 600 对，差值可解释，无缺失。
+- 四条分支的活工作树已随主 `.git` 消失而失效：`C:/Users/xyh/.codex/worktrees/{5901,d1ff,d7ea,e9ec}/NotchMon/.git` 指针分别指向 `D:/Wu/NotchMon/.git/worktrees/NotchMon{3,2,1,1}`，四个目标路径均不存在，工作树退化为普通目录。与 `preserved/worktrees/` 副本逐文件比对（排除 `.git` 指针）：a3 152/152、a4 151/151、cpu-a1 157/157、response-a2 154/154，**0 缺失 0 多余 0 差异**。四条分支的内容与提交因此只存于 preserved 副本与 bundle 两处，均为完整可用。
 - `git bundle verify preserved/NotchMon-all.bundle` 现测通过：`okay`、`records a complete history`，18 refs 与档案逐条一致（master `d6eb2a1`；codex 分支 `23df623`/`0402197`/`4008802`/`f25edc9`；两条远端跟踪 ref；`v5.5.5`、`v5.6`–`v5.6.4` 七标签；四 worktree HEAD）。**“独有提交是否完整打包”结案。**
 
 ### 正式实例 UI 可见性（结构级）
@@ -105,7 +106,7 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 ### 工具链与远端
 
-- `E:/app/MinGW/bin/g++.exe` 不存在，GCC 11.2.0 已不在原位 → 本轮未重建、未运行 A3 导出/并发回归，未新增编译实验。
+- 本机已无可用的 C/C++ 工具链：`g++`/`gcc`/`cl`/`clang`/`clang++` 在 PATH 上均未找到；`E:/app/MinGW` 已不存在；`C:/Program Files/Microsoft Visual Studio` 目录存在但全盘搜索无 `cl.exe`，`vswhere.exe` 也不存在；`E:/app` 下无编译器目录。因此本轮未重建、未运行 A3 导出/并发回归（含此前只设计未执行的确定性交错测试），未新增编译实验。该测试的 `tools/test-root.h` 把数据根硬编码为 `GetTempPathW`，即便工具链到位也应先以 `TMP`/`TEMP` 重定向到项目内目录，避免在项目外落文件。
 - 本仓库无 `credential.helper`、无 `gh`、无 SSH 密钥；凭据以 LegacyGeneric 存于 Windows 凭据管理器（`git:https://github.com`、`git:https://gitee.com`、`git:https://oauth2@gitee.com`、`git:https://x-access-token@github.com`）。一次性 `-c credential.helper=wincred` 即可读取，无需写入任何配置。
 - GitHub 远端 `archive/2026-12-16` 原为 `1e72000`，与本地 `5e5c1a6` 非同源链（`a6b9c92` 起为独立根提交），快进被拒。处理：本地留 tag `backup/github-archive-1e72000` 保存旧链可回滚，再以 `--force-with-lease` 对齐；Gitee 侧为本地同 SHA，普通推送即可。提交后双远端 SHA 以 `ls-remote` 实测为准。
 

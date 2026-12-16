@@ -1,10 +1,10 @@
 ﻿<#
   Optimize.ps1 —— NotchMon 一键优化
   用法：
-    Optimize.ps1               等价 -Safe（零数据风险，默认）
-    Optimize.ps1 -Safe         结束空闲 node / 收拾 WinShun / 退出 Altair / 清待机列表（5.9.3 起不再碰 AudioSrv）
-    Optimize.ps1 -Aggressive   在 -Safe 基础上重启 explorer、结束 ImeService（执行前弹确认）
-    Optimize.ps1 -Full         在 -Aggressive 基础上，额外统计豆包 / WorkBuddy 占用（只提示不执行）
+    Optimize.ps1               当前暂停：只提示未执行动作后退出（参数契约保留）
+    Optimize.ps1 -Safe         参数保留；当前暂停清理/进程动作
+    Optimize.ps1 -Aggressive   参数保留；当前暂停清理/进程动作
+    Optimize.ps1 -Full         参数保留；当前暂停深度扫描与动作
 
   内部参数 -ServiceStep / -ResultFile 只给"提权重入"用，请不要手工传。
   幂等：重复执行不会重复动手（同一动作 10 分钟内不重做），单步失败不中断后续。
@@ -129,6 +129,16 @@ if ($script:audioAtStart -ne 'Running') {
     Say ('  ! 音频服务开跑前是 ' + $script:audioAtStart + '（本轮不会碰它）')
 }
 if ($SelfCheck) { exit (Invoke-SelfCheck) }
+
+# 许可策略唯一落点为 src/nm_safety.h；独立脚本必须镜像其默认拒绝策略。
+# 此处独立 fail-closed，不依赖主程序/头文件是否随包存在；任务、直接启动和旧请求都受闸。
+$memoryActionsEnabled = $false
+if (-not $memoryActionsEnabled) {
+    Say '内存清理、进程处理和深度扫描已暂停；不会执行本轮动作。'
+    LogLine 'blocked | memory actions paused pending response evidence'
+    exit 10
+}
+
 Write-State 'start'
 function WriteProg([string]$label, [int]$sec = 0) {      # 只换阶段名：起点和总时长沿用卡片已经报出去的那一份
     try {

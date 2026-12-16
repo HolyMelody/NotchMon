@@ -27,7 +27,7 @@ struct NmPanelInput
     int      admin;                 // 1=管理员
     int      iniFallback;           // 参数来自 NotchMon.ini 而不是 params.json
     const wchar_t* paramsMeta;      // L"16 项 · 10 秒前" / L"7 项 · 3 天前"
-    const wchar_t* scenName;        // L"静置" / L"办公" / L"重载"（5.9.9 起；空=未接入）
+    const wchar_t* scenName;        // 其他活动 / 办公 / 重载 / 未判定；其他活动不代表空闲
 
     // 状态带 12 格
     int      cpuPct, memPct;

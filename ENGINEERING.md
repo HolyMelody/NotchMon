@@ -12,7 +12,7 @@
 
 ## 1. 项目定位
 
-Windows 顶部刘海条 + 任务栏贴窗条的轻量监控，加一键内存优化与常驻传感器。约束：不常驻 PowerShell、不装驱动、不弹 UAC；界面与采样全在原生 C++；配置只走 ini 与计划任务。
+Windows 原生状态观察与动态控制系统，以刘海条/任务栏条与管理面板反馈。5.10.22 是当前正式运行件，策略窗口只描述资源读数对照，不再生成代理收益或推荐。历史内存动作保持安全暂停，尚无真实前台配对收益证据。约束：不常驻 PowerShell、不装驱动、不弹 UAC；界面与采样全在原生 C++；配置只走 ini 与计划任务。
 
 三个可执行 + 两个脚本的分工见 `README.md`「组成」。这里只记工程事实。
 
@@ -137,15 +137,34 @@ schtasks /run /tn NotchMonUI
 | `Get-Counter "\System\Processor Queue Length"` 取队列 | 中文系统上按英文名报"找不到计数器" | 性能计数器名随系统语言本地化，`Get-Counter` 不做翻译 | 程序内用 `PdhAddEnglishCounterW`（内部按索引映射）；外部核对用 WMI `Win32_PerfFormattedData_PerfOS_System.ProcessorQueueLength`（MOF 名不本地化） |
 | 把测试副本 `NotchMon_test.exe` 放进 `diag\` 运行 | 看着"进程起来了但什么都没写"，日志跑到 `diag\diag\ui.log`，第二次启动直接 `second instance blocked, exiting` | root 由 exe 所在目录决定（`PathUnder`），副本换目录就等于换一套数据/日志路径；单实例互斥按进程名+互斥名生效 | 测行为一律用根目录的 `NotchMon.exe`；副本只用来验证"能不能编出来" |
 
+### 2026-12-15 补充：退出、一致性与回执
+
+| 现象 | 根因或证据边界 | 替代 |
+|---|---|---|
+| 历史 Stop 忽略等待结果，超时仍关线程与事件句柄 | 活线程可能继续访问已释放依赖；第一轮完整隔离测试 Idle join 超过 3 秒并以 1460 退出，该次具体阻塞阶段未知 | 只在 WAIT_OBJECT_0 后释放；先唤醒全部生产者；Idle 给 10 秒、其他 owner 3 秒；加取消点与阶段日志。仍超时则保留依赖、记录后只终止自身，可能丢缓冲样本 |
+| 追加字段却共用旧状态映射；逐字段覆盖共享账本 | reader/writer 可能布局错位或混读两个周期 | schema 4 独立映射；UI/nm 成对；sequence 校验最多重试 4 次；账本完整局部构造后发布，读锁失败复用完整旧副本并保留年龄 |
+| UI 已确认但仍报告 pending | 采样线程下一拍尚未消费，被误当成界面仍未应答 | pending 同时核对原子 done ticket；实际消息队列测试覆盖 ack 后消费前状态 |
+| 部署固定等 5 秒，只读一次快照就自动回滚 | 忙机快照可能超过 5 秒；旧 JSON 还把 ui_running 直接当作 fresh。第一次 5.10.22 尝试未保存失败状态，不能确定唯一原因 | 有上限地轮询新进程和新鲜快照，失败先保存证据再恢复旧配对；ui_running 表达发布者报告存活，新增 snapshot_fresh 表达新鲜度 |
+| 实验列表的 static vector 同时被 IO 刷新和 UI 导出修改 | LoadSamples 的样本锁不保护 ExpList 自己的静态合并缓存，resize/sort 与迭代存在数据竞争 | 独立缓存锁仅保护 key、发布与私有快照复制；磁盘读取/排序在锁外；epoch 拒绝旧刷新覆盖，pending generation 区分同秒样本 |
+| 一次读失败被缓存成零条数据 | 样本数 0 同时表示空文件与失败，只核对元数据不足以判成功 | LoadSamples 独立输出读取成功且稳定状态；失败不发布缓存，释放独占句柄后无需更改文件即可重试恢复 |
+
+### 5.10.22：隔离 UI 验收与阶段退出
+
+- 现象：按 DPI/96 折算点击未触发实验台体检。根因：专业面板按工作区缩小，实际缩放可小于 DPI 比例；自动周检也会造成“体检已启动”的假阳性。替代：按客户区宽/1400 定位，等待 203 命中区出现；隔离标记压住自动周检，再验证检查文件时间确实变化。
+- 现象：早先候选退出时报 IO join 258，3 秒后以 1460 结束。日志只定位到 IO owner，唯一阻塞调用未知。替代：操作之间响应 shutdown 并记录阶段；正在执行的同步调用仍不可取消，超时保留依赖并终止自身。不能仅加等待预算掩盖。
+- 现象：线程 CPU 加总小于进程 CPU。根因：两次 NtQuery 快照之间已退出的 RefreshOnce 不在末次线程列表。替代：隔离构建在真实函数入口/出口取 QueryThreadCycleTime，首拍初始化与稳态分开；周期不能直接换算成应用响应时间。
+- 后续自然负载仍记录任务栏 WM_PAINT 5657 ms、健康拍约 5750 ms；仅凭墙钟跨度无法区分阻塞调用、缺页和调度。一次 CLI 8 秒超时，后续 Responding=True、新鲜 snapshot。保留为未解决长尾，不能用三轮隔离通过或一张截图宣称所有交互已解决。
+
 ## 6. 关键接口与数据
 
 - **SensData 共享内存**：`Local\NotchMonSens_v1`，字段含 `cpu/mem/freeMB/tempC/freqMHz/magic`。UI 与 Sens 必须同版本成对替换。
 - **HWiNFO 共享内存**：`Global\HWiNFO_SENS_SM2`；头偏移 `sig@0 / offS@24 / szS@28 / nS@32 / offR@36 / szR@40 / nR@44`；读数区每条末尾 32 B 是 `Value/Min/Max/Avg` 四个 double，取第一个；字符串为 ANSI。
 - **配置** `NotchMon.ini`：`[ui] mode=taskbar|notch|off`、`bar=overlay|embed`（`embed` 已废）；`[guard] avail_mb / pages_in / standby_mb / cooldown_s`；`[hw] wake=1` 才允许软件自己拉起 HWiNFO（默认关、每次开机最多一次）。
-- **日志**：`diag\ui.log`（每次启动清空）、`diag\guard.log`、`diag\guard_ack.log`、`diag\guard_request.flag`。
+- **日志**：`diag\ui.log`（启动轮转至 ui.log.old）、`diag\guard.log`、`diag\guard_ack.log`、`diag\guard_request.flag`。
 - **窗口类名**：条 `NotchMonTaskBar`、面板 `NotchMonPanel`、消息窗 `NotchMonMsg`、刘海条 `NotchMonBar`（**不是** `NotchMon`，那是标题）。
 - **计划任务**：`NotchMonUI`（界面，Highest）、`NotchMonSens`（传感器）、`NotchMonGuard`（守护）。
-- **状态快照**：`Local\NotchMon_Status_v1`，`sizeof(NmStatus)`，`magic='NMS1'/ver=1`；`tick` 是 `GetTickCount`，0 = 界面已退出；界面每秒覆盖一次，字段见 `src\nm_status.h`。
+- **状态快照**：Local/NotchMon_Status_v4（Windows 映射名分隔符为反斜杠），schema 4；tick 为 GetTickCount，0 表示退出；单写者发布，读方最多 4 次一致性尝试；UI 与 nm 成对部署，SensData 未变。唯一格式在 src/nm_status.h。
+- **状态新鲜度**：JSON 的 ui_running 是发布者报告的运行状态；snapshot_fresh 与 source=snapshot 才表示本次读取在 5 秒窗口内。source=snapshot_stale 时保留最后读数与年龄，不能据此执行控制；这不是独立的进程存活探测。共享布局不变，新增的是格式字段。
 - **取数口**：`nm.exe status [--json]`（console，推荐给 AI）；`NotchMon.exe /status [--json]`（GUI，先 `AttachConsole` 再退回 `CONOUT$`）。输出字段唯一实现点是 `src\nm_status.h`。
 - **自测工具**：`tools\hwsm-selftest.exe <秒数>` 造 `Local\HWiNFO_SENS_SM2` 假表；源码 `tools\hwsm-selftest.cpp`。
 
@@ -153,8 +172,11 @@ schtasks /run /tn NotchMonUI
 
 下一个接手的人最容易犯的错，就是把「代码写了」当成「验证过了」。凡是没实测过的能力，一律列在这里，验证过了就删掉并写进第 7 节的变更记录。
 
+5.10.22 当前边界：没有真实前台应用启动/切换/响应的配对基线或卡顿 WPR trace；内存动作保持暂停，未启用外部进程控制。最终隔离整应用三轮退出 89/2015/1138 ms，不能排除早先 IO 超时；阶段取消点不能取消正在执行的文件/内核调用。正式 CPU 30.27 秒为 0.258% 单核，随后 60.05 秒为 0.468%，未认定稳定达到 0.3%；不同负载旧窗口不构成收益对照。任务栏物理截图与双入口通过，真实全屏、Explorer 重启、多 DPI、长期体验与点击至绘制尚未完整验收。应用/钉住/删除/调参仍有 UI 文件写入，体检尚未保留子进程完成/失败反馈。缓存不能识别同路径、同大小且人为恢复 mtime 的外部替换；旧 AppendLine 短写/失败可能丢 pending 的边界仍在。
+
 | 能力 | 状态 | 阻塞点 | 验证方法 |
 |---|---|---|---|
+| 5.10.8 完整运行态发布验收 | 双条热修复已部署，任务栏可见/刘海隐藏；完整发布未验收 | 全屏/Explorer 重启、真人切页、动作唯一入账、多机与持续新鲜度仍缺证据 | 局部回归用 `py -3 tools/test-visibility.py`；再逐项过 6.6，不以单次快照替代 |
 | 条左侧点击 → 打开管理页 | **未验证（真人点击）** | 目标进程提权，脚本无法合成点击（UIPI） | 人手点一次条子左侧，看是否弹 `panel: WxH` 日志并出现管理页 |
 | 药丸点击 → 秒级优化 | 已验证一次（真人点击命中，日志 `药丸按下` + `fast lane: … ms=1297`） | 同上，合成点击不稳定 | 人手再点一次，看结果卡与 `fast lane` 日志 |
 | DPI 125% / 100% | **未验证** | 本机只有 150% | 改缩放重启，看条是否压住托盘、文字是否溢出 |
@@ -174,7 +196,7 @@ schtasks /run /tn NotchMonUI
 ## 6.6 出包前验收清单（逐条过，缺一条不出包）
 
 1. 编译三条全过（界面 / 传感器 / 守护），无新增警告。
-2. `powershell -File src\backup\restore.ps1 -Check` `[new]` 段五项全绿，盘上就是本套。
+2. `powershell -File src\backup\restore.ps1 -Check` `[new]` 段六项全绿，盘上就是本套。
 3. 条截图：四段数字齐全、温度有值、药丸在右端、未压托盘图标（`diag\tb_overlay.png`）。
 4. 面板截图：七行不溢出、`温度` 行有封装值（`diag\panel_shot.png`）。
 5. `diag\ui.log` 无 `card show skipped`、无重复 `start:`、无 `CRASH`。
@@ -816,3 +838,114 @@ schtasks /run /tn NotchMonUI
 - 只修正文档编码问题，移除 ARCHITECTURE.md 的意外 UTF-8 BOM，补末尾换行。没有改变程序行为或系统配置。
 - 交接复核显示正式运行仍为 5.10.7、PID 20260、Responding=True，nm status 返回约 531 ms 的新鲜快照，guard.on=true。samples.csv 持续更新到 12:54:12。restore.ps1 -Check 六件通过。已核对旧 NotchMon.new.exe 与正式件哈希相同，新验证件在 diag/NotchMon.verify.exe，不能混用。
 - 文档按当前文件与命令输出核对，git diff --check 通过。本轮仅交接，不重跑程序回归，不推送远端，不把未部署修复说成已在用户机器生效。完整产品目标未完成，按用户要求暂停，后续由新窗口继续。
+
+## 5.10.9（2026-12-14）本机回收暂停与未知值传播
+
+- **目标/改动**：系统级回收全入口暂停；守护开关/UI 显示暂停；数据不足的收益不再以 0 导出。
+- **决定与取舍**：先保护本机前台响应，待用户体验后再验证；未部署安装包。
+- **指纹**：NotchMon.exe 641,024 B / C26AA038768857A3FD655E51266595B03BA394E76A49BD179609DE4A4E1130A8。
+- **验证**：候选完整联编；本轮部署后仅核对状态口，未跑测试或触发清理。
+- **回滚**：restore.ps1 -To old；运行旧件前需先确保 UI/Sens 成对。
+- **状态口指纹**：nm.exe 27,136 B / 784839E79F741A85A87F4904A7926FB45A97C859232539F48B41C078B2F4C856；UI 与 nm.exe 同编译 5.10.9 的 nm_status.h。
+
+## 5.10.10 快速修正（2026-12-14）
+设置暂停项点击留在设置层；只读动作结果收益改未知。构建完成并准备部署，体验回归待用户反馈。UI 66EB3DB7E936F8BEFC124C87C3698AFE349AD0BE00535A64391D5DEA037D281C；nm.exe 0A38146F7E2618C43637E725338921B1DDF24A273D9E45B14A08B61DE700B7B0。
+## 2026-12-14 · 5.10.10 本机部署与卡顿处理
+
+- **目标/文件**：面板复用窗口时不在任务栏鼠标释放链同步取数；记录慢面板调用。收益不足时沿 UI/Markdown/JSON 保持未知。快车道、深扫、守护和独立 PowerShell 清理入口默认封闭，避免绕过暂停。部署 NotchMon.exe、NotchMonGuard.exe、Optimize.ps1、IdleScan.ps1 并同步 src/backup/new/ 与 restore.ps1 指纹。
+- **决定与取舍**：运行外观保持原样；先暂停系统级回收，等待本机前台响应配对证据。点 CPU 后是否恢复顺畅必须由实际点击确认，不把程序响应标志当作点击验收。
+- **验证**：完整构建及隔离回归通过；restore.ps1 -Check 六项匹配；UI PID 18448 Responding=True。两个状态入口返回同一 5.10.10 新鲜快照、任务栏模式、提权与 sens 温度来源；guard 关闭。未做真人点击与清理动作测试。
+- **回滚**：先退出 UI 并等镜像卸载，再用 src/backup/new/ 中本次同步件恢复；需要退到旧版本时使用 restore.ps1 -To old 并按 UI/Sens 配对要求操作。
+
+## 5.10.11（2026-12-14）面板点击、收益语义与动作许可
+
+- **目标/文件**：修复任务栏 CPU 点击打开面板时的同步工作；让未应用、观察中、数据不足、不可比与已结算收益保持真实语义；统一主程序和 Guard 的内存动作许可，并将安全暂停与用户关闭分开。改动 `src/nm_panel.cpp`、`src/NotchMon.cpp`、`src/nm_exp.cpp/.h`、`src/nm_status.h`、新增 `src/nm_safety.h`、Guard 与两份脚本及备份/状态指纹。
+- **决定与取舍**：面板先出窗口再首读，常规数据刷新为 5 秒；实验台锁争用时取上次发布视图。该方案避免点击链等数据，但首次读数仍在 UI 消息线程执行一次，非完全异步。内存回收默认拒绝；脚本保留独立总闸以覆盖直接调用。未知收益用空/`null`，不伪造成 0。
+- **新踩坑**：在共享状态结构末尾追加 `guardState` 后，映射头 `ver` 必须随每次快照写入更新；否则同一运行实例中的 `nm.exe` 仍会按旧 schema 读取并误把暂停报告为关闭。状态 schema 升为 3，旧版 CLI 安全退回现采。
+- **验证**：四个 C++ 单元 `-Wall -Wextra` 零输出；完整 UI 联编 643,072 B；Guard、`nm.exe`、面板工具构建通过。面板 `--selftest` 全项通过；实验台隔离回归验证有效 -50%、近零硬缺页基准未知、窗口未满时差值未知；Guard/Optimize/IdleScan 独立入口拒绝回归、脚本解析与 BOM 检查通过。完整测试均未运行生产清理。
+- **部署/验收边界**：验证构建位于 `diag/NotchMon-5.10.11.exe`；本轮用户已授权部署，真人 CPU 点击是否不再卡顿仍未验证；快照 CPU 99% 只是单次观察，根因未知。
+- **回滚**：保留部署前 5.10.10 的运行文件副本；部署后如需回滚，停止 UI 并确认进程退出，再恢复该副本。状态客户端若不支持 schema 3 会自动退回现采。
+
+### 2026-12-14 · v5.10.12 · 修正动作收益显示并部署
+
+- **目标 / 文件**：解决动作收益出现伪零或陈旧值；调整 src/nm_panel.cpp、src/nm_exp.cpp、src/nm_exp.h 的面板与策略评价字段，src/nm_status.h 版本号升至 5.10.12；同步 nm.exe、src/backup/new/ 与 src/backup/restore.ps1 指纹。
+- **决定与取舍**：不可比时清空收益及有效标记；动作未结算或证据不足时保留未知，已测负差和零差如实显示。内存动作许可继续默认暂停。
+- **新踩的坑**：交互自测能验证回调和绘制口径，但提权运行窗口不在 desktop-tree 的可见窗口列表中；工具无法替代真人点击验收。
+- **验证**：三个 UI 单元 -Wall -Wextra 编译零输出；完整联编；面板 selftest 与隔离实验台回归通过，覆盖负收益、未知、未应用、不可比和 JSON 导出。两个状态入口都返回 5.10.12、新鲜 snapshot、任务栏模式、paused、sens；PID 17944 Responding=True；restore.ps1 -Check 六件全部与备份一致。
+- **运行件 / 回滚**：UI 642,560 B SHA-256 450016819013C740D2F5FCDE78727729C0079292132AC9A1CCE0246E2334745F；nm 27,136 B SHA-256 AA65C7CAE1929C284B4A65C4AE9EC6536864F5386066E2DE961A1C6ADB01392E。当前正式件已部署；旧 UI 回滚副本为 diag/rollback-5.10.11-20261214.exe。未打包、提交或推送。
+
+### 2026-12-14 · v5.10.13 · 低内存任务栏点击卡顿防护
+
+- **目标 / 文件**：处理低可用内存时任务栏条仍在 UI 线程访问 Explorer，以及面板首开和 IO 缓存竞争导致点击/重绘等待。改 src/NotchMon.cpp、src/nm_panel.cpp、src/nm_status.h，更新 src/backup/new/ 与 restore.ps1 指纹。
+- **决定与取舍**：任务栏健康拍复用 OptPressureGate，CPU 忙、可用内存低于 2,560 MB 或内存读数未知时暂缓 Explorer 窗口检查与布局，压力解除后恢复；暂停期间条上布局可能暂时不跟随任务栏变化。面板首帧交给消息循环自然绘制；LegacyCache / ProgGet 抢不到锁就返回未知/空进度，不让 UI 等 IoThread。首次真值读取仍在显示后的首个定时器回调中执行。
+- **新踩的坑**：只按 CPU 保护任务栏窗口维护不够；低内存而 CPU 瞬时较低时，跨进程 Explorer 调用仍可能卡 UI。AvailPhysMB() 的 -1 必须按压力处理，不能当作宽裕。
+- **验证**：三个 UI 单元 -Wall -Wextra 无警告，完整联编；面板 --selftest 全项通过（含首次打开不在点击调用链内 pull）；两个状态入口都返回 5.10.13、snapshot，UI Responding=True。部署时现场可用内存 2,156 MB，ui.log 记录 taskbar: visibility checks deferred (cpu=0 avail_mb=2181)；restore.ps1 -Check 六项全绿。随后用户在约 1,952 MB 可用内存时实际点击任务栏 CPU 区，反馈正常打开、没有未响应；本次点击无单独耗时日志，只能证明该次操作通过，不能据此认定所有低内存卡顿场景均解决或根因已确定。未制造压力。
+- **运行件 / 回滚**：UI 642,048 B / E5C51ADE56B502C20992673BE9EDA20BDAF05AC520390BAC4FAAF624A03DE030；nm.exe 27,136 B / 1E271A9BB6D81B7EA1E6AF20A9A4F6869BF0C1D2EECD9D22203DE580AA43B9B3。回滚副本 diag/rollback-5.10.12-20261214.exe、diag/rollback-nm-5.10.12-20261214.exe。未打包、提交或推送。
+
+### 2026-12-15 · v5.10.14 · 可信观测与后台生命周期，本机部署
+
+- 目标：修正暂停时场景冻结、账本混读、陈旧未知值、暂停按钮错误承诺和线程退出资源顺序。改动 NotchMon.cpp、nm_panel.cpp、nm_status.h、新 nm_response.h；状态/场景/生命周期/回执及面板和动作隔离回归通过。
+- 取舍：LedgerThread 唯一场景评估者；完整账本发布；schema 4 独立映射，UI/nm 同步。自身回执不冒充应用响应。内存、深扫、守护保持 fail-closed。
+- 新坑：首次完整隔离退出 Idle 超 3 秒以 1460 结束，具体阶段未知；增加取消点/阶段、Idle 10 秒预算。同步查询不可取消；超时保留依赖并终止自身，可能丢缓冲样本。提权 PID Path 为空，首轮部署检查在停止/覆盖前安全拒绝；随后经任务 XML 确认执行路径。
+- 验证：完整隔离三轮 96/232/26 ms；状态 8451、场景 71、回执 13；生命周期超时/释放/20 轮每 owner、handles 45→45；动作账、freshness、面板通过。部署 PID 22812，双接口 12 份 484–953 ms 快照、sens/paused，任务栏可见/刘海隐藏。真实前台因果收益及全部压力场景未证明。
+- 正式指纹：NotchMon.exe 648704 B / DA358F83D6FFDA6E62598F5CF542217BD2AC4D69507843632EA0979F8A36948A; nm.exe 30720 B / 7EDED3E276BE7AFB3BD8BF83D86057FBED2B2F1531DB83E75E92885516F6ABF3。回滚目录 D:/Wu/NotchMon/diag/rollback-5.10.13-20261215-021927。未打包、提交、推送。
+
+### 2026-12-15 · v5.10.15 · 去掉重复置顶唤醒，本机部署
+
+- **目标 / 文件**：移除 150 ms 定时器对任务栏条层级的重复唤醒；改 `src/NotchMon.cpp`、`src/nm_status.h` 版本号，成对更新 UI/nm、备份和指纹。
+- **决定与取舍**：健康拍保留每秒一次的 `TbRaise()`；其自身已有 1 秒限频，因此 150 ms 定时器重复唤醒不产生更快的有效检查。压力时层级检查仍受原门控。此改动减掉一个定时器，不承诺可测 CPU 收益。
+- **新踩的坑**：提权进程停止后，3 秒检查仍短暂看到进程；按退出/镜像卸载状态确认后才覆盖，未发生写入中途覆盖。当前 shell 的 `wpr -start CPU -filemode` 报 0xc5585011（无法启用系统性能采样策略），未生成 ETL，不能从 WPR 得到热点结论。
+- **验证**：三个 UI 单元 `-Wall -Wextra` 零告警；面板 selftest、场景 71、状态 638 与 12 JSON、回执 13、生命周期 45→45、可见性 48/18、隔离应用 3 轮通过（85/246/254 ms）。双状态入口部署后均返回 5.10.15、snapshot、sens、paused；Responding=True。
+- **运行成本**：30 秒 0.99% 单核、10 秒 0.938% 单核；工作集样本 20.4→17.4→10.5 MB。CPU 仍高于 6.6 节 0.3% 门槛，不以短窗口或系统负载变化宣称通过。普通权限隔离插桩副本测得一次性 `PdhInit` 约 1.03–1.17 CPU 秒；UI 主线程约 62.5 ms / 22.2 秒（约 0.28% 单核）；其他线程时间多落在 15.6 ms 计时粒度，不能精确解释正式进程的 0.94%。不把一次性初始化当成稳态热点。
+- **正式指纹 / 回滚**：UI 648,704 B / `C1A23FD026E3478F203CE8F37258898C326097D8DAE3711D2C43D53C1808E3D1`；nm 30,720 B / `1928B8A990C5F3904568AC3BE9DC8776EFC1A45B72EACDA5F1B623076AC4EC72`。5.10.14 配对回滚目录 `diag/rollback-5.10.14-20261215-025519`。未打包、提交或推送。
+
+### 2026-12-15 · v5.10.16 · 新账本评估与暂停态降采样，本机部署
+
+- **目标 / 文件**：避免同一份内存账本在 LedgerThread 2 秒循环中被重复算作守护连续命中；安全暂停时减少完整 PDH 账本刷新开销。修改 src/NotchMon.cpp、src/nm_status.h、tools/test-ledger-policy.py、场景测试断言及架构记录，并同步 UI/nm 备份与 restore 指纹。
+- **决定与取舍**：场景观察保持 2 秒；5.10.16 将暂停账本到期触发点设为 5 秒、由 2 秒主循环检查，许可开启时仍为 2 秒。GuardStep 只消费新账本；缺失/过期会清空命中 streak。实测年龄到约 6.7 秒后，5.10.17 将暂停触发点提前至 3 秒。控制许可为关闭常量，因此没有启用系统动作。
+- **验证**：账本策略 15 项、场景 71 项、状态 839 项与 12 组 JSON、生命周期句柄 45→45、回执 13 项通过；UI 三单元 -Wall -Wextra 零输出，UI/nm 完整构建成功。随后由 5.10.17 的 restore.ps1 -Check 复核六件全绿。
+- **部署观察**：任务 NotchMonUI 启动 PID 22908，Responding=True；两个状态入口均返回 5.10.16、新鲜 snapshot、temp_source=sens、guard.state=paused。当前机器自然 CPU 负载约 83%、可用内存约 3.5 GB、硬缺页指标暂时未知；不能用该单点宣称 CPU 或前台体验改善。WPR 仍未取得 ETL。
+- **正式指纹 / 回滚**：UI 648,704 B / 66E60EA88593F073445B43AF096731BABC8DD3D138C863DAF9AB34D9F25127F5；nm 30,720 B / 0E88CB9A1E3633A30E9039C5520A2D13274347FBEE6601B48ADF5D65FB5DC992。5.10.15 配对回滚目录 diag/rollback-5.10.15-20261215-1120。未打包、提交、推送。
+
+### 2026-12-15 · v5.10.19 · 压力态任务栏条层级自愈，本机部署
+
+- **目标 / 文件**：修复进程存活、任务栏模式正常但状态条被系统任务栏窗口压住后不恢复的问题。修改 src/NotchMon.cpp、src/nm_status.h、src/backup/new/NotchMon.exe、src/backup/new/nm.exe、src/backup/restore.ps1、README.md、ARCHITECTURE.md。
+- **根因与取舍**：低内存/高 CPU 压力闸同时跳过 TbRaise；条窗仍 IsWindowVisible，故隐藏自愈不触发。压力态只对已存在、可见的 overlay 限频重申 HWND_TOPMOST，不遍历其他窗口、不访问 Explorer；TbEnsure/TbLayout/SysTaskbar 继续受保护。代价是置顶浮窗压在任务栏区域时可能短暂被盖。
+- **验证**：离屏 Win32 重叠窗口抽取生产 TbCoveredBy/TbRaise 验证普通压力路径被门控、压力轻路径恢复遮挡；可见性回归 48 状态/18 切换；三个 UI 编译单元 -Wall -Wextra 零输出，UI/nm 完整构建成功。部署后真实 EnumWindows 与截图确认任务栏条可见。
+- **运行件 / 指纹**：5.10.19 PID 28220 Responding=True；双状态入口均读取 5.10.19。UI 648,704 B / 01C43B128F16B49FAB325C73B1654619C9D1DC9165E5A7D5A91D1B84FDDE7B0D；nm 30,720 B / 3192ADF59BE507B57D3745E454F52AB5EC00BF56974560CDC16BCC656EA830C9；restore.ps1 -Check 六件通过，脚本 BOM EF BB BF。回滚副本 diag/rollback-5.10.18-before-5.10.19-20261215。
+- **边界**：系统自然高负载时采样线程多次慢于 5 秒，状态快照曾陈旧；不能据此宣称 CPU 收益。托盘溢出、通知浮窗及面板边缘交互仍需自然使用观察。未打包、提交或推送。
+
+### 2026-12-15 · v5.10.21 · 策略候选检查与噪声收敛，本机部署
+
+- **目标 / 文件**：修正策略库“自动更新”被关闭的内存动作总闸挡住、并可能覆写当前 `params.json` 的问题；减少时间戳不同但策略相同的重复档案。修改 `src/NotchMon.cpp`、`src/nm_exp.cpp/.h`、`src/nm_panel.cpp`、`src/nm_status.h`、`tools/nm_probe.ps1`、实验台隔离自测、README、ARCHITECTURE 与系统闭环审计文档。
+- **决定与取舍**：每周只检查硬件基线；场景新鲜且非重载、CPU 未繁忙、可用量高于当前阈值两倍、没有优化工作时才运行。候选模式只输出 `params_<ver>.json` 和 `probe_last_check.txt`；阈值已存在则不重复加档；不学习日常行为、不改生效参数、不自动应用，也不采集不参与参数决策的进程榜。检查脚本仍查询 CIM/WMI；隔离两次运行 9.4 秒和 5.1 秒，证明这是低频工作但不为零成本。
+- **新踩的坑**：若只保存新策略文件，检查发现阈值未变时就没有新档案；程序重启后会再次判为到期。现在用 `probe_last_check.txt` 记录检查时间，并纳入实验台活动时间。
+- **验证**：候选隔离试验首次写一份、第二次不重复，当前参数 sentinel 哈希不变；`ExpLastProbeAt`/`ExpProfilesUpdatedAt` 时间戳隔离断言通过。三个 UI 单元告警编译零输出；完整链接 UI 649,216 B；面板、实验台新鲜度/账本、场景、状态、回执、线程生命周期回归通过。WPR CPU 再次报 `0xc5585011`，无 ETL。
+- **部署 / 观察**：旧实例退出且镜像卸载后替换，由 `NotchMonUI` 启动 PID 12644。双状态入口均为 5.10.21、新鲜 snapshot、`temp_source=sens`、`guard.state=paused`；任务栏条可见、刘海条隐藏；`restore.ps1 -Check` 六件匹配、BOM 正确。部署前 5.10.20 的 60 秒自然 CPU 为 1.14% 单核；部署后 5.10.21 首个 60.2 秒为 1.40%，随后两段 30 秒合计 1.09%。负载窗口不匹配，不能归因版本变化；均未达到 0.3% 门槛。
+- **运行件 / 回滚**：UI 649,216 B / `633C8B5A4B822D8047FC383C4B71B02DBB0C6E451DD9EA3FC4A9D30632724CC0`；nm 30,720 B / `40A1D2720CC26782EC288F796C243277E8820A2C4730AD45C7EB6A36C7FA48FD`。部署前配对副本及 `restore.ps1` 保存在 `diag/rollback-5.10.20-before-5.10.21-20261215`。未打包、提交或推送。
+
+### 2026-12-15 · v5.10.17 · 修正暂停账本检查延后，本机部署
+
+- **目标 / 文件**：5.10.16 的 5 秒账本到期值由 2 秒主循环检查，实际新鲜度一度超过目标；把暂停态账本到期触发点提前至 3 秒，降低检查循环带来的延后。修改 src/NotchMon.cpp、src/nm_status.h、账本策略测试与架构/README 记录。
+- **决定与取舍**：账本许可关闭时 3 秒触发、每 2 秒检查；许可开启时保持 2 秒。此门槛让常规检查延后落在约 5 秒内；线程调度或 PDH 阻塞仍可能让完成时间更长。场景观察独立保持 2 秒，GuardStep 每份新鲜账本仅评估一次，过期/缺失即清连续命中。动作继续 fail-closed。
+- **验证**：账本策略 15 项、场景 71、状态 657 + 12 JSON、生命周期句柄 45→45、回执 13 项通过；三个 UI 单元 -Wall -Wextra 无输出，UI/nm 完整构建成功。七次约 2 秒间隔取样的 scene 均有效且年龄约 1.0–1.3 秒，ledger 年龄约 1.0–3.2 秒。
+- **部署**：NotchMonUI PID 27904，Responding=True；双状态入口返回 5.10.17、snapshot、sens、paused。30 秒 CPU 0.78% 单核，工作集 19.8 MB；超过 0.3% 工程门槛，没有相同负载下的配对对照，不能宣称性能收益。restore.ps1 -Check 六件全绿，脚本 BOM 为 EF BB BF。
+- **正式指纹 / 回滚**：UI 648,704 B / 36AFA73E743D22B4C6C92300963BB69CB5006709E7ACFB8EF15CF23A1C142C56；nm 30,720 B / 76635C085ED68E7A49C31029BDA7A10BEC9402572B4454575176AB8755A39651。5.10.16 回滚目录 diag/rollback-5.10.16-20261215-1140。未打包、提交、推送。
+
+### 2026-12-15 · v5.10.22 · 反馈去噪、缓存与后台操作，本机部署
+
+- 目标 / 文件：资源读数不再充当体验收益，降低重复解析并将实验导入、导出、手动体检移出 UI。修改 src/NotchMon.cpp、nm_exp.cpp/.h、nm_panel.cpp、nm_status.h、隔离回归、备份与三件文档。
+- 决定与取舍：取消内存代理分数及最佳策略推荐，响应收益保持未知；暂停时不学历史 futile。缓存有界、元数据失效、失败可恢复；IO 单槽发布后禁止并发 UI 策略写入。UI 应用/钉住等同步写入、体检完成反馈、AppendLine 短写边界仍未解决，不宣称 UI 零 IO 或在线学习。
+- 新坑：先前候选 IO 退出超时 1460，唯一调用未知；操作间加停止点和阶段记录，保持 3 秒 join 预算。专业面板按工作区缩放，隔离点击不能仅按 DPI；抑制自动周检才可证明手动入口。测试提取 IoThreadStop 需要携带新阶段变量，已补依赖。
+- 验证：三个 UI 单元零告警，nm 有既有 unused-function 警告；资源语义 8 项和 records 缓存/切根/瞬态失败/并发导出通过。最终完整隔离三轮退出 89/2015/1138 ms；手动体检完成且当前参数不变；生命周期超时/释放与句柄 45→45 通过。候选源码哈希在构建前后匹配。
+- 部署：确认正式进程退出、再等 5 秒后覆盖 UI/nm；计划任务启动 PID 17784。双入口 12 份新鲜快照、sens、paused；六件恢复指纹匹配，restore BOM EF BB BF。物理截图任务栏条 1475,1354–1853,1400，位于 Shell_TrayWnd 之前、刘海隐藏。
+- 成本：正式自然 30.27 秒 / 0.078125 CPU 秒 / 0.258% 单核；随后 60.05 秒 / 0.281250 CPU 秒 / 0.468%。未稳定达 0.3%，负载不同不推断相对旧版收益。raw 为 diag/thread-cpu-51022-deployed-20261215-162825.json 与 diag/thread-cpu-51022-deployed-20261215-confirm60.json。真实应用配对响应和 WPR ETL 仍缺证据。
+- 运行件 / 回滚：UI 652800 B / CB860D605E6AEAD871B654C3DECB17123F3E01BFFE7C392472B9BE4CFFC655EE；nm 31232 B / DE8CD99967105C9E7B8D0997806DD892DF36F7C10BABCBD4D55AD1573022838D。配对副本 diag/rollback-5.10.21-before-5.10.22-20261215-162756。内存动作继续暂停；未打包、提交或推送，完整发布验收未通过。
+
+### 2026-12-15 · Export 采样一致性候选回归（未部署）
+
+- **目标 / 文件**：验证 dirty 主树 src/nm_exp.cpp 中样本 flush 失败拒导出、generation 快照及 ExpList cacheEpoch 竞争修复；本记录不表示这些候选已进入正式运行件。
+- **决定与取舍**：用独立 TEMP 根对 Export、写入故障恢复、pending 尾部及 records/cache 做短回归；不启动 UI、不操作正式数据，也不以自测替代真实应用响应测量。
+- **新踩的坑**：ExpList 稳定 cache miss 即使输掉共享缓存 publication epoch，也必须把自己的稳定 candidate 返回给当前调用；共享缓存发布胜负不能决定本地结果。
+- **验证**：NM-SHORT-01 jobs=1 顺序运行四组：exp-export-selftest.cpp、exp-write-a3-selftest.cpp、a3-pending-tail-selftest.cpp、exp-records-selftest.cpp + src/nm_exp.cpp。均以 MinGW -O2 -Wall -Wextra -finput-charset=UTF-8 编译无警告，运行退出码 0；覆盖 flush/短写/flush-close 故障、恢复 exactly-once、generation 阶段、cacheEpoch 并发交错、pending tail 与缓存替换/切根/瞬态读取恢复。构建件和数据在 C:\Users\xyh\AppData\Local\Temp\NotchMon-NM-SHORT-01-2783619d709f47a89d221c0e730fb343 及各自测试 TEMP 根，任务结束后窗口已释放。
+- **运行件 / 回滚**：正式运行件保持 5.10.22，本轮未构建正式 UI/nm、未部署、未改运行件指纹、未打包或推送。仍需真实前台应用配对响应、稳定自然 CPU 测量和 WPR/WPA 根因证据；导出错误在 UI 的分类反馈也尚未改善。若候选回归后续发现缺陷，只回退本轮 nm_exp.cpp 对应局部差异并保留其他 dirty 用户修改。

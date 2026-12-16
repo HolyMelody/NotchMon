@@ -56,7 +56,7 @@ static long long FileSize(const wchar_t* p)
     return li.QuadPart;
 }
 
-static bool ReadAll(const wchar_t* path, std::string* out)
+static bool ReadAll(const wchar_t* path, std::string* out, long long maxBytes = -1)
 {
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            NULL, OPEN_EXISTING, 0, NULL);
@@ -64,8 +64,21 @@ static bool ReadAll(const wchar_t* path, std::string* out)
     DWORD n = 0;
     out->clear();
     char buf[4096];
-    while (ReadFile(f, buf, sizeof(buf), &n, NULL) && n) out->append(buf, n);
+    bool ok = true;
+    for (;;)
+    {
+        DWORD take = sizeof(buf);
+        if (maxBytes >= 0)
+        {
+            if ((long long)out->size() >= maxBytes) break;
+            take = (DWORD)std::min<long long>(take, maxBytes - (long long)out->size());
+        }
+        if (!ReadFile(f, buf, take, &n, NULL)) { ok = false; break; }
+        if (!n) break;
+        out->append(buf, n);
+    }
     CloseHandle(f);
+    if (!ok) { out->clear(); return false; }
     // 外部编辑器（PowerShell / 记事本）写出的 CSV 可能带 UTF-8 BOM，
     // 不剥掉的话首行表头会被当成一条版本记录，表里多出「﻿ver」这种假行
     if (out->size() >= 3 && (unsigned char)out->at(0) == 0xEF &&
@@ -74,15 +87,22 @@ static bool ReadAll(const wchar_t* path, std::string* out)
     return true;
 }
 
-static bool WriteAll(const wchar_t* path, const std::string& s)
+static bool WriteAll(const wchar_t* path, const std::string& s, bool durable = false)
 {
     wchar_t tmp[520];
     _snwprintf_s(tmp, 520, _TRUNCATE, L"%s.tmp", path);
     HANDLE f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return false;
-    DWORD n = 0; bool ok = true;
-    if (!s.empty()) ok = WriteFile(f, s.data(), (DWORD)s.size(), &n, NULL) != 0;
-    CloseHandle(f);
+    size_t offset = 0; bool ok = true;
+    while (offset < s.size())
+    {
+        DWORD chunk = (DWORD)std::min<size_t>(s.size() - offset, 0x7ffff000u), n = 0;
+        if (!WriteFile(f, s.data() + offset, chunk, &n, NULL) || !n || n > chunk)
+        { ok = false; break; }
+        offset += n;
+    }
+    if (ok && durable) ok = FlushFileBuffers(f) != 0;
+    if (!CloseHandle(f)) ok = false;
     if (ok) ok = MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
     if (!ok) DeleteFileW(tmp);
     return ok;
@@ -370,18 +390,85 @@ struct Samp
     int avail, standby, free, hf, commit, cpu, queue;
 };
 
-static int LoadSamples(Samp* out, int cap)
+#ifdef NM_EXP_SELFTEST
+// Test-only rendezvous points; hooks execute outside sample/cache locks.
+static void (*s_expListCacheTestHook)(int stage, ULONGLONG epoch, int stable, int count) = NULL;
+#define NM_EXP_LIST_TEST_HOOK(stage, epoch, stable, count) do { if (s_expListCacheTestHook) s_expListCacheTestHook((stage), (epoch), (stable), (count)); } while (0)
+#else
+#define NM_EXP_LIST_TEST_HOOK(stage, epoch, stable, count) ((void)0)
+#endif
+
+static CRITICAL_SECTION* SampCs(void)
 {
+    static CRITICAL_SECTION cs;
+    static bool once = (InitializeCriticalSection(&cs), true);
+    (void)once;
+    return &cs;
+}
+
+// Under SampCs: an uncertain append must not be read again beside pending.
+static long long s_sampReadLimit = -1;
+static int LoadSamples(Samp* out, int cap, bool* readStable = NULL)
+{
+    if (readStable) *readStable = false;
     wchar_t p[520]; P(p, 520, L"data\\samples.csv");
+    if (!out || cap <= 0) return 0;
+    // LabTickIo asks for ExpList and ExpCurve in the same refresh. Keep one
+    // bounded decoded tail so those readers do not parse the full CSV twice.
+    // The key includes the data root, byte size, and NTFS last-write time;
+    // cache publication is skipped if the file changes while it is read.
+    CRITICAL_SECTION* cs = SampCs();
+    static std::vector<Samp> cache;
+    static wchar_t cachePath[520] = { 0 };
+    static ULONGLONG cacheSize = 0;
+    static FILETIME cacheWrite = {};
+    static bool cacheValid = false;
+    static long long cacheReadLimit = -1;
+
+    EnterCriticalSection(cs);
+    WIN32_FILE_ATTRIBUTE_DATA before = {};
+    if (!GetFileAttributesExW(p, GetFileExInfoStandard, &before))
+    {
+        DWORD error = GetLastError();
+        if (readStable) *readStable = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        cacheValid = false;
+        cache.clear();
+        LeaveCriticalSection(cs);
+        return 0;
+    }
+    ULONGLONG size = ((ULONGLONG)before.nFileSizeHigh << 32) | before.nFileSizeLow;
+    bool sameKey = cacheValid && cacheReadLimit == s_sampReadLimit && _wcsicmp(cachePath, p) == 0 &&
+        cacheSize == size && cacheWrite.dwLowDateTime == before.ftLastWriteTime.dwLowDateTime &&
+        cacheWrite.dwHighDateTime == before.ftLastWriteTime.dwHighDateTime;
+    if (sameKey)
+    {
+        if (readStable) *readStable = true;
+        int n = (int)cache.size();
+        int take = (n < cap) ? n : cap;
+        if (take > 0) memcpy(out, cache.data() + (n - take), (size_t)take * sizeof(Samp));
+        LeaveCriticalSection(cs);
+        return take;
+    }
+
     std::string js;
-    if (!ReadAll(p, &js)) return 0;
-    // 只保留最后 cap 行：先数行数，再跳过头部的空行
+    if (!ReadAll(p, &js, s_sampReadLimit))
+    {
+        cacheValid = false;
+        cache.clear();
+        LeaveCriticalSection(cs);
+        return 0;
+    }
+    // Parse at most the last 20,000 physical rows. Include an unterminated
+    // final row in the count so cap=1 always selects the actual newest row.
+    const int keep = 20000;
+    std::vector<Samp> decoded;
     int total = 0;
     for (size_t i = 0; i < js.size(); ++i) if (js[i] == '\n') ++total;
-    int skip = (total - cap > 0) ? (total - cap) : 0;
-    size_t pos = 0; int seen = 0; int n = 0;
+    if (!js.empty() && js.back() != '\n') ++total;
+    int skip = (total > keep) ? total - keep : 0;
+    size_t pos = 0; int seen = 0;
     bool head = true;
-    while (pos < js.size() && n < cap) {
+    while (pos < js.size()) {
         size_t e = js.find('\n', pos);
         if (e == std::string::npos) e = js.size();
         std::string line = js.substr(pos, e - pos);
@@ -393,7 +480,7 @@ static int LoadSamples(Samp* out, int cap)
         std::vector<std::string> c;
         SplitCSV(line, &c);
         if (c.size() < 8) continue;
-        Samp& s = out[n];
+        Samp s = {};
         s.t = _atoi64(c[0].c_str());
         s.avail = atoi(c[1].c_str());
         s.standby = atoi(c[2].c_str());
@@ -402,13 +489,166 @@ static int LoadSamples(Samp* out, int cap)
         s.commit = atoi(c[5].c_str());
         s.cpu = atoi(c[6].c_str());
         s.queue = atoi(c[7].c_str());
-        ++n;
+        decoded.push_back(s);
     }
-    return n;
+    WIN32_FILE_ATTRIBUTE_DATA after = {};
+    bool stable = GetFileAttributesExW(p, GetFileExInfoStandard, &after) &&
+        before.nFileSizeLow == after.nFileSizeLow && before.nFileSizeHigh == after.nFileSizeHigh &&
+        before.ftLastWriteTime.dwLowDateTime == after.ftLastWriteTime.dwLowDateTime &&
+        before.ftLastWriteTime.dwHighDateTime == after.ftLastWriteTime.dwHighDateTime;
+    int result = stable ? (int)decoded.size() : 0;
+    if (readStable) *readStable = stable;
+    if (stable)
+    {
+        cache.swap(decoded);
+        wcsncpy_s(cachePath, 520, p, _TRUNCATE);
+        cacheSize = size;
+        cacheReadLimit = s_sampReadLimit;
+        cacheWrite = after.ftLastWriteTime;
+        cacheValid = true;
+    }
+    else cacheValid = false;
+    int take = (result < cap) ? result : cap;
+    if (take > 0) memcpy(out, cache.data() + (result - take), (size_t)take * sizeof(Samp));
+    LeaveCriticalSection(cs);
+    return take;
 }
 
 static const char* SAMP_HEADER = "t,avail,standby,free,hardfault,commit,cpu,queue,scen";
 static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a";
+static bool s_sampWriteBlocked = false; // SampCs() owns writes and pending state
+static wchar_t s_sampSchemaRoot[260] = { 0 };
+
+#ifdef NM_EXP_SELFTEST
+static LONG s_testShortWriteAfter = -1;
+static bool s_testFailFlushOnce = false;
+static bool s_testFailCloseOnce = false;
+static bool s_testFailRollbackOnce = false;
+#endif
+
+static bool SampleWrite(HANDLE f, const void* data, DWORD size, DWORD* written)
+{
+#ifdef NM_EXP_SELFTEST
+    if (s_testShortWriteAfter >= 0)
+    {
+        if (s_testShortWriteAfter == 0)
+        {
+            s_testShortWriteAfter = -1;
+            *written = 0; SetLastError(ERROR_DISK_FULL); return false;
+        }
+        DWORD take = (DWORD)s_testShortWriteAfter < size ? (DWORD)s_testShortWriteAfter : size;
+        BOOL ok = WriteFile(f, data, take, written, NULL);
+        if (ok) s_testShortWriteAfter -= (LONG)*written;
+        return ok != 0;
+    }
+#endif
+    return WriteFile(f, data, size, written, NULL) != 0;
+}
+
+static bool SampleFlush(HANDLE f)
+{
+#ifdef NM_EXP_SELFTEST
+    if (s_testFailFlushOnce)
+    {
+        s_testFailFlushOnce = false; SetLastError(ERROR_WRITE_FAULT); return false;
+    }
+#endif
+    return FlushFileBuffers(f) != 0;
+}
+
+static bool SampleClose(HANDLE f)
+{
+    bool ok = CloseHandle(f) != 0;
+#ifdef NM_EXP_SELFTEST
+    if (s_testFailCloseOnce)
+    {
+        s_testFailCloseOnce = false; SetLastError(ERROR_WRITE_FAULT); return false;
+    }
+#endif
+    return ok;
+}
+
+static bool SampleRollback(HANDLE f, const LARGE_INTEGER& originalSize)
+{
+#ifdef NM_EXP_SELFTEST
+    if (s_testFailRollbackOnce)
+    {
+        s_testFailRollbackOnce = false; SetLastError(ERROR_WRITE_FAULT); return false;
+    }
+#endif
+    LARGE_INTEGER pos = originalSize;
+    return SetFilePointerEx(f, pos, NULL, FILE_BEGIN) && SetEndOfFile(f) && SampleFlush(f);
+}
+
+#ifdef NM_EXP_SELFTEST
+extern "C" void NmExpTestFailWriteAfter(LONG bytes) { s_testShortWriteAfter = bytes; }
+extern "C" void NmExpTestFailFlushOnce(void) { s_testFailFlushOnce = true; }
+extern "C" void NmExpTestFailCloseOnce(void) { s_testFailCloseOnce = true; }
+extern "C" void NmExpTestFailRollbackOnce(void) { s_testFailRollbackOnce = true; }
+#endif
+
+// One writer owns samples.csv. Keep the batch pending unless the whole append
+// was flushed and the handle closed. A failed partial append is truncated back
+// to its original EOF; if that cannot be confirmed, fail closed to avoid retry
+// duplicates while still exposing the pending rows to ExpCurve.
+static bool AppendSamplesTransactional(const wchar_t* path, const std::string& data, long long capBytes)
+{
+    if (s_sampWriteBlocked || data.empty()) return false;
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER original = {};
+    if (!GetFileSizeEx(f, &original) || (capBytes > 0 && original.QuadPart > capBytes))
+    {
+        if (!SampleClose(f)) s_sampWriteBlocked = true;
+        return false;
+    }
+    LARGE_INTEGER end = original;
+    if (!SetFilePointerEx(f, end, NULL, FILE_BEGIN))
+    {
+        if (!SampleClose(f)) s_sampWriteBlocked = true;
+        return false;
+    }
+    // Header and first batch share the same handle and rollback boundary. This
+    // also handles a file removed/truncated after schema validation.
+    std::string firstBatch;
+    if (!original.QuadPart) firstBatch = std::string(SAMP_HEADER) + "\r\n" + data;
+    const std::string& bytes = original.QuadPart ? data : firstBatch;
+    size_t offset = 0;
+    bool ok = true;
+    while (offset < bytes.size())
+    {
+        DWORD chunk = (DWORD)((bytes.size() - offset) > 0x7ffff000u ? 0x7ffff000u : bytes.size() - offset);
+        DWORD written = 0;
+        if (!SampleWrite(f, bytes.data() + offset, chunk, &written) || written == 0 || written > chunk)
+        { ok = false; break; }
+        offset += written;
+    }
+    if (ok) ok = SampleFlush(f);
+    if (!ok)
+    {
+        bool rolledBack = SampleRollback(f, original);
+        bool closed = SampleClose(f);
+        if (!rolledBack || !closed) { s_sampWriteBlocked = true; s_sampReadLimit = original.QuadPart; }
+        return false;
+    }
+    if (!SampleClose(f))
+    {
+        // Close failure leaves commit status ambiguous. Reopen exclusively and
+        // roll back if possible; otherwise block retries to prevent duplicates.
+        HANDLE repair = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        bool rolledBack = false, closed = false;
+        if (repair != INVALID_HANDLE_VALUE)
+        {
+            rolledBack = SampleRollback(repair, original);
+            closed = SampleClose(repair);
+        }
+        if (!rolledBack || !closed) { s_sampWriteBlocked = true; s_sampReadLimit = original.QuadPart; }
+        return false;
+    }
+    return true;
+}
 
 static bool ActionCsvSchemaOk(const std::string& text)
 {
@@ -435,34 +675,44 @@ static bool ActionCsvSchemaOk(const std::string& text)
     return hasHeader;
 }
 
-static void ExpExportCleanup(const wchar_t* dir)
+static bool ExpExportCleanup(const wchar_t* dir)
 {
-    static const wchar_t* files[] = { L"actions.csv", L"report.md", L"bundle.json", L"samples.csv" };
+    static const wchar_t* files[] = {
+        L"actions.csv", L"report.md", L"bundle.json", L"samples.csv",
+        L"actions.csv.tmp", L"report.md.tmp", L"bundle.json.tmp", L"samples.csv.tmp"
+    };
+    bool ok = true;
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i)
     {
         wchar_t p[560];
         _snwprintf_s(p, 560, _TRUNCATE, L"%s\\%s", dir, files[i]);
-        DeleteFileW(p);
+        if (!DeleteFileW(p)) {
+            DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) ok = false;
+        }
     }
-    RemoveDirectoryW(dir);
+    if (!RemoveDirectoryW(dir)) {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) ok = false;
+    }
+    if (!ok) OutputDebugStringW(L"NotchMon: ExpExport cleanup left a partial export directory\n");
+    return ok;
 }
 
 // 第 9 列只追加情境；旧行没有前台证据，补 "-"，绝不反推 office。
-static void SamplesSchema(void)
+static bool SamplesSchema(void)
 {
     static bool once = false;
-    if (once || !s_ready) return;
+    if (!s_ready) return false;
     wchar_t p[520]; P(p, 520, L"data\\samples.csv");
-    if (!Exists(p))
-    {
-        if (WriteAll(p, std::string(SAMP_HEADER) + "\r\n")) once = true;
-        return;
-    }
+    if (once && _wcsicmp(s_sampSchemaRoot, s_root) == 0) return true;
+    // New/empty files get their header with the first batch transaction.
+    if (!Exists(p) || FileSize(p) == 0) return true;
     std::string text;
-    if (!ReadAll(p, &text)) return;
+    if (!ReadAll(p, &text)) return false;
     size_t he = text.find('\n');
     std::string head = text.substr(0, he);
-    if (head.find("scen") != std::string::npos) { once = true; return; }
+    if (head.find("scen") != std::string::npos) { once = true; wcsncpy_s(s_sampSchemaRoot, 260, s_root, _TRUNCATE); return true; }
 
     std::string out = std::string(SAMP_HEADER) + "\r\n";
     size_t pos = (he == std::string::npos) ? text.size() : he + 1;
@@ -475,15 +725,17 @@ static void SamplesSchema(void)
         if (!line.empty())
         {
             std::vector<std::string> c; SplitCSV(line, &c);
-            if (c.size() < 8) return;             // 畸形行不删、不猜，整份保留到下次人工核查
+            if (c.size() < 8) return false;       // 畸形行不删、不猜，整份保留到下次人工核查
             while (c.size() < 9) c.push_back("-");
-            if (c.size() != 9) return;            // 加列断言：不允许静默写出两种行宽
+            if (c.size() != 9) return false;      // 加列断言：不允许静默写出两种行宽
             for (size_t i = 0; i < c.size(); ++i) { if (i) out += ","; out += c[i]; }
             out += "\r\n";
         }
         pos = e + 1;
     }
-    if (WriteAll(p, out)) once = true;
+    bool ok = WriteAll(p, out, true);
+    if (ok) { once = true; wcsncpy_s(s_sampSchemaRoot, 260, s_root, _TRUNCATE); }
+    return ok;
 }
 
 // 采样缓冲（文件级静态：ExpSample 攒、ExpSampleFlush 落，两者共用同一份）
@@ -491,35 +743,33 @@ static std::string s_sampPend;
 static int         s_sampN = 0;
 static long long   s_sampAt = 0;
 static volatile LONG64 s_latestSampleAt = 0;
+// Changes whenever pending samples are added or drained. Unlike the timestamp,
+// this also distinguishes multiple samples recorded in the same second.
+static ULONGLONG s_sampGeneration = 0; // protected by SampCs()
+static bool SamplesSchema(void);
+static bool AppendSamplesTransactional(const wchar_t* path, const std::string& data, long long capBytes);
 
-static CRITICAL_SECTION* SampCs(void)
+static bool ExpSampleFlushImpl(void)
 {
-    static CRITICAL_SECTION cs;
-    static bool once = (InitializeCriticalSection(&cs), true);
-    (void)once;
-    return &cs;
-}
-
-static void ExpSampleFlushImpl(void)
-{
-    if (!s_ready || s_sampN == 0) return;
-    SamplesSchema();
+    if (!s_ready) return false;
+    if (s_sampN == 0) return true;
+    if (s_sampWriteBlocked || !SamplesSchema()) return false;
     wchar_t p[520]; P(p, 520, L"data\\samples.csv");
-    if (!Exists(p)) {
-        std::string h = std::string(SAMP_HEADER) + "\r\n";
-        WriteAll(p, h);
-    }
-    AppendLine(p, s_sampPend, 16LL * 1024 * 1024);
+    if (!AppendSamplesTransactional(p, s_sampPend, 16LL * 1024 * 1024)) return false;
     s_sampPend.clear();
     s_sampN = 0;
     s_sampAt = Now();
+    ++s_sampGeneration;
+    return true;
 }
 
 static int LoadPendingSamples(Samp* out, int cap)
 {
     if (!out || cap <= 0 || s_sampPend.empty()) return 0;
-    int n = 0; size_t pos = 0;
-    while (pos < s_sampPend.size() && n < cap) {
+    std::vector<Samp> tail;
+    tail.reserve((size_t)cap);
+    size_t ring = 0, pos = 0;
+    while (pos < s_sampPend.size()) {
         size_t e = s_sampPend.find('\n', pos);
         if (e == std::string::npos) e = s_sampPend.size();
         std::string line = s_sampPend.substr(pos, e - pos);
@@ -528,13 +778,19 @@ static int LoadPendingSamples(Samp* out, int cap)
         if (line.empty()) continue;
         std::vector<std::string> c; SplitCSV(line, &c);
         if (c.size() < 8 || _atoi64(c[0].c_str()) <= 0) continue;
-        Samp& s = out[n++];
+        Samp s = {};
         s.t = _atoi64(c[0].c_str()); s.avail = atoi(c[1].c_str());
         s.standby = atoi(c[2].c_str()); s.free = atoi(c[3].c_str());
         s.hf = atoi(c[4].c_str()); s.commit = atoi(c[5].c_str());
         s.cpu = atoi(c[6].c_str()); s.queue = atoi(c[7].c_str());
+        if (tail.size() < (size_t)cap) tail.push_back(s);
+        else { tail[ring] = s; ring = (ring + 1) % (size_t)cap; }
     }
-    return n;
+    const size_t n = tail.size();
+    if (!n) return 0;
+    const size_t first = n < (size_t)cap ? 0 : ring;
+    for (size_t i = 0; i < n; ++i) out[i] = tail[(first + i) % n];
+    return (int)n;
 }
 
 long long ExpLatestSampleAt(void)
@@ -561,6 +817,11 @@ long long ExpProfilesUpdatedAt(void)
             if (t.QuadPart > latest.QuadPart) latest = t;
         } while (FindNextFileW(h, &fd));
         FindClose(h);
+    }
+    P(p, 520, L"data\\probe_last_check.txt");
+    if (GetFileAttributesExW(p, GetFileExInfoStandard, &d)) {
+        ULARGE_INTEGER t; t.LowPart = d.ftLastWriteTime.dwLowDateTime; t.HighPart = d.ftLastWriteTime.dwHighDateTime;
+        if (t.QuadPart > latest.QuadPart) latest = t;
     }
     const ULONGLONG epoch = 116444736000000000ULL;
     return latest.QuadPart > epoch ? (long long)((latest.QuadPart - epoch) / 10000000) : 0;
@@ -589,6 +850,7 @@ void ExpSample(int availMB, int standbyMB, int freeMB, int hardfault,
     if (s_sampN == 0) s_sampAt = Now();
     s_sampPend += line;
     ++s_sampN;
+    ++s_sampGeneration;
     if (s_sampN >= 6 || Now() - s_sampAt >= 60) ExpSampleFlushImpl();
     LeaveCriticalSection(cs);
 }
@@ -666,12 +928,13 @@ int ExpCurve(int* out, long long* ts, int cap, int* applyIdx)
     if (!s_ready || !out) return 0;
     int maxN = (cap > 0) ? cap : 0;
     if (maxN <= 0) return 0;
-    std::vector<Samp> v((size_t)(maxN * 2 + 6));
+    std::vector<Samp> v((size_t)maxN * 3 + 6);
     CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
     int n = LoadSamples(v.data(), maxN * 2);
-    n += LoadPendingSamples(v.data() + n, 6);
+    n += LoadPendingSamples(v.data() + n, maxN);
     LeaveCriticalSection(cs);
     if (n <= 0) return 0;
+    std::stable_sort(v.begin(), v.begin() + n, [](const Samp& a, const Samp& b) { return a.t < b.t; });
     int start = (n > maxN) ? (n - maxN) : 0;
     int k = 0;
     for (int i = start; i < n; ++i) {
@@ -721,7 +984,21 @@ int ExpCurrent(char* verOut, int cap)
 int ExpInit(const wchar_t* root)
 {
     if (!root || !root[0]) return 0;
+    // Lifecycle API: initialization/root switching requires no concurrent
+    // Exp* calls. SampCs below owns pending transfer, not all module paths.
+    // A process can reinitialize this module with another fixture/data root.
+    // Drain the old root's pending rows before changing s_root so they can
+    // never be appended to the new root. Keep root selection and sampling
+    // serialized with the same lock that owns the pending buffer.
+    CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
+    bool switchedRoot = s_ready && _wcsicmp(s_root, root) != 0;
+    if (switchedRoot && !ExpSampleFlushImpl())
+    {
+        LeaveCriticalSection(cs);
+        return 0; // retain the old root while its pending samples are uncommitted
+    }
     wcsncpy_s(s_root, 260, root, _TRUNCATE);
+    LeaveCriticalSection(cs);
     MkDir(L"data");
     MkDir(L"data\\export");
     MkDir(L"data\\import");
@@ -737,7 +1014,9 @@ int ExpInit(const wchar_t* root)
 
     s_ready = true;
     Samp latest; int sampleN = LoadSamples(&latest, 1);
-    InterlockedExchange64(&s_latestSampleAt, sampleN ? latest.t : 0);
+    long long latestAt = sampleN ? latest.t : 0;
+    if (!switchedRoot && s_sampN > 0) latestAt = std::max(latestAt, ExpLatestSampleAt());
+    InterlockedExchange64(&s_latestSampleAt, latestAt);
     ExpRetention();
     return 1;
 }
@@ -757,26 +1036,89 @@ int ExpList(NmProfile* out, int cap)
     char cur[28];
     int runN = LoadRuns(runs, 64, cur, 28);
 
-    static std::vector<Samp> smp;
-    static DWORD smpAt = 0, smpSize = 0;
-    static long long smpLatestAt = 0;
-    DWORD now = GetTickCount();
+    // ExpList is called both by LabTickIo and synchronously by UI export.
+    // Protect only the shared cache key/publication/snapshot copy; CSV and
+    // profile file I/O must stay outside this lock.
+    static CRITICAL_SECTION cacheCs;
+    static bool cacheCsOnce = (InitializeCriticalSection(&cacheCs), true);
+    (void)cacheCsOnce;
+    static std::vector<Samp> cacheSamples;
+    static ULONGLONG cacheSize = 0;
+    static ULONGLONG cacheGeneration = 0;
+    static long long cacheLatestAt = 0;
+    static FILETIME cacheWrite = {};
+    static bool cacheReady = false;
+    static ULONGLONG cacheEpoch = 0;
+    static wchar_t cacheRoot[260] = { 0 };
+    std::vector<Samp> smp; // private immutable snapshot used by this ExpList call
     wchar_t sp[520]; P(sp, 520, L"data\\samples.csv");
-    DWORD sz = (DWORD)FileSize(sp);
-    long long latestAt = ExpLatestSampleAt();
-    if (smpAt == 0 || now - smpAt >= 5000 || sz != smpSize || latestAt != smpLatestAt) {
-        smpAt = now; smpSize = sz; smpLatestAt = latestAt;
-        smp.resize(20006);
-        int sn = LoadSamples(smp.data(), 20000);
-        CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
-        sn += LoadPendingSamples(smp.data() + sn, 6);
-        LeaveCriticalSection(cs);
-        std::sort(smp.begin(), smp.begin() + sn, [](const Samp& a, const Samp& b) { return a.t < b.t; });
+    WIN32_FILE_ATTRIBUTE_DATA sd = {};
+    bool hasFile = GetFileAttributesExW(sp, GetFileExInfoStandard, &sd) != 0;
+    ULONGLONG sz = hasFile ? (((ULONGLONG)sd.nFileSizeHigh << 32) | sd.nFileSizeLow) : 0;
+    FILETIME sw = hasFile ? sd.ftLastWriteTime : FILETIME{};
+    wchar_t rootSnapshot[260] = { 0 };
+    wcsncpy_s(rootSnapshot, 260, s_root, _TRUNCATE);
+    long long latestAt = 0; ULONGLONG generation = 0;
+    CRITICAL_SECTION* sampCs = SampCs(); EnterCriticalSection(sampCs);
+    latestAt = ExpLatestSampleAt(); generation = s_sampGeneration;
+    LeaveCriticalSection(sampCs);
+
+    EnterCriticalSection(&cacheCs);
+    bool sameKey = cacheReady && _wcsicmp(cacheRoot, rootSnapshot) == 0 &&
+        sz == cacheSize && sw.dwLowDateTime == cacheWrite.dwLowDateTime &&
+        sw.dwHighDateTime == cacheWrite.dwHighDateTime &&
+        latestAt == cacheLatestAt && generation == cacheGeneration;
+    ULONGLONG myEpoch = cacheEpoch;
+    if (sameKey) smp = cacheSamples;
+    else myEpoch = ++cacheEpoch;
+    LeaveCriticalSection(&cacheCs);
+
+    if (!sameKey) {
+        NM_EXP_LIST_TEST_HOOK(0, myEpoch, 0, 0);
+        std::vector<Samp> candidate(40000);
+        bool samplesStable = false;
+        int sn = LoadSamples(candidate.data(), 20000, &samplesStable);
+        sampCs = SampCs(); EnterCriticalSection(sampCs);
+        sn += LoadPendingSamples(candidate.data() + sn, 20000);
+        long long latestAfter = ExpLatestSampleAt();
+        ULONGLONG generationAfter = s_sampGeneration;
+        LeaveCriticalSection(sampCs);
+        std::stable_sort(candidate.begin(), candidate.begin() + sn, [](const Samp& a, const Samp& b) { return a.t < b.t; });
         if (sn > 20000) {
-            std::move(smp.begin() + (sn - 20000), smp.begin() + sn, smp.begin());
+            std::move(candidate.begin() + (sn - 20000), candidate.begin() + sn, candidate.begin());
             sn = 20000;
         }
-        smp.resize((size_t)sn);
+        candidate.resize((size_t)sn);
+
+        WIN32_FILE_ATTRIBUTE_DATA after = {};
+        bool hasAfter = GetFileAttributesExW(sp, GetFileExInfoStandard, &after) != 0;
+        ULONGLONG sizeAfter = hasAfter ? (((ULONGLONG)after.nFileSizeHigh << 32) | after.nFileSizeLow) : 0;
+        bool stable = samplesStable && hasFile == hasAfter && sz == sizeAfter &&
+            sw.dwLowDateTime == after.ftLastWriteTime.dwLowDateTime &&
+            sw.dwHighDateTime == after.ftLastWriteTime.dwHighDateTime;
+        if (stable) {
+            ULONGLONG generationNow = 0; long long latestNow = 0;
+            sampCs = SampCs(); EnterCriticalSection(sampCs);
+            latestNow = ExpLatestSampleAt(); generationNow = s_sampGeneration;
+            LeaveCriticalSection(sampCs);
+            stable = generationAfter == generationNow && latestAfter == latestNow;
+        }
+        NM_EXP_LIST_TEST_HOOK(1, myEpoch, stable ? 1 : 0, sn);
+        if (stable) {
+            // A later cache miss may supersede our publication epoch without
+            // invalidating this call's own stable snapshot. Keep the local
+            // result independent; only shared-cache replacement is epoch-gated.
+            smp = candidate;
+            EnterCriticalSection(&cacheCs);
+            if (myEpoch == cacheEpoch) {
+                cacheSamples.swap(candidate);
+                cacheSize = sizeAfter; cacheWrite = after.ftLastWriteTime;
+                cacheLatestAt = latestAfter; cacheGeneration = generationAfter;
+                wcsncpy_s(cacheRoot, 260, rootSnapshot, _TRUNCATE);
+                cacheReady = true;
+            }
+            LeaveCriticalSection(&cacheCs);
+        }
     }
 
     // 按创建时间倒序
@@ -789,6 +1131,7 @@ int ExpList(NmProfile* out, int cap)
         Row& r = rows[order[oi]];
         NmProfile& p = out[n];
         ZeroMemory(&p, sizeof(p));
+        p.availGainMB = -1; p.standbyCutMB = -1; p.hfDeltaPct = -1; p.hfDeltaValid = 0;
         strncpy_s(p.ver, sizeof(p.ver), r.ver, _TRUNCATE);
         strncpy_s(p.src, sizeof(p.src), r.src, _TRUNCATE);
         strncpy_s(p.when, sizeof(p.when), r.when, _TRUNCATE);
@@ -815,6 +1158,7 @@ int ExpList(NmProfile* out, int cap)
             if (_stricmp(runs[k].ver, r.ver) != 0) continue;
             p.winSec = (int)((Now() - runs[k].t) > 0 ? (Now() - runs[k].t) : 0);
             if (p.winSec > EXP_WIN_SEC) p.winSec = EXP_WIN_SEC;
+            if (smp.empty() && p.winSec >= EXP_WIN_SEC) p.classify = 5;
             if (!smp.empty()) {
                 // 基准窗：应用前同样长度；当前窗：应用后
                 long long t0 = runs[k].t, W = EXP_WIN_SEC;
@@ -835,12 +1179,18 @@ int ExpList(NmProfile* out, int cap)
                     }
                 }
                 p.samples = cN;
-                if (bN >= 30 && cN >= 30 && bHn >= 30 && cHn >= 30) {
+                if (p.winSec < EXP_WIN_SEC) {
+                    // 前后窗长度不同，仍在观察期内；差值与结论都保持未知。
+                    p.classify = 0;
+                    p.hasBase = 0;
+                    p.availGainMB = -1; p.standbyCutMB = -1; p.hfDeltaPct = -1; p.hfDeltaValid = 0;
+                } else if (bN >= 30 && cN >= 30 && bHn >= 30 && cHn >= 30) {
                     p.hasBase = 1;
                     p.availGainMB = (int)(cAv - bAv);
                     p.standbyCutMB = (int)(bSt - cSt);
                     double bH = bHn ? bHf / bHn : 0, cH = cHn ? cHf / cHn : 0;
-                    p.hfDeltaPct = (bH > 1.0) ? (int)lround((cH - bH) * 100.0 / bH) : 0;
+                    p.hfDeltaValid = bH > 1.0;
+                    p.hfDeltaPct = p.hfDeltaValid ? (int)lround((cH - bH) * 100.0 / bH) : -1;
                     int bC = bCpu / bN, cC = cCpu / cN;
                     // 两窗各应有 180 档（30 分钟 / 10 秒）。窗口满了却少于 90 档，
                     // 或三分之一以上档 cpu<=0（那一拍 CPU 没采到），都只能记「数据不足」，
@@ -848,17 +1198,21 @@ int ExpList(NmProfile* out, int cap)
                     bool thin = (bN < 90 || cN < 90);
                     bool cpuGap = (zB * 3 >= bN) || (zC * 3 >= cN);
                     bool loadDiff = (bC > 5 && (cC > bC * 1.25 || cC < bC * 0.75));
-                    if ((thin || cpuGap) && p.winSec >= EXP_WIN_SEC) {
+                    if (thin || cpuGap) {
                         p.classify = 5;     // 数据不足：窗口满了但采样缺，收益不算
                         p.hasBase = 0;
-                        p.availGainMB = 0; p.standbyCutMB = 0; p.hfDeltaPct = 0;
-                    } else if (loadDiff) p.classify = 3;
+                        // 数据不足时差值未知；保留 -1 让导出和其它消费者也不会把缺数据画成 0。
+                        p.availGainMB = -1; p.standbyCutMB = -1; p.hfDeltaPct = -1; p.hfDeltaValid = 0;
+                    } else if (loadDiff) {
+                        p.classify = 3;
+                        // Samples exist, but unlike workloads cannot support a gain comparison.
+                        p.hasBase = 0;
+                        p.availGainMB = -1; p.standbyCutMB = -1;
+                        p.hfDeltaPct = -1; p.hfDeltaValid = 0;
+                    }
                     else {
-                        int score = p.availGainMB + p.standbyCutMB / 2;
-                        if (p.hfDeltaPct > 30) p.classify = 2;
-                        else if (score >= 200) p.classify = 1;
-                        else if (score <= -200) p.classify = 2;
-                        else p.classify = 4;
+                        // 资源读数不是被控输出。没有前台响应与动作对照，不能产出策略奖惩。
+                        p.classify = 6;
                     }
                 } else if (p.winSec >= EXP_WIN_SEC) {
                     p.classify = 5;         // 窗口跑满但样本不够：记数据不足，不说不可比
@@ -1006,6 +1360,15 @@ long long ExpLastProbeAt(void)
     long long mx = 0;
     for (int i = 0; i < n; ++i)
         if (_stricmp(rows[i].src, "probe") == 0 && rows[i].created > mx) mx = rows[i].created;
+// 体检发现参数未变时不重复堆候选；用检查文件更新时间避免 7 天后重启又立即重复检查。
+    wchar_t p[520]; P(p, 520, L"data\\probe_last_check.txt");
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (GetFileAttributesExW(p, GetFileExInfoStandard, &d)) {
+        ULARGE_INTEGER t; t.LowPart = d.ftLastWriteTime.dwLowDateTime; t.HighPart = d.ftLastWriteTime.dwHighDateTime;
+        const ULONGLONG epoch = 116444736000000000ULL;
+        long long checked = t.QuadPart > epoch ? (long long)((t.QuadPart - epoch) / 10000000) : 0;
+        if (checked > mx) mx = checked;
+    }
     return mx;
 }
 
@@ -1240,11 +1603,63 @@ int ExpDerivePair(const char* baseVer, wchar_t* msg, int cap)
     return made;
 }
 
+#ifdef NM_EXP_SELFTEST
+// Deterministic sample-generation changes in isolated export regression tests.
+static void (*s_expExportTestHook)(int stage) = NULL;
+#define NM_EXP_EXPORT_TEST_STAGE(stage) do { if (s_expExportTestHook) s_expExportTestHook(stage); } while (0)
+#else
+#define NM_EXP_EXPORT_TEST_STAGE(stage) ((void)0)
+#endif
+
 int ExpExport(wchar_t* outDir, int cap)
 {
     if (outDir && cap > 0) outDir[0] = 0;
     if (!s_ready) return 0;
-    ExpSampleFlush();          // 导出前把攒着的采样写掉（5.9.9 攒批落盘）
+    // Freeze one sample generation before reading anything derived from samples.
+    // This assumes ExpInit/root lifecycle is single-owner; external same-size,
+    // same-time file replacement is outside the in-process writer contract.
+    ULONGLONG exportGeneration = 0;
+    wchar_t exportRoot[260] = { 0 };
+    std::vector<Samp> samps(20000);
+    int nSamp = 0;
+    std::string samplesCsv;
+    bool sampleFileExists = false;
+    WIN32_FILE_ATTRIBUTE_DATA sampleFileBefore = {};
+    {
+        CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
+        if (!ExpSampleFlushImpl() || s_sampN != 0 || s_sampWriteBlocked)
+        { LeaveCriticalSection(cs); return 0; }
+        exportGeneration = s_sampGeneration;
+        wcsncpy_s(exportRoot, 260, s_root, _TRUNCATE);
+        wchar_t samplePath[520]; P(samplePath, 520, L"data\\samples.csv");
+        sampleFileExists = GetFileAttributesExW(samplePath, GetFileExInfoStandard, &sampleFileBefore) != 0;
+        if (!sampleFileExists && GetLastError() != ERROR_FILE_NOT_FOUND && GetLastError() != ERROR_PATH_NOT_FOUND)
+        { LeaveCriticalSection(cs); return 0; }
+        bool samplesStable = false;
+        nSamp = LoadSamples(samps.data(), 20000, &samplesStable);
+        if (!samplesStable)
+        { LeaveCriticalSection(cs); return 0; }
+        if (sampleFileExists)
+        {
+            if (!ReadAll(samplePath, &samplesCsv))
+            { LeaveCriticalSection(cs); return 0; }
+        }
+        else samplesCsv = std::string(SAMP_HEADER) + "\r\n";
+        WIN32_FILE_ATTRIBUTE_DATA sampleFileAfter = {};
+        bool existsAfter = GetFileAttributesExW(samplePath, GetFileExInfoStandard, &sampleFileAfter) != 0;
+        DWORD afterError = existsAfter ? ERROR_SUCCESS : GetLastError();
+        bool fileStable = sampleFileExists == existsAfter &&
+            (existsAfter || afterError == ERROR_FILE_NOT_FOUND || afterError == ERROR_PATH_NOT_FOUND) &&
+            (!sampleFileExists ||
+             (sampleFileBefore.nFileSizeLow == sampleFileAfter.nFileSizeLow &&
+              sampleFileBefore.nFileSizeHigh == sampleFileAfter.nFileSizeHigh &&
+              sampleFileBefore.ftLastWriteTime.dwLowDateTime == sampleFileAfter.ftLastWriteTime.dwLowDateTime &&
+              sampleFileBefore.ftLastWriteTime.dwHighDateTime == sampleFileAfter.ftLastWriteTime.dwHighDateTime));
+        if (!fileStable || s_sampGeneration != exportGeneration || s_sampN != 0 || s_sampWriteBlocked)
+        { LeaveCriticalSection(cs); return 0; }
+        LeaveCriticalSection(cs);
+    }
+    NM_EXP_EXPORT_TEST_STAGE(1);
     wchar_t actPath[520]; P(actPath, 520, L"data\\actions.csv");
     std::string actionsCsv;
     if (!ReadAll(actPath, &actionsCsv))
@@ -1292,8 +1707,6 @@ int ExpExport(wchar_t* outDir, int cap)
     char curVer[28] = { 0 };
     int nRuns = LoadRuns(runs, 64, curVer, 28);
 
-    std::vector<Samp> samps(2048);
-    int nSamp = LoadSamples(samps.data(), 2048);
     int sAvMin = 0, sAvAvg = 0, sStMax = 0, sStAvg = 0, sHfMax = 0, sCpuAvg = 0;
     long long sFirst = 0, sLast = 0;
     if (nSamp > 0) {
@@ -1320,8 +1733,9 @@ int ExpExport(wchar_t* outDir, int cap)
         std::string md = "# NotchMon 策略实验报告\r\n\r\n";
         md += std::string("导出时间：") + head + "（本机时区）\r\n\r\n";
         md += "## 口径（先看这段，再看数）\r\n\r\n";
-        md += "- 收益只做**等长窗口对比**，不做因果承诺：应用前后各 30 分钟，同一台机器、同一套采样。\r\n";
-        md += "- 样本不足 30 档或窗口未满 → 记「观察中」；两窗 CPU 均值差超过 25% → 记「不可比」。\r\n";
+        md += "- 这里仅做**资源读数对照**：应用前后各 30 分钟。未测量前台响应，也没有动作对照，策略收益未知，不据此推荐或学习。\r\n";
+        md += "- 窗口未满 30 分钟 → 记「观察中」；窗口满后每窗至少 90 档且 CPU 有效档不少于三分之二，才参与结论。\r\n";
+        md += "- 满窗后采样不足 → 记「数据不足」；两窗 CPU 均值差超过 25% → 记「不可比」，不提供收益差值。\r\n";
         md += "- 一次只动一组数；候选来自体检或外部导入，**导入不会自动应用**。\r\n\r\n";
 
         char tmp[256];
@@ -1344,17 +1758,25 @@ int ExpExport(wchar_t* outDir, int cap)
         NmProfile ps[EXP_PROF_MAX];
         int n = ExpList(ps, EXP_PROF_MAX);
         md += "## 策略库（全量）\r\n\r\n";
-        md += "| ver | 来源 | 生成 | 可用/待机/冷却 | 窗口 min | 样本 | 结论 | 可用低点差 | 待机峰值差 | 硬缺页差 | 真救 | 回弹 | 钉住 |\r\n";
+        md += "| ver | 来源 | 生成 | 可用/待机/冷却 | 窗口 min | 样本 | 结论 | 可用低点差 | 待机峰值差 | 硬缺页差 | 资源判据计数 | 回弹判据计数 | 钉住 |\r\n";
         md += "|---|---|---|---|---|---|---|---|---|---|---|---|---|\r\n";
-        static const char* cls[6] = { "观察中", "更好", "更差", "不可比", "持平", "数据不足" };
+        static const char* cls[7] = { "观察中", "历史指标分类", "历史指标分类", "不可比", "历史指标分类", "数据不足", "仅资源对照" };
         for (int i = 0; i < n; ++i) {
             char line[260];
-            int c = (ps[i].classify >= 0 && ps[i].classify <= 5) ? ps[i].classify : 0;
+            char availDelta[32] = "—", standbyDelta[32] = "—", hfDelta[32] = "—";
+            int c = (ps[i].classify >= 0 && ps[i].classify <= 6) ? ps[i].classify : 0;
+            if (ps[i].hasBase && ps[i].classify != 3) {
+                _snprintf_s(availDelta, sizeof(availDelta), _TRUNCATE, "%+d MB", ps[i].availGainMB);
+                _snprintf_s(standbyDelta, sizeof(standbyDelta), _TRUNCATE, "%+d MB", ps[i].standbyCutMB);
+            }
+            if (ps[i].hfDeltaValid && ps[i].classify != 3)
+                _snprintf_s(hfDelta, sizeof(hfDelta), _TRUNCATE, "%+d%%", ps[i].hfDeltaPct);
+            const char* state = (!ps[i].applied && ps[i].winSec == 0) ? "未应用" : cls[c];
             _snprintf_s(line, sizeof(line), _TRUNCATE,
-                        "| %s | %s | %s | %d / %d / %d | %d | %d | %s | %+d MB | %+d MB | %+d%% | %d | %d | %s |\r\n",
+                        "| %s | %s | %s | %d / %d / %d | %d | %d | %s | %s | %s | %s | %d | %d | %s |\r\n",
                         ps[i].ver, ps[i].src, ps[i].when, ps[i].aAvail, ps[i].aStandby,
-                        ps[i].aCooldown, ps[i].winSec / 60, ps[i].samples, cls[c],
-                        ps[i].availGainMB, ps[i].standbyCutMB, ps[i].hfDeltaPct,
+                        ps[i].aCooldown, ps[i].winSec / 60, ps[i].samples, state,
+                        availDelta, standbyDelta, hfDelta,
                         ps[i].trueSave, ps[i].rebound, ps[i].pinned ? "是" : "");
             md += line;
         }
@@ -1397,13 +1819,14 @@ int ExpExport(wchar_t* outDir, int cap)
         md += "```\r\n\r\n";
 
         md += "## 给 AI 的下一步\r\n\r\n";
-        md += "1. 看 `bundle.json`：`profiles` 有每份的参数与窗口收益，`runs` 有应用时刻，`samples` 有明细统计；\r\n";
+        md += "1. 看 `bundle.json`：`profiles` 有每份的参数、可用量变化与资源判据计数；前台响应未测量，响应收益未知。`runs` 有应用时刻，`samples` 有明细统计；\r\n";
         md += "2. 一次只改一组数，输出固定 schema（`avail_low_mb` / `standby_purge_mb` / `cooldown_normal_s` / `hardfault_high_s`）；\r\n";
         md += "3. 放进 `data\\import\\` 后点「导入策略」，面板只生成候选，由人确认后再应用。\r\n";
 
         wchar_t fp[520];
         _snwprintf_s(fp, 520, _TRUNCATE, L"%s\\report.md", dir);
         if (!WriteAll(fp, md)) { ExpExportCleanup(dir); return 0; }
+        NM_EXP_EXPORT_TEST_STAGE(2);
     }
 
     // 2) bundle.json：给 AI 的全量数据（机器 + 策略 + 运行 + 采样 + 动作）
@@ -1466,11 +1889,25 @@ int ExpExport(wchar_t* outDir, int cap)
                         ps[i].ver, ps[i].src, ps[i].when,
                         ps[i].applied, ps[i].pinned, ps[i].classify, ps[i].winSec, ps[i].samples);
             item += b;
-            _snprintf_s(b, sizeof(b), _TRUNCATE,
-                        "\"gain\":{\"avail_gain_mb\":%d,\"standby_cut_mb\":%d,\"hf_delta_pct\":%d},"
+            const char* state = (!ps[i].applied && ps[i].winSec == 0) ? "未应用" :
+                (ps[i].classify == 0 ? "观察中" : ps[i].classify == 3 ? "不可比" :
+                 ps[i].classify == 5 ? "数据不足" : "仅资源对照");
+            item += "\"state\":\"";
+            item += state;
+            item += "\",\"evaluation_scope\":\"resource_observation\",\"response_benefit\":null,\"recommended\":false,";
+            if (ps[i].hasBase && ps[i].classify != 3)
+                _snprintf_s(b, sizeof(b), _TRUNCATE,
+                        "\"gain\":{\"avail_gain_mb\":%d,\"standby_cut_mb\":%d,\"hf_delta_pct\":%s},"
                         "\"params\":{\"avail_low_mb\":%d,\"standby_purge_mb\":%d,\"cooldown_normal_s\":%d,"
                         "\"cooldown_danger_s\":%d,\"hardfault_high_s\":%d,\"free_low_pct\":%.3f}",
-                        ps[i].availGainMB, ps[i].standbyCutMB, ps[i].hfDeltaPct,
+                        ps[i].availGainMB, ps[i].standbyCutMB,
+                        ps[i].hfDeltaValid ? std::to_string(ps[i].hfDeltaPct).c_str() : "null",
+                        ps[i].aAvail, ps[i].aStandby, ps[i].aCooldown, cdDanger, hf, freeLowPct);
+            else
+                _snprintf_s(b, sizeof(b), _TRUNCATE,
+                        "\"gain\":{\"avail_gain_mb\":null,\"standby_cut_mb\":null,\"hf_delta_pct\":null},"
+                        "\"params\":{\"avail_low_mb\":%d,\"standby_purge_mb\":%d,\"cooldown_normal_s\":%d,"
+                        "\"cooldown_danger_s\":%d,\"hardfault_high_s\":%d,\"free_low_pct\":%.3f}",
                         ps[i].aAvail, ps[i].aStandby, ps[i].aCooldown, cdDanger, hf, freeLowPct);
             item += b;
             item += "}";
@@ -1509,14 +1946,35 @@ int ExpExport(wchar_t* outDir, int cap)
 
     // 3) samples.csv：原样搬一份；空表也落表头，AI 才看得懂 schema。
     {
-        wchar_t from[520], to[520];
-        P(from, 520, L"data\\samples.csv");
+        wchar_t to[520];
         _snwprintf_s(to, 520, _TRUNCATE, L"%s\\samples.csv", dir);
-        std::string s;
-        if (!ReadAll(from, &s)) s = std::string(SAMP_HEADER) + "\r\n";
-        if (!WriteAll(to, s)) { ExpExportCleanup(dir); return 0; }
+        if (!WriteAll(to, samplesCsv)) { ExpExportCleanup(dir); return 0; }
     }
 
+    NM_EXP_EXPORT_TEST_STAGE(3);
+    // This is a point-in-time export: accept newer samples after this check,
+    // but never publish a package assembled across two sample generations.
+    {
+        CRITICAL_SECTION* cs = SampCs(); EnterCriticalSection(cs);
+        wchar_t samplePath[520];
+        _snwprintf_s(samplePath, 520, _TRUNCATE, L"%s\\data\\samples.csv", exportRoot);
+        WIN32_FILE_ATTRIBUTE_DATA finalData = {};
+        bool finalExists = GetFileAttributesExW(samplePath, GetFileExInfoStandard, &finalData) != 0;
+        DWORD finalError = finalExists ? ERROR_SUCCESS : GetLastError();
+        bool fileStable = sampleFileExists == finalExists &&
+            (finalExists || finalError == ERROR_FILE_NOT_FOUND || finalError == ERROR_PATH_NOT_FOUND) &&
+            (!sampleFileExists ||
+             (sampleFileBefore.nFileSizeLow == finalData.nFileSizeLow &&
+              sampleFileBefore.nFileSizeHigh == finalData.nFileSizeHigh &&
+              sampleFileBefore.ftLastWriteTime.dwLowDateTime == finalData.ftLastWriteTime.dwLowDateTime &&
+              sampleFileBefore.ftLastWriteTime.dwHighDateTime == finalData.ftLastWriteTime.dwHighDateTime));
+        bool generationStable = s_sampGeneration == exportGeneration && s_sampN == 0 && !s_sampWriteBlocked &&
+            _wcsicmp(s_root, exportRoot) == 0 && fileStable;
+        LeaveCriticalSection(cs);
+        if (!generationStable) { ExpExportCleanup(dir); return 0; }
+    }
+
+    NM_EXP_EXPORT_TEST_STAGE(4);
     if (outDir && cap > 0) wcsncpy_s(outDir, (size_t)cap, dir, _TRUNCATE);
     return 1;
 }

@@ -1,7 +1,7 @@
 // nm_status.h —— NotchMon 状态快照（单一取数口径）
 //
 // 设计要点（改了会破一致性，别随手改）：
-//   1. 界面进程（NotchMon.exe）每秒把已算好的值写进命名共享内存 Local\NotchMon_Status_v1，
+//   1. 采样线程每秒把已算好的值写进命名共享内存 Local\NotchMon_Status_v4，
 //      外部工具（nm.exe、NotchMon.exe /status）只读这份快照，亚毫秒返回，也不扰动界面。
 //   2. 界面没在跑时，读不到快照，退化为“现采”：CPU 用两次 GetSystemTimes 间隔 700ms 算，
 //      内存直接 GlobalMemoryStatusEx，温度读 NotchMonSens.exe 的共享内存（MSR 主路）。
@@ -15,11 +15,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stddef.h>
 
-#define NM_VER_STR      L"5.10.7"
-#define NM_STATUS_MAP   L"Local\\NotchMon_Status_v1"
+#define NM_VER_STR      L"5.10.23"
+#ifndef NM_STATUS_MAP
+#define NM_STATUS_MAP   L"Local\\NotchMon_Status_v4"
+#endif
 #define NM_STATUS_MAGIC 0x4E4D5331u    // 'NMS1'
-#define NM_STATUS_VER   2u             // 2 = 末尾加了 GDI/USER 句柄数（旧快照不认，自动退回现采）
+#define NM_STATUS_VER   4u             // 4 = 场景/CPU时间戳 + 一致性发布；独立映射避免旧布局复用
 #define NM_CORES_MAX    16
 #define NM_SENS_MAP     L"Local\\NotchMonSens_v1"
 #define NM_SENS_MAGIC   0x4D4D5331u    // 'MMS1'
@@ -46,12 +49,27 @@ typedef struct NmStatus
     // 资源账：GDI/USER 句柄数（GetGuiResources）。看的是趋势不是瞬时值：
     // 长跑一小时还在涨，说明某处画完没释放，是最容易“越用越卡”的那类 bug。
     uint32_t gdiObj, userObj;
+    uint32_t guardState;  // 0=关闭，1=开启，2=安全暂停；guardOn 保持兼容布尔值
+    uint32_t scene, sceneValid, sceneTick, cpuTick;
+    int32_t queue, uiResponseMs;
+    uint32_t queueTick, uiResponseTick, uiPendingTick, uiResponseN, uiResponseMax;
+    uint32_t samplerTick, samplerWorkMs;
+    LONG sequence; // 单写者：奇数=正在写；必须放末尾，读者校验前后序号
 } NmStatus;
 
 typedef struct NmProc { wchar_t name[48]; DWORD wsMB; DWORD pid; } NmProc;
 
 // ---------------- 共享内存 ----------------
 typedef struct NmShm { HANDLE h; NmStatus* p; } NmShm;
+
+static inline void nm_shm_write(NmShm* shm, const NmStatus* value)
+{
+    InterlockedIncrement(&shm->p->sequence);
+    memcpy(shm->p, value, offsetof(NmStatus, sequence));
+    shm->p->magic = NM_STATUS_MAGIC; shm->p->ver = NM_STATUS_VER;
+    MemoryBarrier();
+    InterlockedIncrement(&shm->p->sequence);
+}
 
 static NmShm nm_shm_create(void)
 {
@@ -78,11 +96,20 @@ static int nm_shm_read(NmStatus* out)
     if (!h) return 0;
     void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(NmStatus));
     if (!p) { CloseHandle(h); return 0; }
-    NmStatus t;
-    memcpy(&t, p, sizeof(t));
+    NmStatus t = {};
+    bool coherent = false;
+    for (int attempt = 0; attempt < 4; ++attempt)
+    {
+        LONG before = ((volatile NmStatus*)p)->sequence;
+        if (before & 1) continue;
+        MemoryBarrier();
+        memcpy(&t, p, sizeof(t));
+        MemoryBarrier();
+        if (before == ((volatile NmStatus*)p)->sequence) { coherent = true; break; }
+    }
     UnmapViewOfFile(p);
     CloseHandle(h);
-    if (t.magic != NM_STATUS_MAGIC || t.ver != NM_STATUS_VER) return 0;
+    if (!coherent || t.magic != NM_STATUS_MAGIC || t.ver != NM_STATUS_VER) return 0;
     *out = t;
     return 1;
 }
@@ -90,7 +117,23 @@ static int nm_shm_read(NmStatus* out)
 static int nm_fresh(const NmStatus* s, int maxAgeMs)
 {
     if (!s->tick) return 0;
-    return (int)((DWORD)(GetTickCount() - s->tick)) <= maxAgeMs;
+    return (DWORD)(GetTickCount() - s->tick) <= (DWORD)maxAgeMs;
+}
+
+static inline long long nm_age(uint32_t tick) { return tick ? (long long)(DWORD)(GetTickCount() - tick) : -1LL; }
+static inline long long nm_ledger_age(const NmStatus* s)
+{
+    return s->ledAgeMs == 0xFFFFFFFFu || !s->tick ? -1LL : (long long)s->ledAgeMs + nm_age(s->tick);
+}
+static inline int nm_scene_valid(const NmStatus* s)
+{
+    return s->uiRunning && s->sceneValid && s->scene < 3 && s->sceneTick &&
+        nm_age(s->sceneTick) < 5000 && s->cpuTick && nm_age(s->cpuTick) < 3000;
+}
+static inline const wchar_t* nm_scene_tag(const NmStatus* s)
+{
+    static const wchar_t* tags[] = { L"other", L"office", L"heavy" };
+    return nm_scene_valid(s) ? tags[s->scene] : L"unknown";
 }
 
 // ---------------- 温度：Sens 主路（MSR）读不到才认“没有” ----------------
@@ -277,6 +320,15 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
                s->availMB, t1, esrc);
     wcscat_s(out, cap, head);
     wcscat_s(out, cap, line2);
+    wchar_t sceneLine[256];
+    swprintf_s(sceneLine, 256, L"场景观察 %ls · 最近有效判定 %lld ms 前 · CPU 样本 %lld ms 前（其他活动不代表空闲；无收益结论）\n",
+               nm_scene_tag(s), nm_age(s->sceneTick), nm_age(s->cpuTick));
+    wcscat_s(out, cap, sceneLine);
+    wchar_t responseLine[256];
+    swprintf_s(responseLine, 256, L"本程序消息响应 %lld ms · 回执 %lld ms 前 · 待回执 %lld ms · 最近 60 s 共 %lu 次/最大 %lu ms（不代表其他应用）\n",
+        s->uiResponseTick ? (long long)s->uiResponseMs : -1LL, nm_age(s->uiResponseTick),
+        nm_age(s->uiPendingTick), (unsigned long)s->uiResponseN, (unsigned long)s->uiResponseMax);
+    wcscat_s(out, cap, responseLine);
 
     if (fresh || s->uiRunning)
     {
@@ -295,8 +347,10 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
         wcscat_s(out, cap, line3);
 
         wchar_t line4[320];
+        const wchar_t* guardText = s->guardState == 2 ? L"暂停（安全闸关闭）" :
+                                   (s->guardState == 1 ? L"开" : L"关");
         swprintf_s(line4, 320, L"守护 %ls · 可用<%lluM 且 硬缺页>%lld/s 连续 3 拍 · 待机>%lluM · 冷却 %llu 秒\n",
-                   s->guardOn ? L"开" : L"关", s->cfgAvailMB, (long long)s->cfgPagesIn,
+                   guardText, s->cfgAvailMB, (long long)s->cfgPagesIn,
                    s->cfgStandbyMB, s->cfgCooldownS);
         wcscat_s(out, cap, line4);
 
@@ -331,19 +385,22 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
     const wchar_t* bTrue = L"true", *bFalse = L"false";
     long long age = (s->uiRunning && s->tick) ? (long long)(GetTickCount() - s->tick) : -1;
 
-    wchar_t b[2048];
-    swprintf_s(b, 2048,
+    wchar_t b[4096];
+    // 发布者报告的运行状态与快照新鲜度分开：过期数据不能冒充新鲜，也不能冒充已退出。
+    swprintf_s(b, 4096,
         L"{\"ok\":true,\"source\":\"%hs\",\"version\":\"%ls\","
-        L"\"snapshot_age_ms\":%lld,\"ui_running\":%ls,\"show\":\"%ls\",\"elevated\":%ls,"
+        L"\"snapshot_age_ms\":%lld,\"ui_running\":%ls,\"snapshot_fresh\":%ls,\"show\":\"%ls\",\"elevated\":%ls,"
         L"\"cpu_pct\":%.1f,\"cpu_ema_pct\":%.1f,"
+        L"\"cpu_sample_age_ms\":%lld,\"scene\":{\"tag\":\"%ls\",\"valid\":%ls,\"age_ms\":%lld,\"source\":\"heuristic_v1\"},"
         L"\"mem_total_gb\":%.2f,\"mem_used_gb\":%.2f,\"mem_pct\":%.1f,\"avail_mb\":%.0f,"
         L"\"temp_ok\":%ls,\"temp_c\":%.1f,\"temp_source\":\"%hs\",\"temp_pkg_c\":%.1f,\"temp_sens_c\":%.1f,"
         L"\"cores_c\":[",
         nm_source_str(s, fresh), NM_VER_STR, age,
-        fresh ? bTrue : bFalse,
+        s->uiRunning ? bTrue : bFalse, fresh ? bTrue : bFalse,
         s->showMode == 0 ? L"notch" : (s->showMode == 1 ? L"taskbar" : L"off"),
         s->elevated ? bTrue : bFalse,
         s->cpu, s->cpuEma,
+        nm_age(s->cpuTick), nm_scene_tag(s), nm_scene_valid(s) ? bTrue : bFalse, nm_age(s->sceneTick),
         s->memTotalGB, s->memUsedGB, pct, s->availMB,
         tempOk ? bTrue : bFalse, tp, tsrc, s->tempPkg, s->tempSens);
 
@@ -353,26 +410,37 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         {
             wchar_t x[32];
             swprintf_s(x, 32, L"%ls%.1f", nc ? L"," : L"", s->core[i]);
-            wcscat_s(b, 2048, x);
+            wcscat_s(b, 4096, x);
             nc++;
         }
 
-    wchar_t tail[1024];
-    swprintf_s(tail, 1024,
+    wchar_t tail[2048];
+    swprintf_s(tail, 2048,
         L"],\"ledger\":{\"ok\":%ls,\"avail_mb\":%llu,\"standby_mb\":%llu,\"free_zero_mb\":%llu,"
         L"\"commit_mb\":%llu,\"commit_limit_mb\":%llu,\"nonpaged_mb\":%llu,\"paged_mb\":%llu,"
         L"\"pages_in_per_sec\":%lld,\"age_ms\":%lld},"
-        L"\"guard\":{\"on\":%ls,\"avail_below_mb\":%llu,\"pages_in_above\":%lld,\"standby_above_mb\":%llu,\"cooldown_s\":%llu},"
+        L"\"guard\":{\"on\":%ls,\"state\":\"%ls\",\"avail_below_mb\":%llu,\"pages_in_above\":%lld,\"standby_above_mb\":%llu,\"cooldown_s\":%llu},"
         L"\"handles\":{\"gdi\":%lu,\"user\":%lu},"
+        L"\"queue\":{\"value\":%d,\"valid\":%ls,\"age_ms\":%lld},"
+        L"\"self_response\":{\"last_ms\":%lld,\"valid\":%ls,\"age_ms\":%lld,\"pending_age_ms\":%lld,\"window_ms\":60000,\"count\":%lu,\"max_ms\":%lld},"
+        L"\"sampler\":{\"last_work_ms\":%lld,\"age_ms\":%lld},"
         L"\"top\":[",
-        fresh ? bTrue : bFalse,
+        fresh && nm_ledger_age(s) >= 0 && nm_ledger_age(s) < 30000 ? bTrue : bFalse,
         s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB,
         s->ledCommitMB, s->ledCommitLimitMB, s->ledNonpagedMB, s->ledPagedMB,
-        (long long)s->ledPagesIn, (s->ledAgeMs == 0xFFFFFFFFu ? -1LL : (long long)s->ledAgeMs),
-        s->guardOn ? bTrue : bFalse, s->cfgAvailMB, (long long)s->cfgPagesIn,
+        (long long)s->ledPagesIn, nm_ledger_age(s),
+        s->guardOn ? bTrue : bFalse, s->guardState == 2 ? L"paused" :
+            (s->guardState == 1 ? L"on" : L"off"), s->cfgAvailMB, (long long)s->cfgPagesIn,
         s->cfgStandbyMB, s->cfgCooldownS,
-        (unsigned long)s->gdiObj, (unsigned long)s->userObj);
-    wcscat_s(b, 2048, tail);
+        (unsigned long)s->gdiObj, (unsigned long)s->userObj,
+        s->queueTick && nm_age(s->queueTick) < 30000 ? s->queue : -1,
+        s->queueTick && nm_age(s->queueTick) < 30000 && s->queue >= 0 ? bTrue : bFalse, nm_age(s->queueTick),
+        s->uiResponseTick ? (long long)s->uiResponseMs : -1LL,
+        fresh && s->uiResponseTick && nm_age(s->uiResponseTick) < 5000 ? bTrue : bFalse,
+        nm_age(s->uiResponseTick), nm_age(s->uiPendingTick),
+        (unsigned long)s->uiResponseN, s->uiResponseN ? (long long)s->uiResponseMax : -1LL,
+        s->samplerTick ? (long long)s->samplerWorkMs : -1LL, nm_age(s->samplerTick));
+    wcscat_s(b, 4096, tail);
 
     for (int i = 0; i < np; i++)
     {
@@ -381,7 +449,7 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         for (char* c = an; *c; c++) if ((unsigned char)*c >= 0x80) *c = '?';   // 保持 JSON 纯 ASCII
         wchar_t x[200];
         swprintf_s(x, 200, L"%ls{\"name\":\"%hs\",\"pid\":%lu,\"ws_mb\":%lu}", i ? L"," : L"", an, procs[i].pid, procs[i].wsMB);
-        wcscat_s(b, 2048, x);
+        wcscat_s(b, 4096, x);
     }
     swprintf_s(out, cap, L"%ls]}\n", b);
 }

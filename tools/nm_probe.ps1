@@ -3,10 +3,11 @@
   用法：
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\nm_probe.ps1
     powershell -NoProfile -ExecutionPolicy Bypass -File tools\nm_probe.ps1 -LoadTest   # 追加 10 秒全核负载，测稳态频率
-  产物：<OutDir>\params.json 与 <OutDir>\params_<版本>.json（历史版本可回滚）
+  产物：默认写 <OutDir>\params.json 与版本文件；-CandidateOnly 只生成有新阈值的版本候选
 #>
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot '..\data'),
+    [switch]$CandidateOnly,
     [switch]$LoadTest,
     [int]$LoadSeconds = 10
 )
@@ -50,15 +51,17 @@ if ($LoadTest) {
     $steadyMhz = [int](Get-CimInstance Win32_Processor | Select-Object -First 1).CurrentClockSpeed
 }
 
-# 常驻大户：排私有工作集，不排工作集（后者含共享页，跨进程求和会重复计算）
-$procs = Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 8
 $topList = @()
-foreach ($p in $procs) {
-    $topList += [ordered]@{
-        name       = $p.ProcessName
-        ws_mb      = [int][math]::Round($p.WorkingSet64 / 1MB)
-        private_mb = [int][math]::Round($p.PrivateMemorySize64 / 1MB)
-        foreground = [bool]($p.MainWindowHandle -ne 0)
+if (-not $CandidateOnly) {
+    # 常驻大户：只供完整手动体检参考；周更候选不采进程榜，避免把瞬时负载混进策略档案。
+    $procs = Get-Process | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 8
+    foreach ($p in $procs) {
+        $topList += [ordered]@{
+            name       = $p.ProcessName
+            ws_mb      = [int][math]::Round($p.WorkingSet64 / 1MB)
+            private_mb = [int][math]::Round($p.PrivateMemorySize64 / 1MB)
+            foreground = [bool]($p.MainWindowHandle -ne 0)
+        }
     }
 }
 
@@ -133,8 +136,28 @@ $params = [ordered]@{
 }
 
 $json = $params | ConvertTo-Json -Depth 8
-Set-Content -LiteralPath (Join-Path $OutDir 'params.json')        -Value $json -Encoding utf8
-Set-Content -LiteralPath (Join-Path $OutDir "params_$version.json") -Value $json -Encoding utf8
+if (-not $CandidateOnly) {
+    Set-Content -LiteralPath (Join-Path $OutDir 'params.json') -Value $json -Encoding utf8
+}
+$candidatePath = Join-Path $OutDir "params_$version.json"
+$createdCandidate = $true
+if ($CandidateOnly) {
+    $keys = @('avail_low_mb', 'standby_purge_mb', 'cooldown_normal_s', 'hardfault_high_s')
+    Get-ChildItem -LiteralPath $OutDir -Filter 'params_*.json' -File | ForEach-Object {
+        try {
+            $old = Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json
+            $same = $true
+            foreach ($key in $keys) {
+                if ([int]$old.mem.$key -ne [int]$params.mem.$key) { $same = $false; break }
+            }
+            if ($same) { $createdCandidate = $false }
+        } catch { }
+    }
+}
+if ($createdCandidate) {
+    Set-Content -LiteralPath $candidatePath -Value $json -Encoding utf8
+}
+Set-Content -LiteralPath (Join-Path $OutDir 'probe_last_check.txt') -Value $now.ToString('o') -Encoding ascii
 
 # 人读输出
 Write-Output ''
@@ -148,9 +171,22 @@ Write-Output ("commit 判据  : warn 90% / danger 95%")
 Write-Output ("队列判据     : > {0} x {1} = {2}" -f $queueFactor, $cores, ($queueFactor * $cores))
 Write-Output ("频率判据     : < {0}% x {1} = {2} MHz" -f $freqFloorPct, $maxMhz, [int]($maxMhz * $freqFloorPct / 100))
 Write-Output ''
-Write-Output '常驻大户（按私有工作集）：'
-foreach ($t in $topList) {
-    Write-Output ("  {0,-16} private {1,6} MB  ws {2,6} MB  {3}" -f $t.name, $t.private_mb, $t.ws_mb, $(if ($t.foreground) { '前台' } else { '' }))
+if (-not $CandidateOnly) {
+    Write-Output '常驻大户（按私有工作集）：'
+    foreach ($t in $topList) {
+        Write-Output ("  {0,-16} private {1,6} MB  ws {2,6} MB  {3}" -f $t.name, $t.private_mb, $t.ws_mb, $(if ($t.foreground) { '前台' } else { '' }))
+    }
+} else {
+    Write-Output '候选模式：未采集瞬时进程榜。'
 }
 Write-Output ''
-Write-Output ("参数已写入：{0}" -f (Join-Path $OutDir 'params.json'))
+if ($CandidateOnly) {
+    if ($createdCandidate) {
+        Write-Output ("候选参数已写入：{0}" -f $candidatePath)
+    } else {
+        Write-Output '本次硬件检查没有发现不同的策略阈值；未添加重复候选。'
+    }
+    Write-Output '当前生效 params.json 未修改；候选不会自动应用。'
+} else {
+    Write-Output ("参数已写入：{0}" -f (Join-Path $OutDir 'params.json'))
+}

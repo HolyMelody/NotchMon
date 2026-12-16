@@ -297,6 +297,14 @@ function Invoke-IdleScan {
         [scriptblock]$Log = $null,
         [switch]$Quiet
     )
+    # 许可策略唯一落点为 src/nm_safety.h；独立脚本必须镜像其默认拒绝策略。
+    # 此处独立 fail-closed，不依赖主程序/头文件是否随包存在；不扫描、不裁工作集、不关闭进程。
+    $memoryActionsEnabled = $false
+    if (-not $memoryActionsEnabled) {
+        if ($Log) { & $Log '扫描/收页/进程处理已暂停；本轮未执行' }
+        elseif (-not $Quiet) { Write-Host '扫描/收页/进程处理已暂停；本轮未执行' }
+        return [pscustomobject]@{ Blocked = $true; Reason = 'memory actions paused'; A1 = @(); A1g = @(); A2 = @(); B = @(); White = 0; BeforeMB = -1; AfterMB = -1; Trimmed = 0; Closed = 0; TrimTry = 0; CloseFail = 0; GainMB = $null; TrimMB = 0; ClosedList = @(); ActMB = -1; Active = 0; Skip = 0; Policy = 0; HistTicks = 0; ObservedSec = 0 }
+    }
     if ($ObserveSec -lt 4)  { $ObserveSec = 4 }
     if ($ObserveSec -gt 180) { $ObserveSec = 180 }
 

@@ -7,6 +7,7 @@
 // 用法：由计划任务 NotchMonPurge（HighestAvailable）调起，或管理员手动双击
 #include <windows.h>
 #include <stdio.h>
+#include "nm_safety.h"
 
 static wchar_t g_dir[520];
 
@@ -129,6 +130,11 @@ static int ReadRequestedCmd(void)
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int)
 {
     InitDir();
+    if (!NM_MEMORY_ACTIONS_ENABLED)
+    {
+        AppendAck(L"blocked: %ls", NM_MEMORY_ACTIONS_DISABLED_REASON);
+        return 0;
+    }
     // 第一行先落一个“我起来了”，任务到底有没有拉起本程序、是不是提权，一眼就能分辨
     AppendAck(L"launch pid=%lu elevated=%d", GetCurrentProcessId(), (int)IsElevated());
     // 清理前先记一次“可用物理内存”，够判断救没救回来；PDH 在这种极端状态下可能起不来，故不用

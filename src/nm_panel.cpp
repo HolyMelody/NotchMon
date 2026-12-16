@@ -244,6 +244,7 @@ struct Scen {
 };
 
 static HWND     g_hwnd   = nullptr;
+static bool     g_loading = false;  // 首次打开先呈现窗口，再在消息拍读取数据
 static UINT     g_dpi    = 96;
 static UINT     g_dpiForce = 0;
 static double   g_sc     = 1.0;
@@ -253,6 +254,7 @@ static St       g_state  = ST_NORMAL;
 static Scen     g_scen;
 static bool     g_sw[7]  = { true, true, true, true, true, false, false };
 static bool     g_setOpen = false;    // 设置浮层：点顶栏「设置」开合，不换页
+static bool     g_guardPauseNotice = false;
 static int      g_prog   = 0;
 
 static int      g_hot    = ID_NONE;
@@ -470,7 +472,7 @@ static bool HitRect(int id, RECT* out)
 // ---------------------------------------------------------------------------
 // 8) 小控件
 // ---------------------------------------------------------------------------
-static void SwitchL(HDC dc, int x, int y, bool on, int id)
+static void SwitchL(HDC dc, int x, int y, bool on, int id, bool enabled = true)
 {
     COLORREF base = on ? CL::ACC : CL::OFF;
     base = StateFill(id, base);
@@ -478,7 +480,7 @@ static void SwitchL(HDC dc, int x, int y, bool on, int id)
     int kx = on ? (x + SZ::SW_W - 2 - SZ::SW_KNOB / 2)
                 : (x + 2 + SZ::SW_KNOB / 2);
     DiscL(dc, kx, y + SZ::SW_H / 2, SZ::SW_KNOB / 2, CL::WHITE);
-    AddHit(id, x - 4, y - 6, SZ::SW_W + 8, SZ::SW_H + 12);
+    if (enabled) AddHit(id, x - 4, y - 6, SZ::SW_W + 8, SZ::SW_H + 12);
 }
 
 static void ChipL(HDC dc, int x, int y, const wchar_t* s, COLORREF fg,
@@ -517,7 +519,7 @@ static void GearL(HDC dc, int x, int y, int size, COLORREF col)
 // ---------------------------------------------------------------------------
 static std::wstring Num(int v) { wchar_t b[32]; swprintf(b, 32, L"%d", v); return std::wstring(b); }
 static std::wstring Fix(double v, int dec) { wchar_t b[32]; swprintf(b, 32, L"%.*f", dec, v); return std::wstring(b); }
-static std::wstring Dp(int x10) { return Fix((double)x10 / 10.0, 1); }
+static std::wstring Dp(int x10) { return x10 < 0 ? L"—" : Fix((double)x10 / 10.0, 1); }
 
 // ---- 接入版：真值入口（原型没有这一段） ----
 static NmPanelPullFn g_pull   = nullptr;   // 主程序交进来的取值回调
@@ -608,9 +610,10 @@ static void BuildLive()
     // 待机大不是压力，是缓存：待机 3.9 GB 而可用 4.8 GB 时喊「开始紧」是误报。
     // 「开始紧」按文档口径只认两条：可用低于阈值，或护栏已经介入。
     bool tight  = (in.availMB > 0 && in.availMB < in.availLowMB) || s.guardActive;
-    s.head  = danger ? L"危险" : (tight ? L"开始紧" : L"还够用");
+    s.head  = in.stale || in.availMB < 0 ? L"数据待更新" : (danger ? L"危险" : (tight ? L"开始紧" : L"还够用"));
 
-    std::wstring badge = std::wstring(L"守护") + (in.guardOn ? L"开" : L"关");
+    std::wstring badge = (in.guardOn < 0) ? L"守护暂停" :
+                         (std::wstring(L"守护") + (in.guardOn ? L"开" : L"关"));
     if (s.guardActive) badge += L" · 护栏";
     if (s.iniFallback) badge += L" · ini";
     s.badge = badge;
@@ -679,11 +682,13 @@ static void BuildLive()
     s.coolTxt  = (in.cooldownLeftSec > 0) ? (L"剩余 " + Clock(in.cooldownLeftSec)) : L"可动作";
     {
         wchar_t b[128];
-        swprintf(b, 128, L"队列 %d %s %d×%d → %s", in.queue,
+        swprintf(b, 128, L"队列 %d %ls %d×%d → %ls", in.queue,
                  (in.queue > cores * in.queueFactor) ? L">" : L"≤",
                  in.queueFactor, cores,
                  (in.queue > cores * in.queueFactor) ? L"只记录" : L"可动作");
         s.periodic = b;
+        if (in.queue < 0) s.periodic = L"队列未知或过期，不能据此判断可动作";
+        if (in.guardOn < 0) s.periodic += L" · 回收暂停";
     }
     if (in.commitLimitMB > 0) {
         s.commitTxt = Fix(in.commitMB / 1024.0, 1) + L" / " + Fix(in.commitLimitMB / 1024.0, 1) + L" GB";
@@ -695,11 +700,11 @@ static void BuildLive()
         s.ratio = L"未记账";
     } else if (in.rebound < 0) {
         wchar_t b[64];
-        swprintf(b, 64, L"真救 %d / 回弹待测", in.trueSave);
+        swprintf(b, 64, L"资源判据 %d / 可用回落待测", in.trueSave);
         s.ratio = b;
     } else {
         wchar_t b[64];
-        swprintf(b, 64, L"真救 %d / 回弹 %d", in.trueSave, in.rebound);
+        swprintf(b, 64, L"资源判据 %d / 可用回落 %d", in.trueSave, in.rebound);
         s.ratio = b;
     }
     // ——— 动作账一行：CPU 与内存两面都摆出来；缺哪面就写「待测」，面板不估算 ———
@@ -971,13 +976,15 @@ static void DrawSimple(HDC dc, int W, int H)
     } else {
         RoundL(dc, bx, by, SZ::S_BIG_W, SZ::S_BIG_H, SZ::RAD_BIG,
                StateFill(ID_BIG, CL::ACC), StateFill(ID_BIG, Adj(CL::ACC, 1.10)));
-        TxtL(dc, L"一键优化", bx, by + 6, SZ::S_BIG_W, 26, FS::BIG, true, CL::INK, DT_CENTER);
+        bool paused = g_pull && g_in.guardOn < 0;
+        TxtL(dc, paused ? L"查看状态" : L"一键优化", bx, by + 6, SZ::S_BIG_W, 26, FS::BIG, true, CL::INK, DT_CENTER);
         const wchar_t* sub = L"秒级 · 上次 1.3 秒";
         COLORREF subCol = Blend(CL::INK, CL::ACC, 0.62);
         if (g_pull) {
             // 拒绝也要说人话：不许"点了没反应"（5.9.9 起把原因直接印在这行）
             if (g_in.actionNote && g_in.actionNote[0]) { sub = g_in.actionNote; subCol = CL::HINT; }
-            else sub = g_in.actionLive ? L"秒级 · 点完立刻出结果" : L"秒级 · 按钮未接线";
+            else sub = paused ? L"回收暂停 · 只读状态卡" :
+                (g_in.actionLive ? L"请求执行 · 完成时间取决于系统" : L"动作未接入");
         }
         TxtL(dc, sub, bx, by + 34, SZ::S_BIG_W, 18, FS::BIGSUB, false, subCol, DT_CENTER);
         AddHit(ID_BIG, bx, by, SZ::S_BIG_W, SZ::S_BIG_H);
@@ -1007,11 +1014,11 @@ static void DrawSimple(HDC dc, int W, int H)
         COLORREF fill = StateFill(ID_UNDO, CL::GHOST);
         RoundL(dc, ox, oy, SZ::S_OUT_W, SZ::S_OUT_H, SZ::RAD_BTN, fill, CL::BORD2);
         Seg g[3];
-        g[0] = { L"撤销可逆动作", StateTxt(ID_UNDO, CL::SOFT), false };
+        g[0] = { g_pull ? L"撤销未接入" : L"撤销可逆动作", StateTxt(ID_UNDO, CL::SOFT), false };
         g[1] = { L" ", CL::SOFT, false };
-        g[2] = { g_pull ? L"台账未接" : L"4 条", CL::TXT, true };
+        g[2] = { g_pull ? L"不可用" : L"4 条", CL::TXT, true };
         SegRow(dc, g, 3, ox, oy, SZ::S_OUT_H, FS::SUB - 1, 1, ox + SZ::S_OUT_W);
-        AddHit(ID_UNDO, ox, oy, SZ::S_OUT_W, SZ::S_OUT_H);
+        if (!g_pull) AddHit(ID_UNDO, ox, oy, SZ::S_OUT_W, SZ::S_OUT_H);
     }
 
     // ---- 页脚 ----
@@ -1019,7 +1026,7 @@ static void DrawSimple(HDC dc, int W, int H)
         std::wstring last;
         if (g_pull) {
             if (g_in.recycledMB < 0) {
-                last = L"上一轮 · 还没跑过（点一键优化，收益会记成一行）";
+                last = L"动作记录 · 暂无有效结果；回收保持暂停";
             } else {
                 // 两个数必须分开写：`mb` 是脚本收尾那一刻的腾出量（瞬时），
                 // `avail1-avail0` 是 75 秒窗口关掉时的净留存。实测同一跑 1009 vs 191——
@@ -1192,9 +1199,9 @@ static void DrawBand(HDC dc, int x, int y, int w, int h)
     c[4].k = L"空闲";     c[4].v = Num(s.freeMB);  c[4].unit = L"MB"; c[4].tone = CL::TXT;
     c[5].k = L"硬缺页";   c[5].v = Num(s.hardFault); c[5].unit = L"/s";
     c[5].tone = (g_in.pagesHighPerSec > 0 && s.hardFault >= g_in.pagesHighPerSec) ? CL::HINT : CL::TXT2;
-    c[6].k = L"DPC";      c[6].v = Dp(s.dpc10);    c[6].unit = L"%";
+    c[6].k = L"DPC";      c[6].v = Dp(s.dpc10);    c[6].unit = s.dpc10 < 0 ? L"" : L"%";
     c[6].tone = (s.dpc10 >= 50) ? CL::HINT : CL::TXT;
-    c[7].k = L"队列";     c[7].v = Num(s.queue);   c[7].unit = L"";
+    c[7].k = L"队列";     c[7].v = s.queue < 0 ? L"—" : Num(s.queue);   c[7].unit = L"";
     c[7].tone = (s.queue > 40) ? CL::BAD : CL::TXT;
     c[8].k = L"频率";     c[8].v = s.tempDead ? L"—" : Num(s.freq); c[8].unit = s.tempDead ? L"" : (L"/" + Num(s.freqMax));
     {
@@ -1508,8 +1515,8 @@ static void BuildRules(RuleRow r[7])
         r[4].name = L"并发护栏"; r[4].key = L"queue";
         r[4].crit1 = L"队列>" + Num(v.queueFactor) + L"×" + Num(cores) +
                      L" 或 频率<" + Num(v.freqFloorPct) + L"%";
-        r[4].crit1Hi = L"队列 " + Num(s.queue);
-        r[4].crit2 = L"DPC " + Dp(s.dpc10) + L"%";
+        r[4].crit1Hi = s.queue < 0 ? L"队列未知" : L"队列 " + Num(s.queue);
+        r[4].crit2 = s.dpc10 < 0 ? L"DPC 未采集" : L"DPC " + Dp(s.dpc10) + L"%";
         r[4].act1 = L"暂停主动动作"; r[4].act2 = L"只记录";
         bool qHit = (s.queue > cores * v.queueFactor);
         r[4].last = qHit ? L"现在" : L"—";
@@ -1518,6 +1525,7 @@ static void BuildRules(RuleRow r[7])
         r[4].resC = qHit ? CL::HINT : CL::DIM;
         r[4].state = qHit ? L"生效中" : L"就绪";
         r[4].stateC = qHit ? CL::HINT : CL::ACC;
+        if (s.queue < 0) { r[4].state = L"未知"; r[4].stateC = CL::DIM; r[4].resNum = L"采样缺失或过期"; }
 
         r[5].name = L"危险区放宽"; r[5].key = L"danger";
         r[5].crit1 = L"可用<" + Num(v.availLowMB / 2) + L"MB 时 冷却 " +
@@ -1572,7 +1580,7 @@ static void BuildRules(RuleRow r[7])
 
     r[4].name = L"并发护栏"; r[4].key = L"queue";
     r[4].crit1 = L"队列>3×8 或 频率<70%"; r[4].crit1Hi = L"队列 " + Num(s.queue);
-    r[4].crit2 = L"DPC " + Dp(s.dpc10) + L"%";
+    r[4].crit2 = s.dpc10 < 0 ? L"DPC 未采集" : L"DPC " + Dp(s.dpc10) + L"%";
     r[4].act1 = L"暂停主动动作"; r[4].act2 = L"只记录";
     r[4].last = s.queue > 24 ? L"现在" : L"3 分钟前";
     if (s.queue > 24) { r[4].res = L"拦下"; r[4].resNum = L"1 次"; r[4].resC = CL::HINT; }
@@ -1737,6 +1745,8 @@ static void DrawRules(HDC dc, int x, int y, int w, int h)
 static bool ActDisabled(int idx, std::wstring* reason)
 {
     const Scen& s = g_scen;
+    if (g_pull && idx >= 2) { *reason = L"功能未接入"; return true; }
+    if (g_pull && idx == 1 && g_in.guardOn < 0) { *reason = L"回收保持暂停"; return true; }
     if (idx == 0 && s.optimizing) { *reason = s.progText.empty() ? std::wstring(L"优化进行中") : s.progText; return true; }
     if (idx == 1 && s.guardActive) { *reason = std::wstring(L"队列 ") + Num(s.queue) + L"，护栏生效中"; return true; }
     if (idx == 4 && g_state == ST_ZERO) { *reason = L"没有可撤销动作"; return true; }
@@ -1788,9 +1798,10 @@ static void DrawActs(HDC dc, int x, int y, int w, int h)
     int y1 = y + SZ::P_CARD_PAD;
     int y2 = y1 + hh + SZ::P_ACT_BTN_GAP;
 
-    ActionBtn(dc, px, y1, cw, hh, 0, s.optimizing ? L"优化中" : L"一键优化",
-              s.optimizing ? s.progText.c_str() : L"1.3 s", 0);
-    ActionBtn(dc, px + cw + SZ::P_ACT_BTN_GAP, y1, cw, hh, 1, L"深度扫描", L"40 s", 2);
+    bool paused = g_pull && g_in.guardOn < 0;
+    ActionBtn(dc, px, y1, cw, hh, 0, s.optimizing ? L"处理中" : (paused ? L"查看状态" : L"一键优化"),
+              s.optimizing ? s.progText.c_str() : (paused ? L"只读状态卡" : (g_pull ? L"请求执行" : L"1.3 s")), 0);
+    ActionBtn(dc, px + cw + SZ::P_ACT_BTN_GAP, y1, cw, hh, 1, L"深度扫描", g_pull ? L"请求执行" : L"40 s", 2);
     ActionBtn(dc, px + (cw + SZ::P_ACT_BTN_GAP) * 2, y1, cw, hh, 2, L"只清待机", L"", 2);
 
     ActionBtn(dc, px, y2, cw, hh, 3, L"只收页", L"3 个/批", 2);
@@ -1982,43 +1993,58 @@ static std::wstring Wc(const char* s)
     return std::wstring(b);
 }
 
-static const wchar_t* ClsTxt(int c)
+static bool LabWasApplied(const NmProfile* p)
 {
-    static const wchar_t* t[6] = { L"观察中", L"更好", L"更差", L"不可比", L"持平", L"数据不足" };
-    return t[(c >= 0 && c <= 5) ? c : 0];
-}
-static COLORREF ClsColor(int c)
-{
-    switch (c) {
-    case 1: return CL::OK;
-    case 2: return CL::BAD;
-    case 3: return CL::DIM;
-    case 4: return CL::TXT2;
-    default: return CL::HINT;
-    }
+    return p && (p->applied || p->winSec > 0);
 }
 
-// 「★建议」：窗口已满、样本够、判为更好的那些里收益最高的那一份。
-// 只做展示与一键采纳，不自动应用（用户否决过无人值守）。
-static int LabBestIdx(void)
+static bool LabNoResult(const NmProfile* p)
 {
-    int best = -1, bs = 0;
-    for (int i = 0; i < g_in.labN; ++i) {
-        const NmProfile* p = &g_in.labRows[i];
-        if (p->applied || p->classify != 1 || !p->hasBase) continue;
-        if (p->winSec < EXP_WIN_SEC) continue;
-        int s = p->availGainMB + p->standbyCutMB / 2;
-        if (best < 0 || s > bs) { best = i; bs = s; }
+    return !p || p->classify == 5 || !p->hasBase;
+}
+
+static const wchar_t* LabStatusText(const NmProfile* p)
+{
+    if (!p) return L"数据不足";
+    if (!LabWasApplied(p)) return L"未应用";
+    if (p->classify == 3) return L"负载不可比";
+    if (LabNoResult(p) && (p->classify == 5 || p->winSec >= EXP_WIN_SEC || p->classify != 0))
+        return L"数据不足";
+    if (p->hfDeltaValid && p->hfDeltaPct > 30) return L"缺页率上升";
+    if (p->classify == 0) return L"观察中";
+    return L"资源指标变化";
+}
+
+static COLORREF LabStatusColor(const NmProfile* p)
+{
+    if (!p || !LabWasApplied(p) || LabNoResult(p)) return CL::DIM;
+    if (p->hfDeltaValid && p->hfDeltaPct > 30) return CL::BAD;
+    return CL::DIM;
+}
+
+static void ActionGainText(const NmActionRow& a, wchar_t* out, size_t cap)
+{
+    int delta = 0;
+    bool known = false;
+    if (a.t1 > 0 && a.ok >= 0) {
+        if (a.fz0 >= 0 && a.fz1 >= 0) {
+            delta = a.fz1 - a.fz0;
+            known = true;
+        } else if (a.avail0 > 0 && a.avail1 > 0) {
+            delta = a.avail1 - a.avail0;
+            known = true;
+        }
     }
-    return best;
+    if (known) swprintf_s(out, cap, L"%+d MB", delta);
+    else wcsncpy_s(out, cap, L"腾出未知", _TRUNCATE);
 }
 
 static void DrawCurPolicy(HDC dc, int x, int y, int w, int h)
 {
     RoundL(dc, x, y, w, h, SZ::RAD_CARD, CL::CARD, CL::LINE);
     int px = x + SZ::P_CARD_PAD_L, pw = w - SZ::P_CARD_PAD_L * 2;
-    std::wstring sub = L"只看等长窗口 · 结论不承诺因果";
-    CardTitle(dc, px, y + 10, pw, L"当前策略", sub.c_str(), 0);
+    std::wstring sub = L"资源读数对照 · 不代表前台响应或策略收益";
+    CardTitle(dc, px, y + 10, pw, L"策略观察", sub.c_str(), 0);
 
     const NmProfile* cur = nullptr;
     if (g_in.labLive && g_in.labRows && g_in.labCur[0]) {
@@ -2031,7 +2057,7 @@ static void DrawCurPolicy(HDC dc, int x, int y, int w, int h)
         g[0] = { L"实验数据层未接入", CL::DIM, false };
         SegRow(dc, g, 1, px, ry, 18, FS::CELL, 0, 0);
     } else if (!cur) {
-        g[0] = { L"还没有应用过任何候选 —— 去实验台挑一份，应用后这里显示窗口收益", CL::DIM, false };
+        g[0] = { L"还没有应用过任何候选 —— 该页只显示资源读数，不评价策略收益", CL::DIM, false };
         SegRow(dc, g, 1, px, ry, 18, FS::CELL, 0, 0);
     } else {
         wchar_t b[220];
@@ -2039,14 +2065,16 @@ static void DrawCurPolicy(HDC dc, int x, int y, int w, int h)
                  cur->aAvail, cur->aStandby, cur->aCooldown);
         g[0] = { b, CL::TXT, true };
         SegRow(dc, g, 1, px, ry, 20, FS::CELL, 0, 0);
-        std::wstring win = (cur->winSec >= EXP_WIN_SEC)
-                               ? L"窗口已满 30 分钟" : (L"窗口 " + Num(cur->winSec / 60) + L"/30 分");
-        std::wstring dif = (cur->classify == 0)
-                               ? (L"样本 " + Num(cur->samples) + L" 档")
-                               : (std::wstring(L"可用 ") + (cur->availGainMB >= 0 ? L"+" : L"")
-                                  + Num(cur->availGainMB) + L" MB · 待机 "
-                                  + (cur->standbyCutMB >= 0 ? L"+" : L"") + Num(cur->standbyCutMB) + L" MB");
-        g[0] = { ClsTxt(cur->classify), ClsColor(cur->classify), true };
+        std::wstring win = L"观察窗已过 " + Num(cur->winSec / 60) + L"/30 分钟";
+        std::wstring dif;
+        if (!LabWasApplied(cur)) dif = L"候选参数，尚未应用";
+        else if (cur->classify == 3) dif = L"负载差异过大 · 资源读数不可比";
+        else if (LabNoResult(cur)) dif = L"采样 " + Num(cur->samples) + L" 条 · 尚无可用对照";
+        else if (cur->classify == 0) dif = L"采样 " + Num(cur->samples) + L" 条";
+        else dif = std::wstring(L"可用低点差 ") + (cur->availGainMB >= 0 ? L"+" : L"")
+                 + Num(cur->availGainMB) + L" MB · 待机 "
+                 + (cur->standbyCutMB >= 0 ? L"+" : L"") + Num(cur->standbyCutMB) + L" MB";
+        g[0] = { LabStatusText(cur), LabStatusColor(cur), true };
         g[1] = { L"  ", CL::DIM, false };
         g[2] = { win.c_str(), CL::TXT2, false };
         g[3] = { (L" · " + dif).c_str(), CL::DIM, false };
@@ -2069,7 +2097,7 @@ static void DrawCurPolicy(HDC dc, int x, int y, int w, int h)
     if (g_in.tuneLive) AddHit(ID_TUNE, bx, by, 64, bh);
 }
 
-// 实验台：左 60% 全量策略表（滚轮翻页），右 40% 并排对比 + 收益曲线 + 动作
+// 实验台：左 60% 全量策略表（滚轮翻页），右 40% 并排对比 + 资源曲线 + 动作
 static void DrawLab(HDC dc, int W, int H)
 {
     FillL(dc, 0, 0, W, H, CL::BASE);
@@ -2084,7 +2112,6 @@ static void DrawLab(HDC dc, int W, int H)
     int lw = (int)lround(gw * 0.615);
     int rw = gw - lw - SZ::P_GRID_GAP;
     int rx = gx + lw + SZ::P_GRID_GAP;
-    int best = LabBestIdx();                 // ★ 建议（无则 -1）
 
     // ——— 左：策略库 ———
     RoundL(dc, gx, ly, lw, bh, SZ::RAD_CARD, CL::CARD, CL::LINE);
@@ -2094,7 +2121,7 @@ static void DrawLab(HDC dc, int W, int H)
         if (g_in.labProfilesAt > 0) {
             time_t updated = (time_t)g_in.labProfilesAt;
             struct tm* ut = localtime(&updated);
-            if (ut) swprintf(sub, 128, L"%d 份 · 更新 %02d-%02d %02d:%02d · 结算窗 %d 分钟",
+            if (ut) swprintf(sub, 128, L"%d 份 · 活动 %02d-%02d %02d:%02d · 结算窗 %d 分钟",
                              g_in.labN, ut->tm_mon + 1, ut->tm_mday, ut->tm_hour, ut->tm_min, EXP_WIN_MIN);
             else swprintf(sub, 128, L"%d 份 · 结算窗 %d 分钟", g_in.labN, EXP_WIN_MIN);
         } else swprintf(sub, 128, L"%d 份 · 暂无档案 · 结算窗 %d 分钟", g_in.labN, EXP_WIN_MIN);
@@ -2120,8 +2147,8 @@ static void DrawLab(HDC dc, int W, int H)
         TxtL(dc, L"待机", xSt, hy, cSt - 8, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
         TxtL(dc, L"冷却", xCd, hy, cCd - 8, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
         TxtL(dc, L"结论", xCls + 6, hy, cCls, 18, FS::CELL3, false, CL::DIM, DT_LEFT);
-        TxtL(dc, L"窗口", xWin, hy, cWin - 8, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
-        TxtL(dc, L"收益", xGain, hy, cGain - 6, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
+        TxtL(dc, L"已过", xWin, hy, cWin - 8, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
+        TxtL(dc, L"资源差值", xGain, hy, cGain - 6, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
         TxtL(dc, L"应用 · 钉", xApp, hy, cApp + cPin, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
         HLineL(dc, px, hy + 18, px + pw, CL::LINE);
 
@@ -2161,23 +2188,20 @@ static void DrawLab(HDC dc, int W, int H)
                 swprintf(b, 24, L"%d", p->aAvail);   TxtL(dc, b, xAv, y0 + 4, cAv - 8, 18, FS::CELL2, false, CL::TXT, DT_RIGHT);
                 swprintf(b, 24, L"%d", p->aStandby); TxtL(dc, b, xSt, y0 + 4, cSt - 8, 18, FS::CELL2, false, CL::TXT, DT_RIGHT);
                 swprintf(b, 24, L"%d", p->aCooldown);TxtL(dc, b, xCd, y0 + 4, cCd - 8, 18, FS::CELL2, false, CL::TXT2, DT_RIGHT);
-                if (p->winSec > 0) swprintf(b, 24, L"%d/30", p->winSec / 60);
+                if (LabWasApplied(p)) swprintf(b, 24, L"%d/30", p->winSec / 60);
                 else               swprintf(b, 24, L"—");
                 TxtL(dc, b, xWin, y0 + 4, cWin - 8, 18, FS::CELL2, false, CL::TXT2, DT_RIGHT);
             }
-            const wchar_t* ctxt = ClsTxt(p->classify);
-            wchar_t cbuf[20];
-            if (i == best) { swprintf(cbuf, 20, L"★%ls", ctxt); ctxt = cbuf; }
-            TxtL(dc, ctxt, xCls + 6, y0 + 4, cCls, 18, FS::CELL2, p->classify == 1 || i == best,
-                 (i == best) ? CL::HINT : ClsColor(p->classify), DT_LEFT);
+            const wchar_t* ctxt = LabStatusText(p);
+            TxtL(dc, ctxt, xCls + 6, y0 + 4, cCls, 18, FS::CELL2,
+                 false, LabStatusColor(p), DT_LEFT);
             {
                 std::wstring gain = L"—";
-                if (p->classify != 0 && p->classify != 5) {
+                if (p->hasBase && p->classify != 0 && p->classify != 3 && p->classify != 5) {
                     gain = (p->availGainMB >= 0 ? L"+" : L"") + Num(p->availGainMB) + L" / "
                          + (p->standbyCutMB >= 0 ? L"+" : L"") + Num(p->standbyCutMB);
                 }
-                TxtL(dc, gain.c_str(), xGain, y0 + 4, cGain - 6, 18, FS::CELL3, false,
-                     (p->classify == 1) ? CL::OK : ((p->classify == 2) ? CL::BAD : CL::DIM), DT_RIGHT);
+                TxtL(dc, gain.c_str(), xGain, y0 + 4, cGain - 6, 18, FS::CELL3, false, CL::DIM, DT_RIGHT);
             }
             // 应用 / 钉住（小按钮，各自独立命中）
             {
@@ -2232,7 +2256,7 @@ static void DrawLab(HDC dc, int W, int H)
             }
             HLineL(dc, px, hy + 18, px + pw, CL::LINE);
 
-            static const wchar_t* lab[6] = { L"可用低点", L"待机峰值", L"冷却 s", L"窗口 min", L"样本", L"结论" };
+            static const wchar_t* lab[6] = { L"可用低点", L"待机峰值", L"冷却 s", L"已过分钟", L"采样条数", L"结论" };
             for (int r = 0; r < 6; ++r) {
                 int ry2 = hy + 26 + r * 22;
                 TxtL(dc, lab[r], px, ry2, 96, 18, FS::CELL3, false, CL::DIM, DT_LEFT);
@@ -2243,13 +2267,16 @@ static void DrawLab(HDC dc, int W, int H)
                         case 0: swprintf(b, 32, L"%d MB", p[i]->aAvail); break;
                         case 1: swprintf(b, 32, L"%d MB", p[i]->aStandby); break;
                         case 2: swprintf(b, 32, L"%d", p[i]->aCooldown); break;
-                        case 3: swprintf(b, 32, L"%d", p[i]->winSec / 60); break;
-                        case 4: swprintf(b, 32, L"%d", p[i]->samples); break;
-                        case 5: wcsncpy_s(b, 32, ClsTxt(p[i]->classify), _TRUNCATE); break;
+                        case 3:
+                            if (LabWasApplied(p[i])) swprintf(b, 32, L"%d/30", p[i]->winSec / 60);
+                            else wcsncpy_s(b, 32, L"未应用", _TRUNCATE);
+                            break;
+                        case 4: swprintf(b, 32, L"%d 条", p[i]->samples); break;
+                        case 5: wcsncpy_s(b, 32, LabStatusText(p[i]), _TRUNCATE); break;
                         }
                     }
                     TxtL(dc, b, px + 96 + i * ((pw - 96) / 4), ry2, (pw - 96) / 4 - 6, 18,
-                         FS::CELL2, r == 5, r == 5 && p[i] ? ClsColor(p[i]->classify) : CL::TXT, DT_LEFT);
+                         FS::CELL2, r == 5, r == 5 && p[i] ? LabStatusColor(p[i]) : CL::TXT, DT_LEFT);
                 }
             }
             TxtL(dc, L"差值只在「同窗口长度 + 负载相近」时才算；否则面板写不可比",
@@ -2387,7 +2414,7 @@ static void DrawLab(HDC dc, int W, int H)
             TxtL(dc, bs[i].sub, bx, by + 26, bw2, 14, FS::CELL3, false, CL::DIM, DT_CENTER);
             if (!dis) AddHit(bs[i].id, bx, by, bw2, bh2);
         }
-        // 第三行：手动调参 / 采纳 ★ 建议 / 删除勾选的那几份
+        // 第三行：手动调参 / 响应收益判据 / 删除勾选的那几份
         {
             int ty3 = ay + 34 + 2 * (bh2 + 8), th3 = 32;
             int b3 = (pw - 16) / 3, gap3 = 8;
@@ -2400,21 +2427,11 @@ static void DrawLab(HDC dc, int W, int H)
                      dis3 ? CL::DIM : StateTxt(ID_TUNE, CL::SOFT), DT_CENTER);
                 if (!dis3) AddHit(ID_TUNE, tx, ty3, b3, th3);
             }
-            // 采纳建议：没有 ★ 就置灰，不给"点了没反应"
+            // 资源读数不是体验收益；具备前台响应判据前不提供策略推荐。
             {
                 int tx = px + b3 + gap3;
-                bool has = (best >= 0 && g_in.onLab);
-                RoundL(dc, tx, ty3, b3, th3, SZ::RAD_BTN,
-                       has ? Blend(CL::HINT, CL::CARD, 0.16) : CL::BTN,
-                       has ? Blend(CL::HINT, CL::CARD, 0.55) : CL::BORD2);
-                std::wstring t = L"采纳 ★ 建议";
-                if (has) {
-                    std::wstring v = Wc(g_in.labRows[best].ver);
-                    if (v.size() > 9) v = L"…" + v.substr(v.size() - 8);
-                    t += L"（" + v + L"）";
-                }
-                TxtL(dc, t.c_str(), tx, ty3, b3, th3, FS::CELL2, has, has ? CL::HINT : CL::DIM, DT_CENTER);
-                if (has) AddHit(ID_LAB_ADOPT, tx, ty3, b3, th3);
+                RoundL(dc, tx, ty3, b3, th3, SZ::RAD_BTN, CL::BTN, CL::BORD2);
+                TxtL(dc, L"响应收益未知", tx, ty3, b3, th3, FS::CELL2, false, CL::DIM, DT_CENTER);
             }
             // 删除所选：勾了才可点；正在生效那份由主程序拒绝
             {
@@ -2462,13 +2479,14 @@ static void DrawLab(HDC dc, int W, int H)
             const wchar_t* state = (a.t1 <= 0 || a.cpuA < 0) ? L"观察中" :
                                    (a.ok == 1 ? L"判据通过" : (a.ok == 0 ? L"未通过" : L"缺数据"));
             wchar_t line[192];
-            const wchar_t* mb = a.mb >= 0 ? L"MB" : L"未知";
+            wchar_t gain[32];
+            ActionGainText(a, gain, 32);
             if (a.hf0 >= 0 && a.hf1 >= 0)
-                swprintf(line, 192, L"%ls  %ls  %ls  %d %ls  缺页 %d→%d/s", when, path, state,
-                         a.mb, mb, a.hf0, a.hf1);
+                swprintf(line, 192, L"%ls  %ls  %ls  %ls  缺页 %d→%d/s", when, path, state,
+                         gain, a.hf0, a.hf1);
             else
                 swprintf(line, 192, L"%ls  %ls  %ls  %ls  缺页 未知", when, path, state,
-                         a.mb >= 0 ? (std::to_wstring(a.mb) + L" MB").c_str() : L"腾出未知");
+                         gain);
             COLORREF color = (a.t1 <= 0 || a.cpuA < 0) ? CL::HINT :
                              (a.ok == 1 ? CL::OK : (a.ok == 0 ? CL::BAD : CL::DIM));
             TxtL(dc, line, px, histY + 17 + i * 17, pw, 16, FS::CELL3, false, color, DT_LEFT);
@@ -2500,20 +2518,23 @@ static void DrawSetSheet(HDC dc, int lw, int lh)
     static const wchar_t* nm[3] = { L"任务栏条", L"开机自启", L"守护（自动清理）" };
     static const wchar_t* ds[3] = { L"底部一条常显小条；关掉就只剩托盘图标",
                                    L"写 HKCU\\…\\Run，登录后自动起一份",
-                                   L"守护线程按阈值清待机/收页；关掉只观察不动手" };
+                                   L"守护自动回收因本机曾出现负优化而暂停" };
     int ry = y + 78, rh = 62;
     for (int i = 0; i < 3; ++i) {
         TxtL(dc, nm[i], x + 24, ry, 180, 20, FS::KV, true, CL::BODY, DT_LEFT);
-        bool on = (i < 3 && g_in.cfgLive) ? (g_in.cfgOn[i] != 0) : false;
+        bool paused = (i == 2 && g_in.guardOn < 0);
+        bool on = !paused && (i < 3 && g_in.cfgLive) ? (g_in.cfgOn[i] != 0) : false;
         int swx = x + w - 24 - SZ::SW_W;
-        SwitchL(dc, swx, ry + 2, on, ID_SET_ITEM + i);
+        SwitchL(dc, swx, ry + 2, on, ID_SET_ITEM + i, !paused);
         // 整行可点：不必非戳中那颗小开关，行内任意处都算这一项
+        // 暂停行也吞掉点击：否则命中浮层背景 ID_SET_BG，会误关设置页。
         AddHit(ID_SET_ITEM + i, x + 12, ry - 8, w - 24, rh - 2);
         // 第三行补一句「实际可见」，别让开关和屏幕各说各话
         std::wstring st = ds[i];
         if (i == 0) st += g_in.barVisible ? L"（此刻可见）" : L"（此刻不可见）";
+        if (paused) st += g_guardPauseNotice ? L"；安全暂停：缺少前台响应改善证据" : L"；点击查看暂停原因";
         TxtL(dc, st.c_str(), x + 24, ry + 24, w - 48 - 40, 20, FS::CELL3, false,
-             (i == 0 && !g_in.barVisible) ? CL::HINT : CL::DIM, DT_LEFT);
+             (paused || (i == 0 && !g_in.barVisible)) ? CL::HINT : CL::DIM, DT_LEFT);
         HLineL(dc, x + 24, ry + rh - 12, x + w - 24, CL::HAIR);
         ry += rh;
     }
@@ -2571,9 +2592,9 @@ static void DrawTune(HDC dc, int lw, int lh)
         if (chg == 0)
             swprintf(b, 220, L"四键都没动：这时应用只是把当前策略再记一次（可以不做）");
         else if (chg == 1)
-            swprintf(b, 220, L"本次改动 1 键（%ls）：收益可归因，推荐这样", who.c_str());
+            swprintf(b, 220, L"本次改动 1 键（%ls）：便于对照，仍需匹配负载与响应测量", who.c_str());
         else
-            swprintf(b, 220, L"本次改动 %d 键（%ls）：多键同改，收益分不清是谁的，建议一次只改一键",
+            swprintf(b, 220, L"本次改动 %d 键（%ls）：多个因素难以区分，建议一次只改一键",
                      chg, who.c_str());
         TxtL(dc, b, x + 26, y + 278, w - 52, 18, FS::CELL3, false,
              (chg > 1) ? CL::HINT : CL::DIM, DT_LEFT);
@@ -2718,6 +2739,23 @@ static void PaintNow()
     RECT rc;
     GetClientRect(g_hwnd, &rc);
     int cw = rc.right, ch = rc.bottom;
+    if (g_loading) {
+        HBRUSH bg = CreateSolidBrush(CL::BASE);
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, CL::BODY);
+        HFONT old = (HFONT)SelectObject(dc, FontL(FS::BRAND_S, true));
+        RECT title = { 0, ch / 2 - D(22), cw, ch / 2 + D(4) };
+        DrawTextW(dc, L"正在读取状态快照…", -1, &title, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, FontL(FS::CELL, false));
+        SetTextColor(dc, CL::DIM);
+        RECT sub = { 0, ch / 2 + D(8), cw, ch / 2 + D(34) };
+        DrawTextW(dc, L"面板已打开，数据到达后自动刷新", -1, &sub, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, old);
+        EndPaint(g_hwnd, &ps);
+        return;
+    }
     if (g_fade) {
         if (g_cache.w != cw || g_cache.h != ch) {
             SurfMake(&g_cache, cw, ch);
@@ -2803,7 +2841,7 @@ static int FocusList(int* ids)
         ids[n++] = ID_BIG;
         ids[n++] = ID_LINK_PRO;
         ids[n++] = ID_LINK_LAST;
-        ids[n++] = ID_UNDO;
+        if (!g_pull) ids[n++] = ID_UNDO;
     } else if (g_page == PG_LAB) {
         ids[n++] = ID_MIN; ids[n++] = ID_CLOSE;
         for (int i = 0; i < 3; ++i) ids[n++] = ID_TAB + i;
@@ -2820,7 +2858,7 @@ static int FocusList(int* ids)
             return n;                        // 浮层开着时，底下那层不进 Tab 序列
         }
         for (int i = 0; i < 7; ++i) ids[n++] = ID_SW + i;
-        for (int i = 0; i < 5; ++i) ids[n++] = ID_ACT + i;
+        for (int i = 0; i < 5; ++i) { std::wstring why; if (!ActDisabled(i, &why)) ids[n++] = ID_ACT + i; }
         for (int i = 0; i < 5; ++i) ids[n++] = ID_PROC + i;
     }
     return n;
@@ -2834,6 +2872,9 @@ static void Flash(int id)
 
 static void ClickItem(int id)
 {
+    // 键盘快捷路径与命中区共用许可，禁用按钮不能被 Enter 绕过。
+    if (g_pull && id == ID_UNDO) return;
+    if (id >= ID_ACT && id < ID_ACT + 5) { std::wstring why; if (ActDisabled(id - ID_ACT, &why)) return; }
     if (id == ID_NONE) return;
     // 窗口控制：− 收到托盘，× 关面板；都是真动作，没接线就不响应
     if (id == ID_MIN) {
@@ -2892,7 +2933,12 @@ static void ClickItem(int id)
         if (id == ID_SET_BG) { g_setOpen = false; InvalidateRect(g_hwnd, nullptr, FALSE); return; }
         if (id >= ID_SET_ITEM && id < ID_SET_ITEM + 3) {
             int i = id - ID_SET_ITEM;
-            if (!g_in.cfgLive || !g_in.onToggle) return;   // 没接线不翻，别留假开关
+            if (i == 2 && g_in.guardOn < 0) {
+                g_guardPauseNotice = true;
+                InvalidateRect(g_hwnd, nullptr, FALSE);
+                return;
+            }
+            if (!g_in.cfgLive || !g_in.onToggle) return;
             int want = g_in.cfgOn[i] ? 0 : 1;
             int now = g_in.onToggle(i, want);
             if (now >= 0) g_in.cfgOn[i] = now;             // 以主程序回的真相为准
@@ -2923,11 +2969,6 @@ static void ClickItem(int id)
     if (id >= ID_LAB + 64 && id < ID_LAB + 96) {
         const NmProfile* p = LabByIdx(id - ID_LAB - 64);
         if (p && g_in.labLive && g_in.onLab) { g_in.onLab(1, p->ver); Flash(id); }
-        return;
-    }
-    if (id == ID_LAB_ADOPT) {
-        int bi = LabBestIdx();
-        if (bi >= 0 && g_in.onLab) { g_in.onLab(0, g_in.labRows[bi].ver); Flash(id); }
         return;
     }
     if (id == ID_LAB_DEL) {
@@ -3018,7 +3059,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
     case WM_TIMER:
         if (w == 1) {
-            BuildScen();                       // 接入版：每秒拉一次真值（g_pull 为空时是原型示例值）
+            BuildScen();                       // 接入版：更新真值；首次读取在窗口已显示后进行
+            if (g_loading) {
+                g_loading = false;
+                SetTimer(h, 1, 5000, nullptr);
+            }
             InvalidateRect(h, nullptr, FALSE);
         } else if (w == 2) {
             if (FadeAlpha() >= 255) {
@@ -3262,7 +3307,7 @@ static HWND CreateProtoWindow(int lw, int lh)
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
 
-    return CreateWindowExW(WS_EX_APPWINDOW, L"NotchMonUiProto", L"NotchMon · UI 原型",
+    return CreateWindowExW(WS_EX_APPWINDOW, L"NotchMonUiProto", L"NotchMon · 管理面板",
                            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX,
                            x, y, w, h, nullptr, nullptr, wc.hInstance, nullptr);
 }
@@ -3329,6 +3374,40 @@ static NM_MAYBE_UNUSED void Con()
 }
 
 #ifdef NM_PANEL_TOOL
+static int g_selfPullCalls = 0;
+static int g_selfToggleCalls = 0, g_selfToggleIdx = -1, g_selfToggleWant = -1;
+static int g_selfToggleNow = -1;
+
+static void SelfTestPull(NmPanelInput* in)
+{
+    ++g_selfPullCalls;
+    in->ver = L"selftest";
+    in->switchesLive = 1;
+    for (int i = 0; i < 7; ++i) in->swOn[i] = 0;
+}
+
+static int SelfTestToggle(int idx, int on)
+{
+    ++g_selfToggleCalls;
+    g_selfToggleIdx = idx;
+    g_selfToggleWant = on;
+    return g_selfToggleNow;
+}
+static void SelfTestPausedPull(NmPanelInput* in)
+{
+    SelfTestPull(in);
+    in->guardOn = -1; in->queue = -1; in->tempC = -1; in->recycledMB = -1;
+    in->availMB = 2000; in->totalMB = 16000; in->availLowMB = 1200;
+    in->scenName = L"未判定"; in->actionLive = 1;
+}
+
+static bool SelfTestActionGain(const NmActionRow& row, const wchar_t* expected)
+{
+    wchar_t actual[32];
+    ActionGainText(row, actual, 32);
+    return wcscmp(actual, expected) == 0;
+}
+
 static int RunSelfTest()
 {
     // 离屏渲染一帧，收集命中区
@@ -3408,7 +3487,87 @@ static int RunSelfTest()
     if (gdiAfter > gdiBefore) ++pageBad;
     printf("[连续切页] 20 次同窗、尺寸、单帧与 GDI 稳定 %lu -> %lu %s\n",
            (unsigned long)gdiBefore, (unsigned long)gdiAfter, pageBad == 0 ? "PASS" : "FAIL");
-    // 5) 实验台最近动作布局：用明确的离线样例覆盖待观察、通过与缺数据三种状态。
+
+    // 5) 设置浮层：暂停行命中项而不是背景，点击只显示原因；任务栏回调按真实返回值画。
+    g_page = PG_PRO;
+    g_setOpen = true;
+    g_guardPauseNotice = false;
+    g_in.cfgLive = 1;
+    g_in.guardOn = -1;
+    g_in.cfgOn[0] = 1;
+    g_in.onToggle = SelfTestToggle;
+    g_selfToggleCalls = 0; g_selfToggleIdx = -1; g_selfToggleWant = -1; g_selfToggleNow = 1;
+    RenderPage(g_cache.dc, g_cache.w, g_cache.h);
+    RECT pausedRect;
+    bool pauseHitFound = HitRect(ID_SET_ITEM + 2, &pausedRect);
+    int px = pauseHitFound ? (pausedRect.left + pausedRect.right) / 2 : 0;
+    int py = pauseHitFound ? (pausedRect.top + pausedRect.bottom) / 2 : 0;
+    bool pauseHitOk = pauseHitFound && HitTestL(px, py) == ID_SET_ITEM + 2;
+    if (pauseHitOk) ClickItem(HitTestL(px, py));
+    bool pauseRowOk = pauseHitOk && g_setOpen && g_page == PG_PRO && g_guardPauseNotice;
+    ClickItem(ID_SET_ITEM);
+    bool toggleOk = g_selfToggleCalls == 1 && g_selfToggleIdx == 0 && g_selfToggleWant == 0 &&
+                    g_in.cfgOn[0] == g_selfToggleNow && g_setOpen && g_page == PG_PRO;
+    if (!pauseRowOk || !toggleOk) ++pageBad;
+    printf("[设置命中/反馈] 暂停行留在浮层且显示原因：%s；任务栏开关采用 callback 真值 now=%d：%s\n",
+           pauseRowOk ? "PASS" : "FAIL", g_in.cfgOn[0], toggleOk ? "PASS" : "FAIL");
+    g_setOpen = false; g_guardPauseNotice = false;
+
+    // 6) 动作收益未知传播与符号：只用字段级离线样例，不触发真实动作。
+    NmActionRow gainRow; ZeroMemory(&gainRow, sizeof(gainRow));
+    gainRow.t1 = 0; gainRow.ok = -1; gainRow.mb = 0; gainRow.fz0 = 500; gainRow.fz1 = -1;
+    bool gainOk = SelfTestActionGain(gainRow, L"腾出未知");
+    gainRow.t1 = 100; gainRow.ok = -1; gainRow.fz0 = 100; gainRow.fz1 = 300;
+    gainOk = SelfTestActionGain(gainRow, L"腾出未知") && gainOk;
+    gainRow.ok = 0; gainRow.avail0 = 2048; gainRow.avail1 = 3072; gainRow.fz0 = 1200; gainRow.fz1 = 1000;
+    gainOk = SelfTestActionGain(gainRow, L"-200 MB") && gainOk;
+    gainRow.fz0 = gainRow.fz1 = 1000;
+    gainOk = SelfTestActionGain(gainRow, L"+0 MB") && gainOk;
+    gainRow.fz0 = gainRow.fz1 = -1; gainRow.avail0 = 1200; gainRow.avail1 = 900;
+    gainOk = SelfTestActionGain(gainRow, L"-300 MB") && gainOk;
+    gainRow.avail0 = gainRow.avail1 = 0; gainRow.mb = 128;
+    gainOk = SelfTestActionGain(gainRow, L"腾出未知") && gainOk;
+    if (!gainOk) ++pageBad;
+    printf("[动作收益口径] 未结算/缺证据未知；FZ 负差、实测零差与可用量回退：%s\n", gainOk ? "PASS" : "FAIL");
+
+    // 7) 首次打开不拉取；窗口可见后下一拍才调用 pull。
+    DestroyWindow(panel);
+    g_hwnd = nullptr; g_pull = nullptr;
+    g_page = PG_SIMPLE;
+    g_selfPullCalls = 0;
+    NmPanelOpen(SelfTestPull);
+    HWND firstOpen = g_hwnd;
+    bool openedFast = firstOpen && IsWindowVisible(firstOpen) && NmPanelIsOpen() && g_loading && g_selfPullCalls == 0;
+    if (firstOpen) SendMessageW(firstOpen, WM_TIMER, 1, 0);
+    bool pulledNextBeat = g_selfPullCalls == 1 && !g_loading && g_hwnd == firstOpen;
+    if (!openedFast || !pulledNextBeat) ++pageBad;
+    printf("[首次打开取数] 窗口先可见且未调用 pull，下一拍调用一次：%s\n",
+           openedFast && pulledNextBeat ? "PASS" : "FAIL");
+    NmPanelHide();
+    NmPanelClose();
+
+    // 暂停态：主入口只读，未接入的动作没有命中区，也不能从键盘入口绕过。
+    g_pull = SelfTestPausedPull;
+    g_page = PG_PRO; BuildScen();
+    bool pausedActions = SurfMake(&g_cache, D(SZ::WIN_W_P), D(SZ::WIN_H_P));
+    if (pausedActions) {
+        RenderPage(g_cache.dc, g_cache.w, g_cache.h);
+        RECT hit; pausedActions = HitRect(ID_ACT, &hit);
+        for (int i = 1; i < 5; ++i) pausedActions = !HitRect(ID_ACT + i, &hit) && pausedActions;
+        std::wstring why;
+        for (int i = 1; i < 5; ++i) pausedActions = ActDisabled(i, &why) && !why.empty() && pausedActions;
+        SaveBmp(g_cache, L"diag/panel_paused_pro.bmp");
+        g_page = PG_SIMPLE; BuildScen();
+        SurfMake(&g_cache, D(SZ::WIN_W_S), D(SZ::WIN_H_S));
+        RenderPage(g_cache.dc, g_cache.w, g_cache.h);
+        pausedActions = HitRect(ID_BIG, &hit) && !HitRect(ID_UNDO, &hit) && pausedActions;
+        SaveBmp(g_cache, L"diag/panel_paused_simple.bmp");
+    }
+    if (!pausedActions) ++pageBad;
+    printf("[暂停动作] 主按钮保留只读入口，深扫/未接入动作/撤销不进入命中区：%s\n", pausedActions ? "PASS" : "FAIL");
+    g_pull = nullptr;
+
+    // 8) 实验台最近动作布局：用明确的离线样例覆盖待观察、通过与缺数据三种状态。
     NmActionRow sample[3];
     ZeroMemory(sample, sizeof(sample));
     sample[0].t0 = (long long)time(NULL) - 60; sample[0].t1 = 0; sample[0].cpuA = -1;
@@ -3431,7 +3590,6 @@ static int RunSelfTest()
                shot ? "diag/panel_lab_actions.bmp" : "失败");
         if (!shot) ++pageBad;
     } else ++pageBad;
-    DestroyWindow(panel);
     SurfDrop(&g_cache);
     SurfDrop(&g_bg);
     printf("\n结论 %s\n", (bad == 0 && miss == 0 && pageBad == 0) ? "全部通过" : "有失败项，见上");
@@ -3588,15 +3746,16 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
         // 从托盘/任务栏按钮回来：最小化时先复原，隐藏时直接亮
         ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
         g_open = true;
-        SetTimer(g_hwnd, 1, 1000, nullptr);   // NmPanelHide 时把拍子停了，这里续上
+        SetTimer(g_hwnd, 1, g_loading ? 50 : 5000, nullptr); // 首读延后；常规刷新每 5 秒，减轻 UI 消息线程
         SetForegroundWindow(g_hwnd);
-        NmPanelRefresh();
+        // 先显示现有帧，完整取数与构建交给下一拍，避免占住任务栏 WM_LBUTTONUP 的同步调用链。
+        InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
     }
     InitDpi();
-    BuildScen();
+    g_loading = true;
     g_hwnd = CreateProtoWindow(SZ::WIN_W_S, SZ::WIN_H_S);
-    if (!g_hwnd) { g_pull = nullptr; return; }
+    if (!g_hwnd) { g_loading = false; g_pull = nullptr; return; }
     {
         UINT d = DpiOfWindow(g_hwnd);
         if (d != g_dpi) {   // 尺寸与字体必须同一个缩放比，否则右侧必被裁掉
@@ -3623,8 +3782,9 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
     ShowWindow(g_hwnd, SW_SHOW);
     SetForegroundWindow(g_hwnd);
     SetWindowPos(g_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-    UpdateWindow(g_hwnd);
-    SetTimer(g_hwnd, 1, 1000, nullptr);   // 每秒一拍：重新取值 + 重画
+    // 不在调用者（常为任务栏鼠标回调）里同步强制首帧 WM_PAINT；
+    // ShowWindow 后由消息循环自然派发首帧，避免低内存时点击路径被绘制拖住。
+    SetTimer(g_hwnd, 1, 50, nullptr);     // 首帧只显示读取提示；先返回任务栏点击，再拉真值
 }
 
 NM_PANEL_EXPORT void NmPanelMinimize(void)
@@ -3646,6 +3806,7 @@ NM_PANEL_EXPORT void NmPanelClose(void)
     if (g_hwnd && IsWindow(g_hwnd)) DestroyWindow(g_hwnd);
     g_hwnd = nullptr;
     g_open = false;
+    g_loading = false;
     g_pull = nullptr;
     SurfDrop(&g_cache);
     SurfDrop(&g_bg);

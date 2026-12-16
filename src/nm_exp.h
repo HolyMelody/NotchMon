@@ -2,7 +2,7 @@
 //  nm_exp.h —— 策略实验闭环的落盘层（profile / run / ledger / samples / 导出）
 //  ---------------------------------------------------------------------------
 //  只做文件 IO，不认识窗口、不认识守护：主程序把每 10 s 的采样交给它，
-//  面板通过主程序拿到列表与窗口收益。这样这一层可以单独编译、单独跑测试。
+//  面板通过主程序拿到资源读数对照；它不代表前台响应收益。这样这一层可以单独编译、单独跑测试。
 //
 //  文件（都在 <root>\data 下，UTF-8，CRLF）：
 //    params_<ver>.json   一份策略（体检/导入各生成一份，永不覆盖）
@@ -10,7 +10,7 @@
 //    runs.csv            run,applied_at,ver,prev —— 每次「应用」一行，追加
 //    samples.csv         t,avail,standby,free,hardfault,commit,cpu,queue,scen —— 10 s 一档
 //    ledger.csv          t,kind,target,ok,mb —— 动作台账（应用/优化/清理）
-//  纪律：窗口只做「等长对比」，样本不足就报「观察中」，负载差太多报「不可比」。
+//  纪律：窗口只做等长资源对照；样本不足报「观察中」，负载差太多报「不可比」，不生成响应收益推荐。
 // ============================================================================
 #ifndef NM_EXP_H
 #define NM_EXP_H
@@ -33,11 +33,12 @@ struct NmProfile
     int  aAvail, aStandby, aCooldown;   // 关键三数，面板一行显示
     int  applied;                       // 1 = 当前生效
     int  winSec;                        // 观察窗已跑秒（0 = 未应用）
-    int  classify;                      // 0=观察中 1=更好 2=更差 3=不可比 4=持平
+    int  classify;                      // 0=观察中 3=不可比 5=数据不足 6=仅资源对照；1/2/4 历史值不再生成
     int  hasBase;
-    int  availGainMB;                   // 可用低点提升（负=更差）
+    int  availGainMB;                   // 可用低点差（诊断读数，不代表响应收益）
     int  standbyCutMB;                  // 待机峰值下降
     int  hfDeltaPct;                    // 硬缺页变化百分比
+    int  hfDeltaValid;                  // 基准硬缺页均值足够大，百分比可比较
     int  trueSave, rebound;             // 窗口内的真救/回弹次数
     int  samples;                       // 窗口内样本数
 };
@@ -62,7 +63,7 @@ int  ExpRetention(void);
 // 删除一份实验：不能删正在生效的那份；params_<ver>.json 一并删，账本记一行 del
 int  ExpDel(const char* ver, wchar_t* msg, int cap);
 
-// 最近一次体检产出的时间（unix 秒；0=从没体检过）。给"7 天自动补一次"用，只读 profiles.csv
+// 最近一次硬件基线检查或 probe 策略时间（unix 秒；0=从未检查）。给 7 天节流使用
 long long ExpLastProbeAt(void);
 
 // 导入：吃固定 schema（含 avail_low_mb / standby_purge_mb / cooldown_normal_s /

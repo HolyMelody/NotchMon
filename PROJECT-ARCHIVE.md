@@ -53,3 +53,9 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - 已删除经过逐文件哈希核对的 NotchMon 专属交付/证据原件：`D:/Wu/NotchMon-delivery-20261216`、`D:/Wu/NotchMon-delivery-evidence-20261216-sourcegate-01`、`D:/Wu/NotchMon-delivery-evidence-20261216-wrapper-v02`、`D:/Wu/NotchMon-delivery-evidence-20261216-wrapper-v03`。删除前合计 250 文件、6,767,837 bytes；目标 `E:/My_New/NotchMon/preserved/delivery/` 缺失/额外/差异均 0。
 - 主源码树 `D:/Wu/NotchMon`、四个 linked worktree、TEMP 未删除：主树 dirty/untracked 与源码副本未完成全量 SHA 对照；TEMP 包含尚未逐项核验的项目日志/产物。保留它们供下一位 AI 接手。
 - 当前核心档案文件：`E:/My_New/NotchMon/PROJECT-ARCHIVE.md`；本轮压缩后内容以核心愿景、边界、分支位置、关键证据、产物与未完成事项为主。
+
+## 2026-12-16 收口更新
+
+四个 preserved worktree 内容与原 worktree 均逐文件 SHA 匹配（不含 Git 指针）；A3 fixture 和 CPU A1 ignored CSV 均在副本中。已删除 D 盘交付/证据 4 个目录，共 250 文件、6,767,837 字节；E 盘目标逐文件清单 SHA `1A6C7BE8710721D986C0B8D50E42BFF3542F57F94BCB32BD6417B38BFFDA200D`，删除前 0 缺失/额外/差异。主源码、四 worktree、TEMP 保留；TEMP 未完成完整哈希与占用核验。
+
+当前归档精简版已在 Gitee `archive/2026-12-16` 推送；GitHub 精简版推送遇 HTTPS 连接重置，未核实成功。此前较长版本 commit `1e72000258f1d47b3ed3281fa9c790bd39dfe22e` 曾成功推到双远端。最新本地核心档案的 SHA256/字节数以 `sha256sum` 与 `wc -c` 实测为准；核心30%版本仍需在收尾提交后同步 Gitee，GitHub 因网络失败待接手者处理。

@@ -106,6 +106,14 @@ struct NmActionRow {
     // 5.10.0 起：把"清了多少"换成两个真指标 —— 空闲+零页（立刻能给出去的）与硬缺页率（在等盘的）
     int fz0, fz1;                     // 空闲+零页 前 / 后 15–75 s（MB，-1=没采到）
     int hf0, hf1;                     // 硬缺页 前 60 s / 后 15–75 s 均值（次/秒，-1=没采到）
+    // 步骤 4 起：动作账尾部响应测量列（观察器配对口径，见 docs/response-a2-integration-design.md 2.4 / 6.2）。
+    // 未测量一律保持哨兵，绝不写成 0 收益；回填/撤行/自愈不得覆盖这些列的已有值。
+    long long respInput, respFg, respShow, respDone; // QPC ticks（-1=未测量）
+    char respLevel[8];                 // 完成判据级别 D1/D2/D3（none=未测量）
+    int  respProbeMs;                  // 探针往返时长 ms（-1=探针未开启/未测）
+    char respStatus[20];               // ok/incomplete/target_lost/incomparable/clock_error（空串=未测量）
+    unsigned long long respDropped;    // 本次运行丢弃条数（0=无丢弃记录）
+    char respSource[120];              // 观察器 CSV 路径:行号（-=无来源）
 };
 int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, int fzMB, const char* scen);
 int  ExpActEnd(int ok, int mb);

@@ -515,7 +515,13 @@ static int LoadSamples(Samp* out, int cap, bool* readStable = NULL)
 }
 
 static const char* SAMP_HEADER = "t,avail,standby,free,hardfault,commit,cpu,queue,scen";
-static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a";
+// 动作账表头：前 19 列维持 5.10.23 口径不变；尾部 9 列为步骤 4 冻结的响应测量列。
+// 列序：…,hf_a,resp_input,resp_fg,resp_show,resp_done,resp_level,resp_probe_ms,resp_status,resp_dropped,resp_source
+static const char* ACT_HEADER = "t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a,resp_input,resp_fg,resp_show,resp_done,resp_level,resp_probe_ms,resp_status,resp_dropped,resp_source";
+static const int ACT_COLS_OLD = 19;   // 5.10.23 老表头列数（老数据迁移兼容）
+static const int ACT_COLS = 28;       // 当前表头列数（19 + 9 响应列）
+
+static bool ActHeaderOld(const std::string& head);
 static bool s_sampWriteBlocked = false; // SampCs() owns writes and pending state
 static wchar_t s_sampSchemaRoot[260] = { 0 };
 
@@ -664,13 +670,15 @@ static bool ActionCsvSchemaOk(const std::string& text)
         if (line.empty()) continue;
         if (!hasHeader)
         {
-            if (line != ACT_HEADER) return false;
+            // 表头必须是当前表；5.10.23 的 19 列老表头仍判通过（读入口就地迁移补齐尾部哨兵）。
+            if (line != ACT_HEADER && !ActHeaderOld(line)) return false;
             hasHeader = true;
             continue;
         }
         std::vector<std::string> c;
         SplitCSV(line, &c);
-        if (c.size() != 19) return false;
+        // 新行必须 28 列；老行（19 列）作为遗留格式容忍，导出原样保留，不反推测量值。
+        if (c.size() != ACT_COLS && c.size() != ACT_COLS_OLD) return false;
     }
     return hasHeader;
 }
@@ -1981,7 +1989,12 @@ int ExpExport(wchar_t* outDir, int cap)
 
 // ---------------------------------------------------------------------------
 // 动作账 data\actions.csv —— 一行一次动作，内存与 CPU 落在同一行
-// 列：t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a
+// 列（前 19 列）：t0,t1,kind,ver,avail0,sb0,avail1,sb1,cpu_b,cpu_a,cpu_pk,ok,mb,sec,scen,fz0,fz1,hf_b,hf_a
+// 尾部响应列（步骤 4 冻结，只追加，老行位置不变）：
+//   resp_input,resp_fg,resp_show,resp_done = 输入/前台/显示/完成时刻 QPC ticks（-1=未测量）
+//   resp_level = D1/D2/D3 完成判据级别（none=未测量）；resp_probe_ms = 探针往返 ms（-1=未开/未测）
+//   resp_status = ok/incomplete/target_lost/incomparable/clock_error（空串=未测量）
+//   resp_dropped = 本次运行丢弃条数（0=无记录）；resp_source = 观察器 CSV 路径:行号（-=无来源）
 //
 // 为什么要有这张表：采样是连续的（samples.csv，10 s 一档），动作是离散的；
 // 只报"可用涨了多少"会漏掉最大的收益维度（CPU），而且脱离窗口就是拿曲线肉眼猜。
@@ -2016,11 +2029,11 @@ static std::string ActJoinAll(const std::vector<std::string>& lines)
     return s;
 }
 
-// 表头迁移：老表（14 列 / 15 列）就地换成当前表头。判据用最后一列的名字，
-// 因为以后还会加列——判 "scen" 只能升到 5.9.9，永远追不上。
+// 表头迁移：老表（14 / 15 / 19 列）就地换成当前表头。判据用最新尾部列名，
+// 因为以后还会加列——判 "hf_a" 只能升到 5.10.23，永远追不上。
 static bool ActHeaderOld(const std::string& head)
 {
-    return head.find("t0,") == 0 && head.find("hf_a") == std::string::npos;
+    return head.find("t0,") == 0 && head.find("resp_source") == std::string::npos;
 }
 
 // 字段级改写：只动指定列，其余原样保留。
@@ -2044,6 +2057,18 @@ static std::string ActRowOf(const std::vector<std::string>& c)
     std::string s;
     for (size_t i = 0; i < c.size(); ++i) { if (i) s += ","; s += c[i]; }
     return s;
+}
+
+// 老行补齐到当前列数：尾部 9 个响应列按各自哨兵补，不反推任何测量值（6.2 纪律：
+// 未测量保持哨兵，绝不把未知写成 0 收益）。已有尾部值原样保留，只补缺的槽位。
+static void ActPadRow(std::vector<std::string>* c)
+{
+    static const char* tail[ACT_COLS - ACT_COLS_OLD] = {
+        "-1", "-1", "-1", "-1", "none", "-1", "", "0", "-"
+    };
+    while (c->size() < ACT_COLS_OLD) c->push_back("-1");
+    for (size_t j = 0; j < sizeof(tail) / sizeof(tail[0]); ++j)
+        if (c->size() <= ACT_COLS_OLD + j) c->push_back(tail[j]);
 }
 
 // 硬缺页窗口均值：只算 >0 的档（-1 是"这一拍没采到"，0 是"确实没有缺页"——
@@ -2083,23 +2108,26 @@ static int ExpActBeginImpl(const char* kind, const char* ver, int availMB, int s
     if (lines.empty() || lines[0].find("t0,") != 0) lines.insert(lines.begin(), std::string(ACT_HEADER));
     else if (ActHeaderOld(lines[0]))
     {
-        lines[0] = ACT_HEADER;   // 老表头就地迁移（追到 hf_a 为止）
-        // 老数据行补齐到 19 列（补 -1 = 未知）。不补的话，同一张表里"表头 19 列、数据 14 列"，
-        // 任何按列号取值的脚本都会在最后几列拿到空字符串，错得悄无声息。
+        lines[0] = ACT_HEADER;   // 老表头就地迁移
+        // 老数据行补齐到当前列数：既有尾部补 -1，响应列按各自哨兵补（不反推测量值）。
+        // 不补的话，同一张表里"表头 28 列、数据 14 列"，任何按列号取值的脚本都会在
+        // 最后几列拿到空字符串，错得悄无声息。
         for (size_t i = 1; i < lines.size(); ++i)
         {
             std::vector<std::string> c; SplitCSV(lines[i], &c);
             if (c.size() < 14) continue;
-            while (c.size() < 19) c.push_back("-1");
+            ActPadRow(&c);
             lines[i] = ActRowOf(c);
         }
     }
 
     long long t0 = Now();
-    char row[260];
-    _snprintf_s(row, sizeof(row), _TRUNCATE, "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0,%s,%d,-1,-1,-1",
-                t0, kind ? kind : "act", ver ? ver : "-", availMB, sbMB,
-                (scen && scen[0]) ? scen : "-", fzMB);
+    // 前 19 列口径不变；尾部 9 个响应列先落默认哨兵，等待配对/观察层回填。
+    char row[320];
+    _snprintf_s(row, sizeof(row), _TRUNCATE,
+        "%lld,-1,%s,%s,%d,%d,-1,-1,-1,-1,-1,-1,0,0,%s,%d,-1,-1,-1,-1,-1,-1,-1,none,-1,,0,-",
+        t0, kind ? kind : "act", ver ? ver : "-", availMB, sbMB,
+        (scen && scen[0]) ? scen : "-", fzMB);
     lines.push_back(row);
     if (lines.size() > 260) lines.erase(lines.begin() + 1, lines.begin() + (int)(lines.size() - 260));
     WriteAll(p, ActJoinAll(lines));
@@ -2124,6 +2152,7 @@ static int ExpActEndImpl(int ok, int mb)
             if (s_actT0 > 0 && _atoi64(c[0].c_str()) != s_actT0) return 0;
             ActSetInt(&c, 11, ok);
             ActSetInt(&c, 12, mb);
+            ActPadRow(&c);   // 补齐老行缺失的响应列哨兵；新列已有值原样保留
             lines[i - 1] = ActRowOf(c);
             WriteAll(p, ActJoinAll(lines));
             s_actT0 = 0;
@@ -2183,6 +2212,7 @@ static int ExpActSweepStaleImpl(int minAge)
         int ok = (d >= 100 && hf0 >= 0 && hf1 >= 0 && hf1 < hf0) ? 1 : 0;
         ActSetInt(&c, 11, ok);
         ActSetInt(&c, 12, d);
+        ActPadRow(&c);   // 自愈只结既有结论列，响应列已有值不覆盖、不截断
         lines[i] = ActRowOf(c);
         ++fixed;
     }
@@ -2291,6 +2321,7 @@ static void ExpActFinalizeImpl(void)
         ActSetInt(&c, 16, fz1);
         ActSetInt(&c, 17, hfB);
         ActSetInt(&c, 18, hfA);
+        ActPadRow(&c);   // 回填只更新既有资源列；响应列已有值不覆盖、不截断
         lines[i] = ActRowOf(c);
         dirty = true;
     }
@@ -2318,6 +2349,22 @@ static void ExpActionRowParse(const std::vector<std::string>& c, NmActionRow* ou
     if (c.size() >= 19) { out->hf0 = atoi(c[17].c_str()); out->hf1 = atoi(c[18].c_str()); }
     out->scen[0] = 0;
     if (c.size() >= 15) strncpy_s(out->scen, sizeof(out->scen), c[14].c_str(), _TRUNCATE);
+    // 响应测量列：老行/缺列一律落哨兵，不反推任何测量值。
+    out->respInput = out->respFg = out->respShow = out->respDone = -1;
+    out->respProbeMs = -1;
+    out->respDropped = 0;
+    strncpy_s(out->respLevel, sizeof(out->respLevel), "none", _TRUNCATE);
+    out->respStatus[0] = 0;
+    strncpy_s(out->respSource, sizeof(out->respSource), "-", _TRUNCATE);
+    if (c.size() > 19) out->respInput = _atoi64(c[19].c_str());
+    if (c.size() > 20) out->respFg = _atoi64(c[20].c_str());
+    if (c.size() > 21) out->respShow = _atoi64(c[21].c_str());
+    if (c.size() > 22) out->respDone = _atoi64(c[22].c_str());
+    if (c.size() > 23) strncpy_s(out->respLevel, sizeof(out->respLevel), c[23].c_str(), _TRUNCATE);
+    if (c.size() > 24) out->respProbeMs = atoi(c[24].c_str());
+    if (c.size() > 25) strncpy_s(out->respStatus, sizeof(out->respStatus), c[25].c_str(), _TRUNCATE);
+    if (c.size() > 26) out->respDropped = (unsigned long long)_atoi64(c[26].c_str());
+    if (c.size() > 27) strncpy_s(out->respSource, sizeof(out->respSource), c[27].c_str(), _TRUNCATE);
 }
 
 static int ExpRecentActionsImpl(NmActionRow* out, int cap)

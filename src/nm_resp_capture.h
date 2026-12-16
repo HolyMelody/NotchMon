@@ -170,6 +170,58 @@ Trial MakeActionTrial(const RunMeta& meta, const std::vector<ObserverEvent>& eve
 Trial MakeBaselineTrial(const RunMeta& meta, const MatchInputs& m, bool matched,
                         int cpu_win_avg, const std::string& pair_id);
 
+// ---- 测量层缺口补齐（集成期，设计步骤 3/5） ----
+
+// D3 首帧通道接口：观察器读不到面板像素，首帧必须由独立桌面采集/帧 trace 通道给出。
+// 通道不可用或结果未知时 State=Unavailable，本层保持未知，不回填 t_done、不记 D3。
+struct D3Frame {
+    enum class State : int { Unavailable = 0, Acquired = 1 };
+    State state = State::Unavailable;
+    std::int64_t done_ticks = -1;  // 与观察器同源同频的 QPC ticks；未知为 -1
+    std::string detail;            // 通道名/不可用原因，供取证
+};
+// 不可用/未知/非法 tick 一律返回 -1，绝不伪造完成时刻。
+std::int64_t ResolveD3Ticks(const D3Frame& frame);
+
+// 带 D3 通道的 action trial：内部先 ResolveD3Ticks，再走 MakeActionTrial。
+// D3 不可用时等价于无外部完成信号：done_level<=D2、t_done=-1、status=incomplete。
+Trial MakeActionTrialWithD3(const RunMeta& meta, const std::vector<ObserverEvent>& events,
+                            std::size_t down_idx, const MatchInputs& m,
+                            const D3Frame& frame, const std::string& pair_id);
+
+// QPC <-> Unix 桥接。锚点必须由调用方在同一时刻成对采样（同一次函数调用里取
+// QueryPerformanceCounter 与 unix 秒）。换算只做「相对锚点的 QPC 增量 / 频率」再叠加
+// 锚点 unix 秒，绝不把不同源的 QPC 与 unix 原值相减。锚点无效/频率<=0/目标早于锚点
+// 一律返回 false（未知），调用方不得据此造值。
+struct QpcUnixBridge {
+    std::int64_t qpc_frequency = 0;
+    std::int64_t anchor_qpc = -1;
+    std::int64_t anchor_unix = -1;
+    bool valid = false;
+};
+QpcUnixBridge MakeQpcUnixBridge(std::int64_t qpc_frequency, std::int64_t anchor_qpc,
+                                std::int64_t anchor_unix);
+bool QpcToUnixSeconds(const QpcUnixBridge& bridge, std::int64_t qpc_ticks,
+                      std::int64_t* out_unix, std::int64_t* out_rem_ns);
+bool UnixToQpcTicks(const QpcUnixBridge& bridge, std::int64_t unix_sec,
+                    std::int64_t* out_qpc);
+
+// 自动基线窗候选：在 samples.csv 中寻找与任何动作窗 [t0-60, t0+75] 不重叠的
+// 等长区间（默认 75 s），区间内场景一致、有效 CPU 档数 >= min_used；用 CompareMatched
+// 对照动作的 MatchInputs 判 matched/incomparable，并给出原因。
+struct BaselineCandidate {
+    std::int64_t t_start = -1, t_end = -1;
+    std::string scene;
+    int cpu_avg = -1;
+    int cpu_used = 0;
+    bool matched = false;
+    std::string reason;  // matched / incomparable-* / insufficient-samples
+};
+std::vector<BaselineCandidate> FindBaselineCandidates(
+    const std::vector<SampleRow>& samples, const std::vector<ActionRow>& actions,
+    const MatchInputs& action_inputs, std::int64_t window_sec = kActionWindowSec,
+    int min_used = 2);
+
 }  // namespace respcap
 
 #endif  // NM_RESP_CAPTURE_H

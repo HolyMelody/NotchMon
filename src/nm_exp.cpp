@@ -1619,6 +1619,103 @@ static void (*s_expExportTestHook)(int stage) = NULL;
 #define NM_EXP_EXPORT_TEST_STAGE(stage) ((void)0)
 #endif
 
+// ---- 步骤 5：响应测量配对结果（data\resp_pairs.csv）只读判定 ----
+// 每行一对动作/基线试验的配对元数据；ExpExport 仅对通过全部硬门槛且与
+// actions.csv 尾部逐字段对得上的记录填 response_benefit，其余一律 null。
+struct RespPairRec
+{
+    std::string ver, trialId, pairTrialId, match, status, level, source;
+    long long tInput = -1, tDone = -1, qpcFrequency = 0;
+};
+
+static std::string RespCsvField(const char* s)
+{
+    std::string v = s ? s : "";
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i] == ',' || v[i] == '\r' || v[i] == '\n') v[i] = ';';
+    return v;
+}
+
+static std::string JsonEsc(const std::string& s)
+{
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        char c = s[i];
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if (c == '\r' || c == '\n') o += ' ';
+        else o += c;
+    }
+    return o;
+}
+
+static void LoadRespPairs(const std::string& text, std::vector<RespPairRec>* out)
+{
+    out->clear();
+    size_t pos = 0;
+    bool header = false;
+    while (pos < text.size())
+    {
+        size_t e = text.find('\n', pos);
+        if (e == std::string::npos) e = text.size();
+        std::string line = text.substr(pos, e - pos);
+        if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        pos = (e < text.size()) ? e + 1 : text.size();
+        if (line.empty()) continue;
+        if (!header)
+        {
+            header = true;   // 表头行跳过（已校验/空表容忍）
+            continue;
+        }
+        std::vector<std::string> c;
+        SplitCSV(line, &c);
+        if (c.size() < 10) continue;
+        RespPairRec r;
+        r.ver = c[0]; r.trialId = c[1]; r.pairTrialId = c[2];
+        r.match = c[3]; r.status = c[4]; r.level = c[5];
+        r.tInput = _atoi64(c[6].c_str());
+        r.tDone = _atoi64(c[7].c_str());
+        r.qpcFrequency = _atoi64(c[8].c_str());
+        r.source = c[9];
+        out->push_back(r);
+    }
+}
+
+static bool RespPairPass(const RespPairRec& r)
+{
+    return r.match == "matched" && r.status == "ok" && r.level == "D3" &&
+           !r.pairTrialId.empty() && !r.trialId.empty() && !r.source.empty() &&
+           r.source != "-" && r.tInput >= 0 && r.tDone > r.tInput &&
+           r.qpcFrequency > 0;
+}
+
+// 与动作账尾部严格对齐：同一 ver、同 source、同 status/level/input/done。
+static bool ActionRowMatchesPair(const std::string& actionsCsv, const RespPairRec& r)
+{
+    size_t pos = 0;
+    bool header = false;
+    while (pos < actionsCsv.size())
+    {
+        size_t e = actionsCsv.find('\n', pos);
+        if (e == std::string::npos) e = actionsCsv.size();
+        std::string line = actionsCsv.substr(pos, e - pos);
+        if (!line.empty() && line[line.size() - 1] == '\r') line.erase(line.size() - 1);
+        pos = (e < actionsCsv.size()) ? e + 1 : actionsCsv.size();
+        if (line.empty()) continue;
+        if (!header) { header = true; continue; }
+        std::vector<std::string> c;
+        SplitCSV(line, &c);
+        if (c.size() < ACT_COLS) continue;
+        if (c[3] != r.ver) continue;
+        if (c[27] != r.source) continue;
+        if (c[25] != r.status || c[23] != r.level) continue;
+        if (_atoi64(c[19].c_str()) != r.tInput) continue;
+        if (_atoi64(c[22].c_str()) != r.tDone) continue;
+        return true;
+    }
+    return false;
+}
+
 int ExpExport(wchar_t* outDir, int cap)
 {
     if (outDir && cap > 0) outDir[0] = 0;
@@ -1677,6 +1774,17 @@ int ExpExport(wchar_t* outDir, int cap)
     }
     else if (actionsCsv.empty()) actionsCsv = std::string(ACT_HEADER) + "\r\n";
     if (!ActionCsvSchemaOk(actionsCsv)) return -1;
+    // 配对结果存证：缺失=未测量（全部 null）；存在但读失败按 IO 失败返回 0。
+    std::string pairsCsv;
+    {
+        wchar_t ppath[520]; P(ppath, 520, L"data\\resp_pairs.csv");
+        if (!ReadAll(ppath, &pairsCsv))
+        {
+            if (Exists(ppath)) return 0;
+        }
+    }
+    std::vector<RespPairRec> respPairs;
+    LoadRespPairs(pairsCsv, &respPairs);
     char stamp[24];
     FmtTime(Now(), "%Y%m%d-%H%M%S", stamp, (int)sizeof(stamp));
     wchar_t dir[520], sw[32], suffix[16];
@@ -1741,9 +1849,10 @@ int ExpExport(wchar_t* outDir, int cap)
         std::string md = "# NotchMon 策略实验报告\r\n\r\n";
         md += std::string("导出时间：") + head + "（本机时区）\r\n\r\n";
         md += "## 口径（先看这段，再看数）\r\n\r\n";
-        md += "- 这里仅做**资源读数对照**：应用前后各 30 分钟。未测量前台响应，也没有动作对照，策略收益未知，不据此推荐或学习。\r\n";
-        md += "- 窗口未满 30 分钟 → 记「观察中」；窗口满后每窗至少 90 档且 CPU 有效档不少于三分之二，才参与结论。\r\n";
-        md += "- 满窗后采样不足 → 记「数据不足」；两窗 CPU 均值差超过 25% → 记「不可比」，不提供收益差值。\r\n";
+        md += "- 资源读数仍只做**等长观测对照**（应用前后各 30 分钟）；资源读数差不等于前台响应收益。\r\n";
+        md += "- 前台响应只按 Response A2 外部观察器口径记录：`mouse_down` / `foreground` / `object_show` 是回调交付时刻（QPC ticks），D1 焦点切换、D2 窗口显示只是代理量，不等于首帧可见；WM_NULL 探针往返单列代理量，不并入完成延迟。\r\n";
+        md += "- 仅当动作试验与无动作基线**配对通过**（场景与负载匹配，且独立 D3 首帧/任务级完成通道给出 `t_done`）并与动作账尾部响应列逐字段对齐时，`bundle.json` 对应策略的 `response_benefit` 才给出实测判定；未测量、观察中、不可比、数据不足时一律保持 `null`，`recommended` 恒为 `false`。\r\n";
+        md += "- 窗口未满 30 分钟 → 记「观察中」；窗口满后每窗至少 90 档且 CPU 有效档不少于三分之二，才参与结论；两窗 CPU 均值差超过 25% → 记「不可比」，不提供收益差值。\r\n";
         md += "- 一次只动一组数；候选来自体检或外部导入，**导入不会自动应用**。\r\n\r\n";
 
         char tmp[256];
@@ -1902,7 +2011,43 @@ int ExpExport(wchar_t* outDir, int cap)
                  ps[i].classify == 5 ? "数据不足" : "仅资源对照");
             item += "\"state\":\"";
             item += state;
-            item += "\",\"evaluation_scope\":\"resource_observation\",\"response_benefit\":null,\"recommended\":false,";
+            // 配对通过才给出 response_benefit；否则保持 null。recommended 恒为 false。
+            const RespPairRec* pass = NULL;
+            for (size_t r = 0; r < respPairs.size(); ++r)
+            {
+                const RespPairRec& pr = respPairs[r];
+                if (pr.ver != ps[i].ver) continue;
+                if (!RespPairPass(pr)) continue;
+                if (!ActionRowMatchesPair(actionsCsv, pr)) continue;
+                pass = &pr;   // 取最新一条满足条件的配对
+            }
+            if (pass)
+            {
+                char lat[64];
+                const double ms = (double)(pass->tDone - pass->tInput) * 1000.0 /
+                                  (double)pass->qpcFrequency;
+                _snprintf_s(lat, sizeof(lat), _TRUNCATE, "%.3f", ms);
+                item += "\",\"evaluation_scope\":\"resource_observation+response_measurement\",\"response_benefit\":{";
+                item += "\"verdict\":\"paired_ok\",\"trial_id\":\"";
+                item += JsonEsc(pass->trialId);
+                item += "\",\"baseline_trial_id\":\"";
+                item += JsonEsc(pass->pairTrialId);
+                item += "\",\"match\":\"matched\",\"done_level\":\"D3\",\"t_input\":";
+                _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", pass->tInput); item += b;
+                item += ",\"t_done\":";
+                _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", pass->tDone); item += b;
+                item += ",\"qpc_frequency\":";
+                _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", pass->qpcFrequency); item += b;
+                item += ",\"action_response_ms\":";
+                item += lat;
+                item += ",\"source\":\"";
+                item += JsonEsc(pass->source);
+                item += "\"},\"recommended\":false,";
+            }
+            else
+            {
+                item += "\",\"evaluation_scope\":\"resource_observation\",\"response_benefit\":null,\"recommended\":false,";
+            }
             if (ps[i].hasBase && ps[i].classify != 3)
                 _snprintf_s(b, sizeof(b), _TRUNCATE,
                         "\"gain\":{\"avail_gain_mb\":%d,\"standby_cut_mb\":%d,\"hf_delta_pct\":%s},"
@@ -2439,4 +2584,74 @@ int ExpActSweepStale(int minAgeSec)
     CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
     int r = ExpActSweepStaleImpl(minAgeSec);
     LeaveCriticalSection(cs); return r;
+}
+
+// 步骤 5：写入 actions.csv 最后一行的尾部响应列（9 列）。前 19 列不动；老行先补哨兵。
+int ExpActSetResponse(long long inputTicks, long long fgTicks, long long showTicks,
+                      long long doneTicks, const char* level, int probeMs,
+                      const char* status, unsigned long long dropped, const char* source)
+{
+    if (!s_ready) return 0;
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    wchar_t p[520]; P(p, 520, L"data\\actions.csv");
+    std::string text;
+    if (!ReadAll(p, &text)) { LeaveCriticalSection(cs); return 0; }
+    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    if (lines.size() < 2) { LeaveCriticalSection(cs); return 0; }
+    std::vector<std::string> c; SplitCSV(lines.back(), &c);
+    if (c.size() < 14 || _atoi64(c[0].c_str()) <= 0) { LeaveCriticalSection(cs); return 0; }
+    ActPadRow(&c);
+    char b[64];
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", inputTicks); c[19] = b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", fgTicks); c[20] = b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", showTicks); c[21] = b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", doneTicks); c[22] = b;
+    c[23] = (level && level[0]) ? RespCsvField(level) : "none";
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%d", probeMs); c[24] = b;
+    c[25] = (status && status[0]) ? RespCsvField(status) : "";
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%llu", dropped); c[26] = b;
+    c[27] = (source && source[0]) ? RespCsvField(source) : "-";
+    lines.back() = ActRowOf(c);
+    bool ok = WriteAll(p, ActJoinAll(lines));
+    LeaveCriticalSection(cs);
+    return ok ? 1 : 0;
+}
+
+// 步骤 5：配对结果存证 data\resp_pairs.csv（追加）。
+// 列：ver,trial_id,pair_trial_id,match,status,level,t_input,t_done,qpc_frequency,source
+int ExpRespRecordPair(const char* ver, const char* trialId, const char* pairTrialId,
+                      const char* match, const char* status, const char* level,
+                      long long tInput, long long tDone, long long qpcFrequency,
+                      const char* source)
+{
+    if (!s_ready) return 0;
+    CRITICAL_SECTION* cs = ActCs(); EnterCriticalSection(cs);
+    wchar_t p[520]; P(p, 520, L"data\\resp_pairs.csv");
+    std::string text;
+    static const char* kPairHeader =
+        "ver,trial_id,pair_trial_id,match,status,level,t_input,t_done,qpc_frequency,source";
+    if (!ReadAll(p, &text) || text.empty())
+        text = std::string(kPairHeader) + "\r\n";
+    char b[64];
+    std::string row;
+    row += RespCsvField(ver);
+    row += ","; row += RespCsvField(trialId);
+    row += ","; row += RespCsvField(pairTrialId);
+    row += ","; row += RespCsvField(match);
+    row += ","; row += RespCsvField(status);
+    row += ","; row += RespCsvField(level);
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", tInput); row += ","; row += b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", tDone); row += ","; row += b;
+    _snprintf_s(b, sizeof(b), _TRUNCATE, "%lld", qpcFrequency); row += ","; row += b;
+    row += ","; row += RespCsvField(source);
+    row += "\r\n";
+    if (text.size() >= 512 * 1024)
+    {
+        // 上限轮转：只保留表头，避免无界增长（与动作账 260 行口径的保守近似）。
+        text = std::string(kPairHeader) + "\r\n";
+    }
+    text += row;
+    bool ok = WriteAll(p, text);
+    LeaveCriticalSection(cs);
+    return ok ? 1 : 0;
 }

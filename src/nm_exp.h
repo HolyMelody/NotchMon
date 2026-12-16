@@ -117,6 +117,18 @@ struct NmActionRow {
 };
 int  ExpActBegin(const char* kind, const char* ver, int availMB, int sbMB, int fzMB, const char* scen);
 int  ExpActEnd(int ok, int mb);
+// 步骤 5 响应接线：把配对层 Trial 的 9 个响应字段写入 actions.csv 最后一行尾部
+// （老行先补哨兵；不触碰前 19 列）。返回 1=写入，0=无行/失败。
+int  ExpActSetResponse(long long inputTicks, long long fgTicks, long long showTicks,
+                       long long doneTicks, const char* level, int probeMs,
+                       const char* status, unsigned long long dropped, const char* source);
+// 配对结果存证 data\resp_pairs.csv（一行一对动作/基线试验）。ExpExport 只对
+// 配对通过（matched + ok + D3 + 同源 QPC 频率有效）且与动作账尾部对得上的记录
+// 填 response_benefit；否则保持 null。返回 1=追加成功。
+int  ExpRespRecordPair(const char* ver, const char* trialId, const char* pairTrialId,
+                       const char* match, const char* status, const char* level,
+                       long long tInput, long long tDone, long long qpcFrequency,
+                       const char* source);
 // 撤掉最后一行的「开头已写、但这一轮压根没跑起来」的待回填行：
 // 计划任务没起来改走直跑时用它，不然账本里会留一条永远填不上的空行。
 int  ExpActAbort(void);

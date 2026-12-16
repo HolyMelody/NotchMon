@@ -251,6 +251,91 @@ bool CaseProductCsvReadonly() {
     return g_failures == 0;
 }
 
+// D3 首帧通道：可用才写 t_done/D3；不可用/未知保持未知，绝不伪造。
+bool CaseD3ChannelUnknown() {
+    std::printf("Case d3-channel: acquired vs unavailable/unknown\n");
+    const std::string csv =
+        std::string(kHeader) + "\n" +
+        "8100000,mouse_down,0x800,900,0,0,1,2\n"
+        "8101000,foreground,0x800,900,0,0,0,0\n"
+        "8102000,object_show,0x800,900,0,0,0,0\n";
+    RunMeta meta; meta.qpc_frequency = 1000000; meta.source_csv = "events.csv";
+    std::vector<ObserverEvent> ev; std::string err;
+    CHECK(ParseObserverCsv(csv, meta, ev, &err), err.c_str());
+    MatchInputs m; m.pid_key = "900"; m.power_mode = "ac"; m.temp_band = "warm";
+    m.scene = "office"; m.cpu_avg = 20;
+    D3Frame unavailable;
+    unavailable.detail = "no-frame-channel";
+    CHECK(ResolveD3Ticks(unavailable) == -1, "unavailable D3 -> -1");
+    Trial t = MakeActionTrialWithD3(meta, ev, 0, m, unavailable, "B0");
+    CHECK(t.t_done == -1, "D3 unavailable: t_done stays -1");
+    CHECK(t.done_level == "D2", "D3 unavailable: falls back to D2 proxy");
+    CHECK(t.status == "incomplete", "D3 unavailable: incomplete");
+    D3Frame bad;
+    bad.state = D3Frame::State::Acquired; bad.done_ticks = -1;
+    CHECK(ResolveD3Ticks(bad) == -1, "acquired with invalid ticks -> unknown");
+    D3Frame ok;
+    ok.state = D3Frame::State::Acquired; ok.done_ticks = 8103000;
+    Trial t2 = MakeActionTrialWithD3(meta, ev, 0, m, ok, "B0");
+    CHECK(t2.t_done == 8103000 && t2.done_level == "D3" && t2.status == "ok",
+          "D3 acquired: ok/D3 with t_done");
+    return g_failures == 0;
+}
+
+// QPC <-> Unix 桥接：只用同源锚点增量换算，缺失/倒退返回 false。
+bool CaseQpcUnixBridge() {
+    std::printf("Case qpc-unix-bridge: anchor-relative conversion, invalid -> unknown\n");
+    QpcUnixBridge b = MakeQpcUnixBridge(1000000, 5000000, 1700000000);
+    CHECK(b.valid, "valid bridge");
+    std::int64_t u = -1, ns = -1;
+    CHECK(QpcToUnixSeconds(b, 5000000, &u, &ns) && u == 1700000000 && ns == 0,
+          "anchor maps to unix anchor");
+    CHECK(QpcToUnixSeconds(b, 7500000, &u, &ns) && u == 1700000002 && ns == 500000000,
+          "delta 2.5s -> unix +2 + 500ms");
+    CHECK(!QpcToUnixSeconds(b, 4999999, &u, &ns), "before anchor -> false");
+    std::int64_t q = -1;
+    CHECK(UnixToQpcTicks(b, 1700000002, &q) && q == 7000000, "unix -> qpc anchor-relative");
+    CHECK(!UnixToQpcTicks(b, 1699999999, &q), "unix before anchor -> false");
+    QpcUnixBridge zero = MakeQpcUnixBridge(0, 5000000, 1700000000);
+    CHECK(!zero.valid && !QpcToUnixSeconds(zero, 6000000, &u, &ns),
+          "zero freq invalid");
+    QpcUnixBridge none = MakeQpcUnixBridge(1000000, -1, -1);
+    CHECK(!none.valid, "missing anchor invalid");
+    return g_failures == 0;
+}
+
+// 自动基线窗候选：避开动作窗、非重叠、场景/负载匹配判定与原因。
+bool CaseBaselineCandidates() {
+    std::printf("Case baseline-candidates: non-overlap windows + match verdicts\n");
+    std::vector<SampleRow> s;
+    // 1000..1074 无动作 office cpu 20；1200 动作禁区 [1140,1275]；1400..1474 office cpu 60
+    for (int t = 1000; t <= 1074; t += 10) {
+        SampleRow r; r.t = t; r.scen = "office"; r.cpu = 20; r.avail = 1000; s.push_back(r);
+    }
+    for (int t = 1400; t <= 1474; t += 10) {
+        SampleRow r; r.t = t; r.scen = "office"; r.cpu = 60; r.avail = 1000; s.push_back(r);
+    }
+    std::vector<ActionRow> acts(1);
+    acts[0].t0 = 1200; acts[0].t1 = 1275; acts[0].scen = "office";
+    MatchInputs m; m.pid_key = "900"; m.power_mode = "ac"; m.temp_band = "warm";
+    m.scene = "office"; m.cpu_avg = 20;
+    std::vector<BaselineCandidate> c = FindBaselineCandidates(s, acts, m, 75, 2);
+    CHECK(c.size() == 2, "two candidate windows");
+    if (c.size() == 2) {
+        CHECK(c[0].t_start == 1000 && c[0].t_end == 1075 && c[0].matched,
+              "first window matches action load/scene");
+        CHECK(c[0].reason == "matched" && c[0].cpu_avg == 20, "matched reason + cpu");
+        CHECK(c[1].t_start == 1400 && !c[1].matched, "second window load mismatch");
+        CHECK(c[1].reason == "incomparable-load", "incomparable-load reason");
+        CHECK(c[0].t_end <= c[1].t_start, "non-overlapping windows");
+    }
+    MatchInputs heavy = m; heavy.scene = "heavy";
+    std::vector<BaselineCandidate> c2 = FindBaselineCandidates(s, acts, heavy, 75, 2);
+    CHECK(!c2.empty() && !c2[0].matched && c2[0].reason == "incomparable-scene",
+          "scene mismatch reported");
+    return g_failures == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -258,13 +343,15 @@ int main() {
         CasePairedMatched,    CaseIncomparableLoad, CaseIncomparableScene,
         CaseMissingCompletion, CaseClockZeroFrequency, CaseClockRegression,
         CaseTargetLost,       CaseDroppedPassthrough, CaseProbeProxyOnly,
-        CaseProductCsvReadonly,
+        CaseProductCsvReadonly, CaseD3ChannelUnknown, CaseQpcUnixBridge,
+        CaseBaselineCandidates,
     };
     const char* names[] = {
         "paired-matched",   "incomparable-load", "incomparable-scene",
         "missing-completion", "clock-zero-freq", "clock-regression",
         "target-lost",      "dropped-passthrough", "probe-proxy-only",
-        "product-csv-readonly",
+        "product-csv-readonly", "d3-channel-unknown", "qpc-unix-bridge",
+        "baseline-candidates",
     };
     const int n = static_cast<int>(sizeof(cases) / sizeof(cases[0]));
     int passed = 0;

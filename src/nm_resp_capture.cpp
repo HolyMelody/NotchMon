@@ -212,7 +212,11 @@ bool ParseActionsCsv(const std::string& text, std::vector<ActionRow>& out,
         line = Trim(line);
         if (line.empty()) continue;
         if (!header) {
-            if (line != kActionsHeader) {
+            // 19 列遗留表头与 28 列响应尾部表头都接受（产品 5.10.23 + 步骤 4）。
+            const bool legacy19 = (line == kActionsHeader);
+            const bool new28 = line.compare(0, 3, "t0,") == 0 &&
+                               line.find("resp_source") != std::string::npos;
+            if (!legacy19 && !new28) {
                 if (err) *err = "actions header mismatch: " + line;
                 return false;
             }
@@ -384,6 +388,112 @@ Trial MakeBaselineTrial(const RunMeta& meta, const MatchInputs& m, bool matched,
     t.status = matched ? "incomplete" : "incomparable";
     t.source = meta.source_csv;
     return t;
+}
+
+std::int64_t ResolveD3Ticks(const D3Frame& frame) {
+    if (frame.state != D3Frame::State::Acquired) return -1;
+    if (frame.done_ticks < 0) return -1;
+    return frame.done_ticks;
+}
+
+Trial MakeActionTrialWithD3(const RunMeta& meta, const std::vector<ObserverEvent>& events,
+                            std::size_t down_idx, const MatchInputs& m,
+                            const D3Frame& frame, const std::string& pair_id) {
+    return MakeActionTrial(meta, events, down_idx, m, ResolveD3Ticks(frame), pair_id);
+}
+
+QpcUnixBridge MakeQpcUnixBridge(std::int64_t qpc_frequency, std::int64_t anchor_qpc,
+                                std::int64_t anchor_unix) {
+    QpcUnixBridge b;
+    b.qpc_frequency = qpc_frequency;
+    b.anchor_qpc = anchor_qpc;
+    b.anchor_unix = anchor_unix;
+    b.valid = qpc_frequency > 0 && anchor_qpc >= 0 && anchor_unix >= 0;
+    return b;
+}
+
+bool QpcToUnixSeconds(const QpcUnixBridge& bridge, std::int64_t qpc_ticks,
+                      std::int64_t* out_unix, std::int64_t* out_rem_ns) {
+    if (!bridge.valid || qpc_ticks < bridge.anchor_qpc) return false;
+    const std::int64_t delta = qpc_ticks - bridge.anchor_qpc;
+    const std::int64_t sec = delta / bridge.qpc_frequency;
+    const std::int64_t rem = delta % bridge.qpc_frequency;
+    if (out_unix) *out_unix = bridge.anchor_unix + sec;
+    if (out_rem_ns) *out_rem_ns = rem * 1000000000LL / bridge.qpc_frequency;
+    return true;
+}
+
+bool UnixToQpcTicks(const QpcUnixBridge& bridge, std::int64_t unix_sec,
+                    std::int64_t* out_qpc) {
+    if (!bridge.valid || unix_sec < bridge.anchor_unix) return false;
+    if (out_qpc)
+        *out_qpc = bridge.anchor_qpc +
+                   (unix_sec - bridge.anchor_unix) * bridge.qpc_frequency;
+    return true;
+}
+
+std::vector<BaselineCandidate> FindBaselineCandidates(
+    const std::vector<SampleRow>& samples, const std::vector<ActionRow>& actions,
+    const MatchInputs& action_inputs, std::int64_t window_sec, int min_used) {
+    std::vector<BaselineCandidate> out;
+    if (samples.empty() || window_sec <= 0) return out;
+    // 动作禁区：[t0-60, t0+75] 与动作回填/统计窗同口径；无动作行时不设禁区。
+    std::vector<std::pair<std::int64_t, std::int64_t>> blocked;
+    for (const ActionRow& a : actions) {
+        if (a.t0 < 0) continue;
+        blocked.push_back(std::make_pair(a.t0 - 60, a.t0 + 75));
+    }
+    std::int64_t cursor = samples.front().t;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        const std::int64_t t0 = samples[i].t;
+        if (t0 < cursor) continue;
+        const std::int64_t t1 = t0 + window_sec;
+        bool overlaps = false;
+        for (const auto& b : blocked) {
+            if (t0 <= b.second && t1 >= b.first) { overlaps = true; break; }
+        }
+        if (overlaps) continue;
+        int used = 0;
+        const int avg = AvgCpu(samples, t0, t1, &used);
+        if (used == 0 && avg < 0) {
+            // 区间内没有任何有效 CPU 样本：不产出候选，不把空白当基线。
+            continue;
+        }
+        cursor = t1;  // 已接受的候选区间互不重叠
+        // 场景：区间内有效场景须一致（取首个非空 scen 作为区间场景）。
+        std::string scen;
+        bool scene_conflict = false;
+        for (const SampleRow& r : samples) {
+            if (r.t < t0 || r.t > t1) continue;
+            if (r.scen.empty()) continue;
+            if (scen.empty()) scen = r.scen;
+            else if (r.scen != scen) { scene_conflict = true; break; }
+        }
+        if (scen.empty()) scen = "unknown";
+        BaselineCandidate c;
+        c.t_start = t0;
+        c.t_end = t1;
+        c.scene = scen;
+        c.cpu_avg = avg;
+        c.cpu_used = used;
+        if (used < min_used || avg < 0) {
+            c.matched = false;
+            c.reason = "insufficient-samples";
+        } else if (scene_conflict) {
+            c.matched = false;
+            c.reason = "incomparable-scene";
+        } else {
+            MatchInputs cand = action_inputs;
+            cand.scene = scen;
+            cand.cpu_avg = avg;
+            c.matched = CompareMatched(action_inputs, cand);
+            if (c.matched) c.reason = "matched";
+            else if (action_inputs.scene != cand.scene) c.reason = "incomparable-scene";
+            else c.reason = "incomparable-load";
+        }
+        out.push_back(c);
+    }
+    return out;
 }
 
 }  // namespace respcap

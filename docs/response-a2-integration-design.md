@@ -366,6 +366,15 @@ qpc_callback_delivery_ticks,event,hwnd,pid,object_id,child_id,x,y
 6. **fixture CLI**：5.1 增补 `--fixture-overflow` / `--fixture-flood` / `--fixture-flood-stop-ms` / `--fixture-fault` 一行（仅测试、不注入输入、退出码 2/4/6）。
 7. **clock_error 归属**：6.1 注明 `clock_error` 为配对层状态；观察器不检查 QPC 频率为 0，也没有对应退出码。
 
+## 8. 集成实现记录（2026-12-16）
+
+- **Trial ↔ 28 列 resp_* 接线**：`src/nm_resp_bridge.h` 提供 `TrialToActionTail` / `ActionTailToTrial` / `AttachTrialToLastAction` / `RecordPair`。默认哨兵与 `ActPadRow` 一致（`-1,-1,-1,-1,none,-1,,0,-`）。`ExpActSetResponse` 只改 `actions.csv` 最后一行尾部 9 列，前 19 列不动。
+- **配对存证**：`data\resp_pairs.csv`（表头 `ver,trial_id,pair_trial_id,match,status,level,t_input,t_done,qpc_frequency,source`），由 `ExpRespRecordPair` 追加，512 KiB 上限轮转只留表头。
+- **导出判定**：`ExpExport` 仅当 `resp_pairs.csv` 存在某条记录 `match=matched && status=ok && level=D3 && t_input>=0 && t_done>t_input && qpc_frequency>0 && pair_trial_id` 非空，且 `actions.csv` 存在同 `ver`、同 `resp_source`、同 `input/done/level/status` 的 28 列行时，填 `response_benefit={"verdict":"paired_ok",...,"action_response_ms":(t_done-t_input)*1000/qpc_frequency,"source":...}` 并将 `evaluation_scope` 记为 `resource_observation+response_measurement`；否则 `response_benefit=null`、`evaluation_scope=resource_observation`。`recommended` 恒为 `false`。配对文件缺失=未测量（全部 null），存在但读失败按导出 IO 失败返回 0。
+- **自动基线窗**：`FindBaselineCandidates` 以样本时刻为起点取 `[t0, t0+75]`，跳过与任意动作禁区 `[action.t0-60, action.t0+75]` 重叠的区间，区间互不重叠；场景一致、有效 CPU 档 ≥2 的区间按 `CompareMatched` 给 `matched` / `incomparable-load` / `incomparable-scene` / `insufficient-samples`。
+- **QPC ↔ Unix 桥接**：`QpcUnixBridge` 锚点成对采样；`QpcToUnixSeconds` / `UnixToQpcTicks` 只做相对锚点的 QPC 增量除以频率（或 unix 秒差乘频率），目标早于锚点或频率≤0 返回 false（未知）。
+- **D3 首帧通道**：`D3Frame{state, done_ticks, detail}` + `ResolveD3Ticks`（仅 `Acquired && ticks>=0` 有效）+ `MakeActionTrialWithD3`。通道不可用/非法 tick 一律按未知处理：`done_level` 不升 D3、`t_done=-1`、`status=incomplete`。
+
 ## 附录 A. 已核对源码符号一览
 
 | 文件 | 行号 | 符号 / 字段 | 说明 |

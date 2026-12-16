@@ -141,7 +141,14 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 - 证据：`preserved/ui-accept-20261216/receipt.json` + `pill-dpi-crop.png`、`pill-dpi-crop-t2.png`、`pill-dpi-crop-t3.png`（只裁任务栏区，不保留全屏）；脚本 `capture-dpi.ps1`、`final-check.ps1`、`sendinput-test.ps1`、`interact-dpi.ps1`、`monitor-pill.ps1`、`crop-pill.ps1`、`make-receipt.py`、`scan-log.py`。此前的 DPI-unaware 白色截图与旧探针脚本已删。
 - 备注：部署的 5.10.22 无对应仓库提交，源码口径按 5.10.23；18:28 的 `/status` 快照（CPU 80%、条上均值 81%、内存 90%、可用 1545M、45℃）与胶丸屏显（75–78%、84%、2.5–2.6G）属不同采样时刻/字段，未作判定。
 
+### 18:43 真实点击（用户手点）结果
+
+- 通过接管请求请用户亲手在胶丸文字区点了一次（实际记录到两下）：`ui.log` 新增 `taskbar: down at 266,16`、`taskbar: down at 233,6`（客户区坐标，均在文字区，< 378−72 按钮区起点 306）与 `slow msg 0x000F 360 ms（NotchMonUiProto）`。
+- 窗口状态：`NotchMonUiProto` hwnd `0xB40270` 由 hidden 变为 visible=True，但 `IsIconic=True`、`GetWindowPlacement.showCmd=2`（SW_SHOWMINIMIZED），正常位置 88,37–1488,897（虚拟坐标，= 物理 132,55–2232,1345）；任务栏多出一个面板按钮（第 5 个任务栏按钮，见 `after-user-click-taskbar.png`）。前台窗口仍是豆包（`Chrome_WidgetWin_1` 0x5B002E2），面板没有恢复到前台。
+- 结论：**点击投递与处理通过**——WM_LBUTTONDOWN 日志命中，WM_LBUTTONUP→Pan2Open→NmPanelOpen 执行，管理面板窗口被显示出来；但 5.10.22 实测是“最小化出现”。5.10.23 源码 `NmPanelOpen` 已有 `ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW)` 分支，推断 5.10.22 缺这一保护（5.10.22 源码不在仓库）。
+- 仍未实测：右端“优化”药丸→DoOptimize、右键→ShowTrayMenu。证据：`preserved/ui-accept-20261216/receipt.json`（`interaction.user_click_test`）与 `after-user-click-taskbar.png`（全屏只裁任务栏 70 px，全屏截图已删）。
+
 ### 仍开放（更新）
 
-真实卡顿根因与策略收益；策略长期自适应与副作用控制；胶丸点击处理在提权发送方下的实测（当前受 UIPI 阻断，NOT RUN）。
+真实卡顿根因与策略收益；策略长期自适应与副作用控制；胶丸右端“优化”按钮与右键菜单的实测未做（属副作用/菜单路径）；5.10.22 点击后面板以最小化出现的现象是否已在 5.10.23 修复待用 5.10.23 构建验证。
 

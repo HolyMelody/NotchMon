@@ -1,0 +1,55 @@
+# NotchMon 项目交接档案
+
+更新：2026-12-16（北京时间）。唯一项目资料目录：`E:/My_New/NotchMon/`。本文是历史摘要；源码、dirty 文件、构建证据和论文以文末路径索引为准。
+
+## 愿景与产品边界
+
+NotchMon 是一套基于控制论的动态优化系统（程序设定动态），目标是让用户这台老 Windows 笔记本恢复流畅，体感“如沐春风、枯木逢春”。持续感知硬件/系统状态、运行程序、前台活动和系统压力，识别运行场景，选择并调整策略，再依据长期效果逐渐适应。软件是实现控制效果的程序；不以展示指标或盲目增加资源占用为目标。最终收益必须由可重复的前台响应和副作用证据支持。愿景来源：thread `01a27442-b04a-7023-8384-1ea0b376d521`，turn `01a27538-7955-7bc2-b730-a78437e29657`；当前保留愿景/交接对话 `01a27c88-ba4a-7f81-b78b-18d5e2cf6db9`。
+
+本档案只涵盖 NotchMon（Windows）。Light/Pro、Music Original/Studio、Skill/desktop-tree 均是独立范围，不混入。历史调度与重复催办压缩；14 条旧 NotchMon 对话已删除，来源 ID 见“对话处置”。
+
+## 仓库、分支与副本
+
+- 主源码：`D:/Wu/NotchMon`，master HEAD `d6eb2a1344b1f54013d2936734852effcbf1be54`。最近只读状态为 26 个 tracked 修改、22 个 untracked 文件；必须视为用户工作保留，不能重置或覆盖。
+- 四个独有分支仍在原 worktree：`codex/a3-ledger-write-reliability` `23df62324ba6427849631cf98578f1a052108b35`（含未跟踪 fixture）；`codex/a4-control-audit` `04021970bf4298fb08ae28fee4955df270fd8b65`；`codex/cpu-a1-evidence` `400880208a0fcad3e6a940f9625ff02c3b2ad97e`（有 ignored CSV）；`codex/response-a2` `f25edc97a4aa434dd4f5ad7ccf1e41cab5452df1`。worktree 原路径 `C:/Users/xyh/.codex/worktrees/{5901,d1ff,d7ea,e9ec}/NotchMon`。不代表这些分支已合并、发布或部署。
+- 本地保留副本目录：`E:/My_New/NotchMon/preserved/source-main/repository/`、`preserved/worktrees/{a3-ledger-write-reliability,a4-control-audit,cpu-a1-evidence,response-a2}/`。文件夹存在，但截至本更新，尚无与四个原 worktree 及主树逐文件 SHA 对照回执；因此保留原始源树和 worktree，不删除。
+- Gitee 和 GitHub `master` 有分歧：实时 `ls-remote` 分别为 `cff786d69360ed3d809b1ce047b57740e1b80653`、`2eaa92694e9ffed0bff86276a27a64df60ced9f4`。禁止将任一远端跟踪 ref 当成本地实时状态，也不覆盖 master。
+- 归档独立分支 `archive/2026-12-16` 仅提交本文，commit `1e72000258f1d47b3ed3281fa9c790bd39dfe22e`；Gitee 与 GitHub 均已推送并通过 `ls-remote` 核实相同 SHA。独立归档仓库位于 `E:/My_New/NotchMon/archive-repo/`。
+
+## 关键问题与有效/失败尝试
+
+- 真实卡顿尚无因果归因。CPU、硬缺页、可用内存的单次读数不能独立证明原因；清空 standby list 或裁剪工作集不能宣称普遍有效。控制收益未知时应显示未知，不能以 0 冒充测得收益。早期一次约 1,952 MB 可用内存时点击任务栏 CPU 区打开面板，只是窄交互证据；主动内存操作当时暂停。
+- 历史可靠性问题包括：多个 UI 面板可能重复/显示陈旧传感器值；未知状态误报；首帧响应；线程退出和实验数据归属；导出 flush 失败可能造成曲线/摘要/CSV 不一致；ExpList 并发 cache miss 与 epoch 竞争可令较早调用丢失候选样本。静态审查提出 A3 稳定 candidate 修复方向，但相关确定性交错测试曾仅被设计，未执行。历史来源与实现记录应查主仓库 `ENGINEERING.md` 第 5、6.5、7 节及各 worktree。
+- 候选 build：编译器 `E:/app/MinGW/bin/g++.exe`，GCC 11.2.0（历史 manifest 记录），SHA-256 `F63137F0E70FC32B762E5F47822F4090C924E6DD53A06ED383B505488D2E09D9`。失败重建 `candidate-20261216-w03-rebuild` 在 `nm_status.h:152` 因 `nm_sens_temp()` unused warning 触发零警告门禁，后续对象/链接未执行、`artifacts=[]`；manifest SHA `C7E5F2508D73D0B5D358237F5B7BB2A750C4EED0BA9F4E3F1C88E6B6E3D3F8CB`，stderr SHA `BD172ED536D1959AFE5A9CB1D3FBF9229D7988859E876976400BC4A3859CC45A`。
+- 隔离交付副本加 `[[maybe_unused]]` 后的 `candidate-20261216-w03-warnfix` manifest 报 success；记录的编译/链接命令 exit 0。UI SHA `5A52161C7F866DC8C0F0D52C958CB23AF8747432D3C5EE3103DB8BCA6FEC7CFA`；CLI SHA `8FADA3107BDCAE717D864109037AB48A9A14E95F2267E449ECB86484A118DB2B`。历史来源给出 manifest SHA `1D4A885F169C5F1EEBD8E49F307A867E6B1277A12E4B96FFA8018A9076030EA2`，但原始文件 hash 当时未独立读取。
+- 候选 PID 35144 的 `nm status --json` exit 0、snapshot fresh、`ui_running=true`；Win32 窗口枚举两次均为 0 HWND、无截图。用户将“能启动”作为进程启动验收口径；UI 可见性、交互和性能收益未确认。第二候选 PID 35776 同样未见 HWND，停止回执未核实。正式 PID 17784 当时未操作。
+- 旧工具/构建状态都是历史证据，不代表当前安装态。source gate 曾报告 5 PASS/3 LIMIT、exit 0，但对应原始目录未在本轮复验。
+
+## 可复用产物、研究材料与验收边界
+
+- 完整候选交付及失败/成功构建证据保存于 `E:/My_New/NotchMon/preserved/delivery/`。独立只读核对确认原 `D:/Wu/NotchMon-delivery-20261216` 与匹配的 3 个 `D:/Wu/NotchMon-delivery-evidence-20261216*` 目录，共 250 文件、6,767,837 bytes，与 preserved/delivery 逐文件大小及 SHA 完全一致（缺失/额外/差异均 0）。清单 SHA-256 `1A6C7BE8710721D986C0B8D50E42BFF3542F57F94BCB32BD6417B38BFFDA200D`。
+- 论文/技术依据及审计：`D:/Wu/NotchMon/docs/纲领.md`、`docs/产品审计处置表.md`、`ARCHITECTURE.md`、`ENGINEERING.md`；证据边界材料包括 Windows 工作集/内存与 I/O 信号、ETW/WPR/WPA 和性能测量。相应主树副本在 `preserved/source-main/repository/`，但未逐文件 hash 完整性复核。
+- 未发现 Rust/Cargo 的结论仅覆盖已检查的仓库库存；没有已确认的 `Cargo.lock`、`target/` 或 Rust 编译证据，不外推到未检查路径。
+
+## 接手时尚未解决
+
+真实卡顿根因与策略收益；策略长期自适应和副作用控制；真实桌面完整 UI 可见/交互验收；A3 导出/并发回归；完整源树和四 worktree 副本核对；项目专属 TEMP 内容清点、逐项哈希归并和清理；未确认独有提交是否已完整打包到归档目录。无新指令前保持只归档，不开发、不构建、不测试、不操作 GUI。
+
+## 对话处置
+
+保留愿景/当前交接对话：`01a27c88-ba4a-7f81-b78b-18d5e2cf6db9`。下列 14 个来源已有 `delete_thread` 成功回执（其中前 11 条为上一轮转交回执；本轮工具实测新增 3 条含构建证据与辅助来源），未把 not-found 计为删除：
+
+`01a27ac5-3b9d-7430-bb70-f71bc35614e1`、`01a27a1d-7a50-7830-8d84-e55f0847ce3a`、`01a2753b-ea1d-7c22-86db-c7cd204e92dc`、`01a2795e-3c54-73f1-8152-03993bae3752`、`01a27912-c786-73d1-bd14-45244564ac06`、`01a27912-bb74-7cd3-ac0a-06eab74416db`、`01a27912-c057-7a41-8c26-51c0a67631da`、`01a27912-c168-7990-9ffd-b6f7a97929e6`、`01a27380-d6f0-7aa0-8e7f-f6bb65f145b6`、`01a272f8-573a-72c3-98dd-106880c6bf8f`、`01a27442-b04a-7023-8384-1ea0b376d521`、`01a27b42-110b-7391-bdb4-667e3d98fc83`、`01a27963-e408-7e40-9892-668fbcf6b761`、`01a27cc8-598c-7df3-9832-a1f44c2d8de7`。Global 来源 `01a27c9e-dba6-77e0-a508-7bf9ab76fc08` 未能成功读取，未确认归属/删除，不计入以上数量。
+
+## 清理回执
+
+- 已删除 `E:/My_New/NotchMon-archive/NotchMon-conversation-archive.md`（386 bytes，SHA-256 `9b83fbc0029b7e40177f95ac814a59ffd8a1d6396da7623bed5ba5a2a3624a78`），先复制到 `preserved/archive-starter/NotchMon-conversation-archive.md` 并校验。
+- `E:/tmp-work/NotchMon` 曾由目录盘点确认为 0 文件/0 字节，当前路径不存在；无项目文件被删。
+- 交付/证据原件已完成逐文件 hash 副本核对，但本次是否从 D 盘删除尚待实际回执；主源码、四 worktree、TEMP 均保留。
+
+## 最终收口核验
+
+- 四个 preserved worktree 副本与实际 linked worktree 逐项比对（排除每个 worktree 仅有的 48-byte `.git` 指针）：文件内容、长度、SHA-256 均 0 missing / 0 extra / 0 different。副本包含 A3 未跟踪 fixture `tools/a3-export-failure-fixture.cpp.txt`（14,434 B，SHA `20DEAD15EE110B45DC44363872EA9644DA47BB9EA71954651EC5A55B99068949`）及 CPU A1 ignored CSV `diag/cpu-a1-rejected-45f5a3b4040a400d8a1b640e18c73d85.csv`（1,002 B，SHA `6EAA0EB3D76CB1791D981A132366DAC39A87700CCDDFE4164A564C2499AEF285`）。四个 refs/worktrees 仍完整保留。
+- 已删除经过逐文件哈希核对的 NotchMon 专属交付/证据原件：`D:/Wu/NotchMon-delivery-20261216`、`D:/Wu/NotchMon-delivery-evidence-20261216-sourcegate-01`、`D:/Wu/NotchMon-delivery-evidence-20261216-wrapper-v02`、`D:/Wu/NotchMon-delivery-evidence-20261216-wrapper-v03`。删除前合计 250 文件、6,767,837 bytes；目标 `E:/My_New/NotchMon/preserved/delivery/` 缺失/额外/差异均 0。
+- 主源码树 `D:/Wu/NotchMon`、四个 linked worktree、TEMP 未删除：主树 dirty/untracked 与源码副本未完成全量 SHA 对照；TEMP 包含尚未逐项核验的项目日志/产物。保留它们供下一位 AI 接手。
+- 当前核心档案文件：`E:/My_New/NotchMon/PROJECT-ARCHIVE.md`；本轮压缩后内容以核心愿景、边界、分支位置、关键证据、产物与未完成事项为主。

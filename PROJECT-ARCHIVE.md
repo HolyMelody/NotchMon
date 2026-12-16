@@ -107,11 +107,11 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 ### 工具链与远端
 
 - 本机已无可用的 C/C++ 工具链：`g++`/`gcc`/`cl`/`clang`/`clang++` 在 PATH 上均未找到；`E:/app/MinGW` 已不存在；`C:/Program Files/Microsoft Visual Studio` 目录存在但全盘搜索无 `cl.exe`，`vswhere.exe` 也不存在；`E:/app` 下无编译器目录。因此本轮未重建、未运行 A3 导出/并发回归（含此前只设计未执行的确定性交错测试），未新增编译实验。该测试的 `tools/test-root.h` 把数据根硬编码为 `GetTempPathW`，即便工具链到位也应先以 `TMP`/`TEMP` 重定向到项目内目录，避免在项目外落文件。
-- 本仓库无 `credential.helper`、无 `gh`、无 SSH 密钥；凭据以 LegacyGeneric 存于 Windows 凭据管理器（`git:https://github.com`、`git:https://gitee.com`、`git:https://oauth2@gitee.com`、`git:https://x-access-token@github.com`）。一次性 `-c credential.helper=wincred` 即可读取，无需写入任何配置。
+- 本仓库无 `gh`、无 SSH 密钥；凭据以 LegacyGeneric 存于 Windows 凭据管理器（`git:https://github.com`、`git:https://gitee.com`、`git:https://oauth2@gitee.com`、`git:https://x-access-token@github.com`）。全局已启 `credential.helper=wincred`，各仓库命令直接可读（详见下文“凭据”条）。
 - GitHub 远端 `archive/2026-12-16` 原为 `1e72000`，与本地 `5e5c1a6` 非同源链（`a6b9c92` 起为独立根提交），快进被拒。处理：本地留 tag `backup/github-archive-1e72000` 保存旧链可回滚，再以 `--force-with-lease` 对齐；Gitee 侧为本地同 SHA，普通推送即可。
 - 直连 github.com:443 在本机不稳定（`Connection was reset` 与 21 s 连接超时交替出现）。可用通道是本机 mihomo 监听 `127.0.0.1:7890`，一次性 `-c http.proxy=http://127.0.0.1:7890 -c https.proxy=…` 即通，无需写入任何配置。Gitee 不要走该代理（会以 `oauth2: Incorrect username or password` 被拒）。
-- 远端状态（以本条所在提交为准）：GitHub `archive/2026-12-16` 与本地 HEAD 一致，每条文档提交均经代理推送成功；Gitee 停在 `b1a3962`，落后若干条仅含本文档的提交。确切 SHA 以 `git log -1` 与 `ls-remote` 现测为准。Gitee 目前不可推：`git:https://gitee.com`（用户名 xyh0817）的令牌被服务端判为无效，报 `xyh0817: Incorrect username or password (access token)`，60 s 冷却后重试仍拒。恢复方式：在 Gitee 重新生成私人令牌，用 `git credential approve`（helper=wincred）覆盖 `git:https://gitee.com`，再执行 `git push gitee archive/2026-12-16`；不需改动仓库配置。
-- 需留意：Git 在认证失败时会自动擦除对应凭据，本轮的一次 `oauth2@gitee.com` 直连尝试失败后，凭据管理器中原有的 `LegacyGeneric:target=git:https://oauth2@gitee.com` 条目已被擦除；现存的 gitee 条目只剩 `git:https://gitee.com` 一条。重建令牌后应同时补齐该项。
+- 远端状态（以本条所在提交为准）：GitHub 与 Gitee 的 `archive/2026-12-16` 均已同步至本地 HEAD。确切 SHA 以 `git log -1` 与 `ls-remote` 现测为准。
+- 凭据：全局 `~/.gitconfig` 已设 `credential.helper=wincred`（此前无全局 helper）；Gitee 新令牌经 `git credential approve` 写入 Windows 凭据管理器，存为 `git:https://gitee.com`（用户名 xyh0817）与 `git:https://oauth2@gitee.com` 两条。令牌本身不写入档案、仓库或任何配置文件，只存在于本机凭据管理器。此后 `git push gitee archive/2026-12-16` 直连即可，无需 `-c` 前缀。
 
 ### 仍开放
 

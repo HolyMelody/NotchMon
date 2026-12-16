@@ -59,3 +59,9 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 四个 preserved worktree 内容与原 worktree 均逐文件 SHA 匹配（不含 Git 指针）；A3 fixture 和 CPU A1 ignored CSV 均在副本中。已删除 D 盘交付/证据 4 个目录，共 250 文件、6,767,837 字节；E 盘目标逐文件清单 SHA `1A6C7BE8710721D986C0B8D50E42BFF3542F57F94BCB32BD6417B38BFFDA200D`，删除前 0 缺失/额外/差异。主源码、四 worktree、TEMP 保留；TEMP 未完成完整哈希与占用核验。
 
 当前归档精简版已在 Gitee `archive/2026-12-16` 推送；GitHub 精简版推送遇 HTTPS 连接重置，未核实成功。此前较长版本 commit `1e72000258f1d47b3ed3281fa9c790bd39dfe22e` 曾成功推到双远端。最新本地核心档案的 SHA256/字节数以 `sha256sum` 与 `wc -c` 实测为准；核心30%版本仍需在收尾提交后同步 Gitee，GitHub 因网络失败待接手者处理。
+
+### Git 快照已落盘
+
+- `preserved/NotchMon-all.bundle` 已由 `D:/Wu/NotchMon` 的 `git bundle create --all` 生成并通过 `git bundle verify`，21,698,737 bytes，SHA-256 `6d92ac0f9d91473cb6d374de0029f1d51a47d94de151a7d57d3302d54561a0cf`。内含 18 refs：master、四个独有分支、两条远端跟踪 refs、标签及四个 worktree HEAD。
+- `preserved/git-state/main-dirty.patch` 保存主树 tracked 改动，1,296,427 bytes，SHA-256 `da36b16425e93bea179e19a5bf8359b10cf8ada84a02b1a603f6a0db2008d095`；`main-status.txt`、`worktrees.txt`、`refs.txt` 为同次快照。patch 不包含 untracked 文件内容；这些仍保留在主树及 source-main 副本，主树副本尚未逐文件核验。原四个 worktree 内容副本均已 SHA 对照通过。
+- GitHub HTTPS 推送在本轮连接重置，未通过替代通道重试。最终可见提交/远端结果以归档仓库 `git log` 与 Gitee `ls-remote` 为准；GitHub 尚需后续网络可用时同步。

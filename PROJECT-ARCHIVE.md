@@ -108,9 +108,10 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 - 本机已无可用的 C/C++ 工具链：`g++`/`gcc`/`cl`/`clang`/`clang++` 在 PATH 上均未找到；`E:/app/MinGW` 已不存在；`C:/Program Files/Microsoft Visual Studio` 目录存在但全盘搜索无 `cl.exe`，`vswhere.exe` 也不存在；`E:/app` 下无编译器目录。因此本轮未重建、未运行 A3 导出/并发回归（含此前只设计未执行的确定性交错测试），未新增编译实验。该测试的 `tools/test-root.h` 把数据根硬编码为 `GetTempPathW`，即便工具链到位也应先以 `TMP`/`TEMP` 重定向到项目内目录，避免在项目外落文件。
 - 本仓库无 `credential.helper`、无 `gh`、无 SSH 密钥；凭据以 LegacyGeneric 存于 Windows 凭据管理器（`git:https://github.com`、`git:https://gitee.com`、`git:https://oauth2@gitee.com`、`git:https://x-access-token@github.com`）。一次性 `-c credential.helper=wincred` 即可读取，无需写入任何配置。
-- GitHub 远端 `archive/2026-12-16` 原为 `1e72000`，与本地 `5e5c1a6` 非同源链（`a6b9c92` 起为独立根提交），快进被拒。处理：本地留 tag `backup/github-archive-1e72000` 保存旧链可回滚，再以 `--force-with-lease` 对齐；Gitee 侧为本地同 SHA，普通推送即可。提交后双远端 SHA 以 `ls-remote` 实测为准。
+- GitHub 远端 `archive/2026-12-16` 原为 `1e72000`，与本地 `5e5c1a6` 非同源链（`a6b9c92` 起为独立根提交），快进被拒。处理：本地留 tag `backup/github-archive-1e72000` 保存旧链可回滚，再以 `--force-with-lease` 对齐；Gitee 侧为本地同 SHA，普通推送即可。
+- 直连 github.com:443 在本机不稳定（`Connection was reset` 与 21 s 连接超时交替出现）。可用通道是本机 mihomo 监听 `127.0.0.1:7890`，一次性 `-c http.proxy=http://127.0.0.1:7890 -c https.proxy=…` 即通，无需写入任何配置。注意 Gitee 走该代理会以 `oauth2: Incorrect username or password` 失败，**Gitee 走直连、GitHub 走代理**。最终实测：`b1a3962` 在 Gitee 与 GitHub 的 `archive/2026-12-16` 上一致。
 
 ### 仍开放
 
-真实卡顿根因与策略收益；策略长期自适应与副作用控制；A3 导出/并发回归（缺工具链）；胶丸像素内容与真实交互验收；GitHub 之后的例行同步（凭据与网络已在位，只剩提交动作）。
+真实卡顿根因与策略收益；策略长期自适应与副作用控制；A3 导出/并发回归（缺工具链，且需先把测试数据根重定向到项目内）；胶丸像素内容与真实交互验收。远端同步已恢复可用，后续只需按“Gitee 直连、GitHub 走 127.0.0.1:7890”执行。
 

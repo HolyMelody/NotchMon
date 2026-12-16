@@ -117,3 +117,31 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 真实卡顿根因与策略收益；策略长期自适应与副作用控制；A3 导出/并发回归（缺工具链，且需先把测试数据根重定向到项目内）；胶丸像素内容与真实交互验收。远端同步已恢复可用，后续只需按“Gitee 直连、GitHub 走 127.0.0.1:7890”执行。
 
+## 18:30 续作（2026-12-16 实测）：A3 回归结案 · 胶丸像素通过/点击受 UIPI 阻断
+
+### A3 导出/并发回归（PASS）
+
+- 工具链：本机无编译器（17:00 已核实），经本机代理 127.0.0.1:7890 从 GitHub winlibs release 下载 `winlibs-x86_64-posix-seh-gcc-11.5.0-mingw-w64msvcrt-12.0.0-r1.zip`（236,028,401 B，SHA-256 `7fece4547c0478302b028dac554ea0ce83d7d7652fd1f2f130a0920f384b5dc9`，与官方 `.sha256` 一致），解压到 `preserved/a3-regression-20261216/toolchain`（1,291,278,719 B、10,716 文件）；`g++ (MinGW-W64 x86_64-msvcrt-posix-seh, built by Brecht Sanders) 11.5.0`。用毕已删除 zip 与解压目录（仅留 `toolchain/winlibs.sha256` 备查）。
+- 编译：`-O2 -Wall -Wextra -finput-charset=UTF-8`；前三组为单 TU（`#include "../src/nm_exp.cpp"`），`exp-records-selftest` 额外链接 `src/nm_exp.cpp`。四组均 exit 0、stderr 0 行（0 警告）。
+- 运行：每个测试进程前把 `TMP`/`TEMP` 指到 `preserved/a3-regression-20261216/tmp`（`tools/test-root.h` 的数据根建在 `GetTempPathW` 下）。首轮 + 两次复跑共 3 轮，全部 exit 0、0 行 `FAIL`：
+  - `exp-export-selftest`：12 PASS（导出打开失败拒绝且不留目录；stages 1/2/3 拒绝并清理、stage 4 有效检查点；ExpList 缓存发布竞态 ×4；Export/ExpList 缓存发布竞态 ×4；不确定回滚阻断导出并保留 pending/磁盘）。
+  - `exp-write-a3-selftest`：1 PASS（open/root-switch retention、short/flush/close recovery、schema replacement、same-root freshness、ambiguous-prefix exclusion）+ 5 个 fixture 根。
+  - `a3-pending-tail-selftest`：2 PASS（pending>6、cap 1/6/32、同秒顺序与列表缓存；20007 条 pending 的 tail/merge/20000 行窗口/坏行）。
+  - `exp-records-selftest`：1 PASS（recent actions、pending samples、cache 替换/截断/换根失效、root-owned pending flush、瞬态读恢复、并发 list/export 刷新、curve、restart）。
+- 证据：`preserved/a3-regression-20261216/receipt.json`（源码文件 SHA-256、各 exe SHA-256、每轮输出）；`out/*.txt`、`build/*.exe`、脚本 `build-run.sh`/`rerun.sh`/`make-receipt.py` 保留；69 个 fixture 目录已清空。
+- 源码口径：编译用 `preserved/source-main/repository` HEAD `d6eb2a1`（5.10.23）。a3 worktree 副本较旧：有 `tools/exp-write-a3-repro.cpp`、`exp-records-selftest.cpp` 文本略异，且没有 `exp-export-selftest.cpp`/`exp-write-a3-selftest.cpp`。`exp-write-a3-repro.cpp` 是“修前复现”脚本（断言旧 bug 仍在），未在修后代码上运行（预期 FAIL）。
+
+### 胶丸（任务栏条）验收
+
+- 像素内容 **PASS**。此前“胶丸区域纯白”是 DPI 虚拟化假阴性：真实分辨率 2240×1400、150% 缩放；未声明 DPI 的 PowerShell 只看到 1493×933 虚拟坐标，`CopyFromScreen` 得到的是缺任务栏的下采样帧。改成 DPI-aware（`SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`）后全屏 2240×1400 截图正常显示任务栏。
+- 窗口（物理坐标）：`NotchMonTaskBar` hwnd `0x1450152`，visible，rect 1475,1354–1853,1400（378×46，扩展样式 `0x08000088` TOPMOST|TOOLWINDOW|NOACTIVATE），紧贴 `TrayNotifyWnd` 左侧；同进程的 Card/Bar/UiProto/Msg 窗口均 hidden。
+- 屏显（18:18 与 18:25）：`CPU 75% · 内存 84% · 45℃ · 可用 2.6G` + 右端“优化”药丸；18:29：`CPU 78% · 内存 84% · 45℃ · 可用 2.5G` + “优化”。底色 `#F3F3F3` = 源码浅色 `g_tbBg=RGB(243,243,243)`；药丸 `#E2E8F2` 位于 x 1808–1846 = 源码 `RGB(226,232,242)`。18:27:08–18:28:59 每 10 s 采样胶丸区位图哈希：18:27:38、:49、:59、18:28:09 连续变化 → 内容实时刷新。
+- 交互（结构性）：物理坐标命中测试，胶丸文字区 (1607,1377)、药丸区 (1826,1377) → `NotchMonTaskBar`（pid 17784）；托盘 (2000,1377) → `ToolbarWindow32`（pid 7908）；任务栏中部 (1000,1377) → `MSTaskListWClass`（pid 7908）。`SendMessageTimeout(WM_NULL)` 有响应，`IsHungAppWindow=False`。
+- 合成点击 **NOT RUN（被 UIPI 阻断）**：本机 shell 为 Medium 完整性（`S-1-16-8192`），NotchMon 进程提权（`/status` 文本“提权”；计划任务 NotchMonUI 以最高权限运行；exe 无 `requestedExecutionLevel` 清单）。DPI-aware `SetCursorPos(1607,1377)`+`mouse_event` 返回 err=0 但无反应；`SendInput` 返回 ret=1 err=0，但 `ui.log` 无 `taskbar: down at` 行、`NotchMonUiProto` 仍 hidden；`PostMessage(WM_LBUTTONDOWN)` 返回 False、`GetLastError=5 ERROR_ACCESS_DENIED`。点击处理（左区→Pan2Open 管理面板；右端 48 px→DoOptimize；右键→ShowTrayMenu）需提权发送方或用户亲手点一次才能实测。
+- 证据：`preserved/ui-accept-20261216/receipt.json` + `pill-dpi-crop.png`、`pill-dpi-crop-t2.png`、`pill-dpi-crop-t3.png`（只裁任务栏区，不保留全屏）；脚本 `capture-dpi.ps1`、`final-check.ps1`、`sendinput-test.ps1`、`interact-dpi.ps1`、`monitor-pill.ps1`、`crop-pill.ps1`、`make-receipt.py`、`scan-log.py`。此前的 DPI-unaware 白色截图与旧探针脚本已删。
+- 备注：部署的 5.10.22 无对应仓库提交，源码口径按 5.10.23；18:28 的 `/status` 快照（CPU 80%、条上均值 81%、内存 90%、可用 1545M、45℃）与胶丸屏显（75–78%、84%、2.5–2.6G）属不同采样时刻/字段，未作判定。
+
+### 仍开放（更新）
+
+真实卡顿根因与策略收益；策略长期自适应与副作用控制；胶丸点击处理在提权发送方下的实测（当前受 UIPI 阻断，NOT RUN）。
+

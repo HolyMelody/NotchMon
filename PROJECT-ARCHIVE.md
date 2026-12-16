@@ -152,3 +152,32 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 真实卡顿根因与策略收益；策略长期自适应与副作用控制；胶丸右端“优化”按钮与右键菜单的实测未做（属副作用/菜单路径）；5.10.22 点击后面板以最小化出现的现象是否已在 5.10.23 修复待用 5.10.23 构建验证。
 
+## 19:00–19:45 续作（2026-12-16）：A2 观察器收尾 · A1 CPU 证据收尾 · 响应接入设计
+
+- 工具链：同款 winlibs `g++ 11.5.0`（`winlibs-x86_64-posix-seh-gcc-11.5.0-mingw-w64msvcrt-12.0.0-r1.zip`，SHA-256 `7fece4547c0478302b028dac554ea0ce83d7d7652fd1f2f130a0920f384b5dc9`，与官方 `.sha256` 一致）下载到 `preserved/response-a2-20261216/toolchain`，用毕已删 zip 与解压目录，只留 `winlibs.sha256`、`winlibs.zip.sha256`。三块工作在各自项目内工作树与独立分支本地提交，**均未 push、未合并**，`PROJECT-ARCHIVE.md` 未动代码。
+
+### A2 观察器收尾（提交 `6aebe53`）
+
+- 分支 `codex/response-a2-20261216`（工作树 `preserved/response-a2-20261216/work`，基于 `f25edc9`），commit `6aebe536a1c3f36c593d272f757b3f07db573e2c`，只含 4 个文件：`diag/response-a2-observe.cpp`（10,624 B，SHA-256 `218fae70…7285a`）、`diag/response-a2-observe.exe`（119,895 B，SHA-256 `fc691b51…1645a`，与 step2 构建产物字节一致）、`diag/response-a2-smoke.ps1`、`docs/response-a2-measurement.md`。
+- 重建：`g++ -O2 -Wall -Wextra -municode -finput-charset=UTF-8`，0 警告；step1 = 原源码重编（116,823 B），step2 = 加 fixture 后（119,895 B，已替换跟踪的 exe）。此前跟踪的 exe 是 64d9fdf 旧二进制，已不同步的问题关闭。
+- 新 fixture：`--fixture-fault short-header|short-header-close-fail`（模拟短写头：返回 4 / 写头后关闭失败返回 6，不装钩子）、`--fixture-flood` 与 `--fixture-flood-stop-ms N`（本地线程向主循环线程连续 PostThreadMessage WM_USER+1，不注入输入、不指向外部窗口；验证仍按截止时间退出、仍响应停止标记）。
+- step2 smoke 实测（`preserved/response-a2-20261216/out/smoke-step2.txt`）：PassiveExit 0 / 2085 ms；RefusalExit 3（已存在文件不改写）；FixtureExit 0（4096 行，dropped 7）；FaultShortHeaderExit 4；FaultCloseFailExit 6；BadFaultExit 2（不创建输出）；FloodDeadlineExit 0 / 675 ms（duration 400 ms）；FloodStopExit 0 / 565 ms（duration 8000 ms、stop-ms 300）；logman 8 个用例 PASS（PowerShell mock，未建真实 ETW 会话，RealEtwSessions 0）。
+- 边界：fixture 仅控制流模拟，数字只证明管道与退出码，不是响应延迟或产品收益；Ctrl+C、真实队列溢出、首帧可见、真实应用任务完成、真实 logman/ETW 采集、WPR `0xc5585011` 仍未验证。
+- 回执：`preserved/response-a2-20261216/receipt.json`（含各文件 SHA-256、字节数、smoke 摘要、清理清单）。已清理 `toolchain/ext`、`toolchain/winlibs.zip`、`tmp/response-a2-*`；保留 `build/step1,step2.exe`、`out/smoke-step1,step2.txt`、`dl-winlibs.sh`。
+
+### A1 CPU 证据收尾（提交 `bd4c49c`）
+
+- 分支 `codex/cpu-a1-20261216`（工作树 `preserved/a1-cpu-20261216/work`，基于 `4008802`），commit `bd4c49c1db9d6e023a18eb0a7015d5aef7a0be30`。改动：回填 `diag/cpu-a1-report.md`（重跑、重采样、哈希与 EOL 说明、不确定性、Files 清单）；重跑自测重新生成 `diag/cpu-a1-fixture.csv`（新哈希 `045664F4…`）；新增 `diag/cpu-a1-resample-20261216.csv`；两个 `.ps1` 未改。
+- 实测：主样本复算 3 窗共 90.205 s / 0.4375 CPU 秒（加权单核 0.4850%，整机 0.0606%，单核区间 0.3642–0.5718%），与报告一致；provider-cost 每组 6 次区间与报告一致；provider 源码 cpp 与产品 exe 磁盘哈希与记录一致，provider CSV 记录的 `0D1C5D2F…` 仅在 CRLF 归一化后复现（提交件为 LF，内容未变）；自测 exit 0 全 PASS；补充重采样 PID 17784 为 90.149 s / 0.750000 CPU 秒（单核 0.8320%、整机 0.1040%，仅作上下文，不证明版本收益）。
+- 未完成 7 项（已写入回执 `preserved/a1-cpu-20261216/receipt.json`）：外部 5.10.22 UI 观测值无原始 CSV；采样器自身 CPU 未记录；无第二台匹配机器状态重复运行；协议 A/B 配对测量未执行；PID 17784 无已加载映像证明；`labfreshness.cpp` 回归未跑；`a1-export-generation-fixture.cpp.txt` 缓存模型未对生产构建运行。`failed` 为空。
+
+### 响应测量接入设计（提交 `82d3740`）
+
+- 分支 `codex/response-a2-design`（工作树 `preserved/response-a2-20261216/design`，基于 `f25edc9`），commit `82d37404608e2a148c9c8dbc17949bb15f549b0b`，新增 `docs/response-a2-integration-design.md`（411 行），只写文档未改 src。
+- 内容：测量量与操作起止定义（输入到可见完成，D1/D2/D3 判据）；观测 CSV schema 与字段；配对实验设计（动作/无动作窗口、场景匹配、效应门槛、未知与不可比处理）；与实验台/账本/导出的对接点（引用 `NmProfile`、`ExpSample`、`ExpAction`、`NmActionRow`、`ExpExport`、`response_benefit` 等）；采样成本预算与低扰动约束；失败与回退边界；7 步最小实施清单；附录源码符号表。
+- 待定（文档内标明，未落地源码）：配对采集层、`actions.csv` 尾部响应列、`response_benefit` 判定结构均为新增项；design 树快照缺 `src/nm_response.h`，该文件按 `preserved/source-main/repository` 口径引用；观察器改动在设计阶段未复跑（A2 块当日已重编实测）。
+
+### 仍开放（19:45 更新）
+
+真实卡顿根因与策略收益；策略长期自适应与副作用控制；**前台响应配对采集层未落地**（设计已成文，下一步按 7 步清单实施）；5.10.22 点击后面板以最小化出现是否已在 5.10.23 修复待用 5.10.23 构建验证；胶丸右端“优化”按钮与右键菜单的真实点击未测；各 `codex/*` 分支只有本地提交，未合并、未推远端。
+

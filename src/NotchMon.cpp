@@ -37,6 +37,7 @@
 #include "nm_safety.h"     // 跨 UI/守护进程共享的 fail-closed 动作策略
 #include "nm_exp.h"        // 策略实验闭环：profile/run/samples/ledger 落盘与等长窗口对比
 #include "nm_response.h"   // 采样线程发一个消息，UI 回执；不测其他应用
+#include "nm_resp_wire.h"  // 动作流程 -> 响应测量层接线（锚点/面板 ack/D3 合成帧判定）
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
@@ -1980,6 +1981,7 @@ static void DeepStartIo(void)
                 g_optBaseMB = AvailPhysMB();
                 OptBaseSnap();
                 ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());
+                RespWireBegin("optimize", ScenTag());   // 响应通道锚点 + DWM 时钟快照（动作开始同点）
                 g_optHasStamp = FileStampOf(P_RESULT, &g_optResStamp);
                 if (!g_optHasStamp) ZeroMemory(&g_optResStamp, sizeof(g_optResStamp));
                 g_deepViaTask = true;
@@ -2039,6 +2041,7 @@ static bool StartScriptDirect(const wchar_t* kScript)
     g_optBaseMB = AvailPhysMB();               // 记账基线：收尾时用「前后可用内存差」算真回收
     OptBaseSnap();                             // 再记一份（待机+零页），见 OptBaseSnap 的实现
     ExpActBegin("clean", "optimize", g_optBaseMB, g_optBaseSb, g_optBaseFz, ScenTag());   // 动作账：先落一行，后段等窗口跑满再回填
+    RespWireBegin("optimize", ScenTag());   // 响应通道锚点 + DWM 时钟快照（动作开始同点）
     UiLog("optimize start pid=%lu\n", pi.dwProcessId);
     DeepFinishIo(2, L"深度扫描已改走脚本直跑");
     return true;
@@ -3672,6 +3675,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
     g_optBaseMB = f0;                            // 动作账基线（快车道这条路径也要落账）
     OptBaseSnap();
     ExpActBegin("clean", "fast", f0, g_optBaseSb, g_optBaseFz, ScenTag());
+    RespWireBegin("fast", ScenTag());   // 响应通道锚点 + DWM 时钟快照（动作开始同点）
 
     CardWriteProg(L"清待机", 5, now);
     int denied = 0;
@@ -3746,6 +3750,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
         // mb 是动作结束瞬时 FZ 增量；ok 等 75 秒窗硬缺页回填后联合判定，不能在这里提前记成功。
         ExpActEnd(denied > 0 ? 0 : -1, d);
         ExpActFinalize();
+        RespWireSettle("fast", ScenTag(), g_response.last);   // 动作结算同点：D3 合成帧判定 + 回填/存证
         g_optBaseMB = -1;
     }
 
@@ -7555,6 +7560,7 @@ static void AccFlushIo(void)
     ExpAction("clean", "optimize", ok, d);       // 旧 ledger 只能表达“待回填”，不能提前写成联合成功
     ExpActEnd(ok, d);                            // mb 保留 signed 瞬时 FZ 差，ok 由后窗结算
     ExpActFinalize();                            // 窗口没满就先不动，之后由这一拍补
+    RespWireSettle("optimize", ScenTag(), g_response.last);   // 动作结算同点：D3 合成帧判定 + 回填/存证
     GuardLog(L"账本 | optimize 收尾(%ls)：FZ/回退可用 %+d MB、待机+零页 %+d MB（%s）",
              how[0] ? how : L"?", d, cut, L"瞬时量已记，等硬缺页后窗联合判定");
 }

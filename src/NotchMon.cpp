@@ -600,6 +600,7 @@ static void UiLogSync(const char* fmt, ...)
 }
 
 // 只在线程已退出后释放 owner；超时保留线程及其事件/映射依赖。
+// 默认 3 秒只覆盖正常收尾；被内核拖住的线程实测 4.7–7 秒才返回，stop 函数按各自 owner 另给预算。
 static bool JoinOwned(HANDLE& thread, const char* name, DWORD timeoutMs = 3000)
 {
     if (!thread) return true;
@@ -624,7 +625,8 @@ static bool UiLogStop(void)
 {
     InterlockedExchange(&g_logQuit, 1);
     if (g_evLog) SetEvent(g_evLog);
-    if (!JoinOwned(g_thLog, "log")) return false;
+    // 慢盘上一行落盘实测 7–9 秒；3 秒就 TerminateProcess 会把退出证据截断在最后一行。
+    if (!JoinOwned(g_thLog, "log", 8000)) return false;
     if (g_evLog) { CloseHandle(g_evLog); g_evLog = NULL; }
     return true;
 }
@@ -7609,6 +7611,8 @@ static DWORD WINAPI IoThreadProc(LPVOID)
         if (!IoNext(13)) break;
         if (!lastEst || now - lastEst > 60000)
         {
+            // 上一拍可能正卡在慢盘读取里（实测退出时 stage=13）；退出请求已到就不再开新的一轮读盘。
+            if (InterlockedCompareExchange(&g_ioQuit, 0, 0)) break;
             lastEst = now ? now : 1;
             int est = RunEstimateSec();
             EnterCriticalSection(IoCs()); g_runEst = est; LeaveCriticalSection(IoCs());
@@ -7639,7 +7643,8 @@ static bool IoThreadStop(void)
     if (g_evIo) SetEvent(g_evIo);
     UiLog("shutdown: io stage=%ld (1 init/2 sweep/3 request/4 stamps/5 progress/6 card/7 writes/8 lab/9 finalize/10 feedback/11 action/12 legacy/13 estimate)\n",
           (long)InterlockedCompareExchange(&g_ioStage, 0, 0));
-    if (!JoinOwned(g_thIo, "io")) return false;
+    // io 线程在慢盘上读 idle_hist/progress 实测可卡 >3 秒；给它 8 秒预算，仍失败才走不可回收退出。
+    if (!JoinOwned(g_thIo, "io", 8000)) return false;
     if (g_evIo) { CloseHandle(g_evIo); g_evIo = NULL; }
     return true;
 }
@@ -7656,6 +7661,7 @@ static bool IoThreadStop(void)
 // 界面只读不采——这是 5.10.3“界面零落盘”之后同一个方向的第二步：界面零系统查询。
 static HANDLE g_evSamp = NULL, g_evSampReady = NULL, g_thSamp = NULL;
 static LONG   g_sampQuit = 0;
+static volatile LONG g_sampStage = 0;     // 退出超时时点名：1 轮询/2 系统计数/3 硬件/4 提权/5 全屏/6 温度/7 快照
 
 static DWORD WINAPI SampleThreadProc(LPVOID)
 {
@@ -7666,11 +7672,19 @@ static DWORD WINAPI SampleThreadProc(LPVOID)
     {
         if (InterlockedCompareExchange(&g_sampQuit, 0, 0)) break;
         DWORD t0 = GetTickCount();
+        InterlockedExchange(&g_sampStage, 1);
         NmResponsePoll(g_response, g_msg, WM_NM_RESPONSE, t0);
+        InterlockedExchange(&g_sampStage, 2);
         SampleCpu(); SampleMem(); ReadSens();
+        // 退出请求已到：这一拍剩下的内核查询/映射/快照不再做，别让退出白等下一轮。
+        if (InterlockedCompareExchange(&g_sampQuit, 0, 0)) break;
+        InterlockedExchange(&g_sampStage, 3);
         HwEnsure(); HwPoll();                      // MSR 驱动 IOCTL 与 HWiNFO 映射，别再让界面等
+        if (InterlockedCompareExchange(&g_sampQuit, 0, 0)) break;
+        InterlockedExchange(&g_sampStage, 4);
         OptElevatedRefresh();
         // 全屏自动隐藏只服务于刘海模式；任务栏/关闭模式每秒枚举前台与桌面状态没有可见效果。
+        InterlockedExchange(&g_sampStage, 5);
         InterlockedExchange(&g_fullscreenOn,
                             (g_showMode == 0 && FullscreenProbe()) ? 1 : 0);
         {
@@ -7678,11 +7692,14 @@ static DWORD WINAPI SampleThreadProc(LPVOID)
             DWORD nowCfg = GetTickCount();
             if (!cfgAt || nowCfg - cfgAt >= 10000) { cfgAt = nowCfg; AutoStartRefresh(); }
         }
+        InterlockedExchange(&g_sampStage, 6);
         {
             double tp = TempDisplay();
             if (tp > 0.0 && tp < 125.0) TempRingPush((int)(tp + 0.5));
         }
+        InterlockedExchange(&g_sampStage, 7);
         NmSnapPush();                              // 含 HwReadCores 与 GetGuiResources（后者要枚举句柄表）
+        InterlockedExchange(&g_sampStage, 0);
         DWORD spent = GetTickCount() - t0;
         g_sampBeat = GetTickCount();
         g_sampLastMs = spent;
@@ -7728,7 +7745,9 @@ static bool SampleThreadStop(void)
     if (!g_thSamp) return true;
     InterlockedExchange(&g_sampQuit, 1);
     if (g_evSamp) SetEvent(g_evSamp);
-    if (!JoinOwned(g_thSamp, "sampler")) return false;
+    // 主机 100% 负载时采样线程被内核拖住实测 1–7 秒（ui.log: slow sampler）；3 秒预算会在它
+    // 自然返回前就判超时。给 8 秒有界预算，仍超时才由 AppWorkersStop 的总预算兜底。
+    if (!JoinOwned(g_thSamp, "sampler", 8000)) return false;
     if (g_evSamp) { CloseHandle(g_evSamp); g_evSamp = NULL; }
     if (g_evSampReady) { CloseHandle(g_evSampReady); g_evSampReady = NULL; }
     return true;
@@ -7804,6 +7823,19 @@ static bool IdleThreadStop(void)
     return true;
 }
 
+// 退出总预算：发出停止请求后，各 owner 先按自己的有界预算等一拍；若仍超时，不立刻杀进程——
+// 被内核/慢盘拖住的线程实测 4.7–7 秒才返回。在总预算剩余时间内再等一次，成功就按 stop 函数
+// 相同顺序收尾；总预算也耗尽才进不可回收的进程退出边界（不拆活线程依赖）。
+static const ULONGLONG kExitTotalBudgetMs = 15000;
+
+static bool JoinOwnedByDeadline(HANDLE& thread, const char* name, ULONGLONG deadline)
+{
+    if (!thread) return true;
+    ULONGLONG now = GetTickCount64();
+    if (now >= deadline) return false;
+    return JoinOwned(thread, name, (DWORD)(deadline - now));
+}
+
 static void AppWorkersStop(void)
 {
     InterlockedExchange(&g_shutdown, 1);
@@ -7811,31 +7843,74 @@ static void AppWorkersStop(void)
     InterlockedExchange(&g_sampQuit, 1); if (g_evSamp) SetEvent(g_evSamp);
     InterlockedExchange(&g_thQuit, 1); if (g_evIdle) SetEvent(g_evIdle);
     InterlockedExchange(&g_ioQuit, 1); if (g_evIo) SetEvent(g_evIo);
-    bool ok = JoinOwned(g_thLedger, "ledger");
+    const ULONGLONG pressAt = GetTickCount64();
+    const ULONGLONG deadline = pressAt + kExitTotalBudgetMs;
+
+    // 第一轮：全部 owner 已同时收到停止信号，各自用自己的有界预算等一拍。
+    bool ledgerOk = JoinOwned(g_thLedger, "ledger");
+    bool watchOk = JoinOwned(g_thWatch, "watch");
     // Ledger 仍活着时可能正持有 Refresh owner，不能与它并发回收该句柄。
-    if (!ok)
+    bool refreshOk = ledgerOk ? JoinOwned(g_thRefresh, "refresh") : (g_thRefresh == NULL);
+    bool fastOk = JoinOwned(g_thFast, "fast");
+    bool sampOk = SampleThreadStop();
+    bool idleOk = IdleThreadStop();
+    if (!idleOk) UiLog("shutdown: idle stage=%ld (0 wait/1 kernel/2 table/3 windows/4 history/5 flush)\n",
+                       (long)InterlockedCompareExchange(&g_idleStage, 0, 0));
+    bool ioOk = IoThreadStop();
+
+    // 第二轮：第一次超时 ≠ 线程已死。在总预算剩余时间内回等未停的 owner；
+    // 成功就按与各 stop 函数相同的收尾顺序释放事件句柄，不再「一超时就 TerminateProcess」。
+    if (!(ledgerOk && watchOk && refreshOk && fastOk && sampOk && idleOk && ioOk))
     {
-        UiLog("shutdown: ledger owner retained; ending process without teardown\n");
-        UiLogStop();
-        TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT);
-        return;
+        UiLog("shutdown: stage1 pending ledger=%d watch=%d refresh=%d fast=%d sampler=%d idle=%d io=%d (elapsed %lu ms)\n",
+              (int)!ledgerOk, (int)!watchOk, (int)!refreshOk, (int)!fastOk, (int)!sampOk, (int)!idleOk, (int)!ioOk,
+              (unsigned long)(GetTickCount64() - pressAt));
+        if (!ledgerOk) ledgerOk = JoinOwnedByDeadline(g_thLedger, "ledger", deadline);
+        if (ledgerOk && !refreshOk) refreshOk = JoinOwnedByDeadline(g_thRefresh, "refresh", deadline);
+        if (!watchOk) watchOk = JoinOwnedByDeadline(g_thWatch, "watch", deadline);
+        if (!fastOk) fastOk = JoinOwnedByDeadline(g_thFast, "fast", deadline);
+        if (!sampOk)
+        {
+            sampOk = JoinOwnedByDeadline(g_thSamp, "sampler", deadline);
+            if (sampOk)
+            {
+                if (g_evSamp) { CloseHandle(g_evSamp); g_evSamp = NULL; }
+                if (g_evSampReady) { CloseHandle(g_evSampReady); g_evSampReady = NULL; }
+            }
+            else UiLog("shutdown: sampler stage=%ld (1 poll/2 cpu/3 hw/4 elev/5 fullscreen/6 temp/7 snap)\n",
+                       (long)InterlockedCompareExchange(&g_sampStage, 0, 0));
+        }
+        if (!idleOk)
+        {
+            idleOk = JoinOwnedByDeadline(g_thIdle, "idle", deadline);
+            if (idleOk)
+            {
+                if (g_evIdle) { CloseHandle(g_evIdle); g_evIdle = NULL; }
+                UiLog("idle thread: stopped\n");
+            }
+            else UiLog("shutdown: idle stage=%ld (0 wait/1 kernel/2 table/3 windows/4 history/5 flush)\n",
+                       (long)InterlockedCompareExchange(&g_idleStage, 0, 0));
+        }
+        if (!ioOk)
+        {
+            ioOk = JoinOwnedByDeadline(g_thIo, "io", deadline);
+            if (ioOk)
+            {
+                if (g_evIo) { CloseHandle(g_evIo); g_evIo = NULL; }
+                UiLog("shutdown: io stage=%ld (late stop)\n", (long)InterlockedCompareExchange(&g_ioStage, 0, 0));
+            }
+        }
     }
-    ok = JoinOwned(g_thWatch, "watch") && ok;
-    ok = JoinOwned(g_thRefresh, "refresh") && ok;
-    ok = JoinOwned(g_thFast, "fast") && ok;
-    ok = SampleThreadStop() && ok;
-    bool idleStopped = IdleThreadStop();
-    if (!idleStopped) UiLog("shutdown: idle stage=%ld (0 wait/1 kernel/2 table/3 windows/4 history/5 flush)\n",
-                           (long)InterlockedCompareExchange(&g_idleStage, 0, 0));
-    ok = idleStopped && ok;
-    ok = IoThreadStop() && ok;
-    if (!ok)
+
+    if (!(ledgerOk && watchOk && refreshOk && fastOk && sampOk && idleOk && ioOk))
     {
-        UiLog("shutdown: owner timeout; ending process without resource teardown; buffered data may be lost\n");
+        UiLog("shutdown: owner timeout (budget %lu ms, elapsed %lu ms); ending process without resource teardown; buffered data may be lost\n",
+              (unsigned long)kExitTotalBudgetMs, (unsigned long)(GetTickCount64() - pressAt));
         UiLogStop();
         TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT); // 不终止单个线程，不执行 CRT/DLL 析构
         return;
     }
+    UiLog("shutdown: all owners stopped in %lu ms\n", (unsigned long)(GetTickCount64() - pressAt));
     if (g_evShutdown) { CloseHandle(g_evShutdown); g_evShutdown = NULL; }
 }
 

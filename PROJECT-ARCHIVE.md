@@ -181,3 +181,36 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 真实卡顿根因与策略收益；策略长期自适应与副作用控制；**前台响应配对采集层未落地**（设计已成文，下一步按 7 步清单实施）；5.10.22 点击后面板以最小化出现是否已在 5.10.23 修复待用 5.10.23 构建验证；胶丸右端“优化”按钮与右键菜单的真实点击未测；各 `codex/*` 分支只有本地提交，未合并、未推远端。
 
+## 21:00–08:45 续作（2026-12-16→17）：三支集成 · 步骤 5 导出接线 · 静态链接构建 · 可交付包 · D3 合成帧原型
+
+### 集成分支（`codex/resp-integration-20261216`，工作树 `preserved/resp-integration-20261216/work`）
+
+| 提交 | 内容 |
+| --- | --- |
+| `e88094d` | 从 `preserved/source-main/repository` 的 dirty 5.10.23 树只读复制非 exe 源文件/测试/文档/ui，建立集成基线（未改动原 dirty 树） |
+| `34e01e7` | 三支平移：流 B 19→28 列落进 5.10.23 版 `nm_exp.h/.cpp` 且保留 A3；流 A `nm_resp_capture`＋两份 schema/设计文档；流 C 观察器源码/exe/文档；设计文档 7 条口径修正写入 2.1/2.3/5.1/6.1/7.1 |
+| `b8e5d9c` | 步骤 5：`ExpActSetResponse`、`ExpRespRecordPair`、`ExpExport` 仅在 `matched+ok+D3+input>=0+done>input+qpc_frequency>0` 且与 28 列动作行逐字段一致时填 `response_benefit`，否则 `null`，`recommended` 恒 false；新增 `nm_resp_bridge.h`、`tools/resp-export-selftest.cpp`；`nm_resp_capture` 扩到 13 项；新增 `diag/response-a2-pair` |
+| `754c66a` | README 5.10.23 版本段 + `docs/build-5.10.23.md`（静态链接构建契约） |
+
+### 验证（本轮实跑）
+
+- 八个 C++ 自测全量重编：`exp-export`／`exp-write-a3`／`a3-pending-tail`／`exp-records`／`exp-actions`／`exp-act-response`／`resp-capture`（13/13）／`resp-export`（5 项），`-O2 -Wall -Wextra` 零告警、全部 PASS。
+- 六个隔离根 Python 回归全部 PASS：生命周期句柄 64→64；场景 71 项；状态 10035 次 + 12 组 JSON；响应 13 项；可见性 48 状态/18 次切换；账本策略 15 项。
+- 静态产物：`NotchMon.exe` 695,808 B／`nm.exe` 35,840 B，导入表只剩系统 DLL；`NotchMon.exe /status` 与 `/status --json` 均 rc=0（262 ms／137 ms），返回 5.10.23、快照新鲜、JSON 字段完整。
+- 交付包 `preserved/resp-integration-20261216/delivery`：app（两个新产物 + 基线的 Sens/Guard/ini）、docs（测量设计、schema、测量报告、D3 口径）、tools（观察器与配对层）、README、`sha256.txt`、`manifest.json`、`verify.ps1`；自检 `VERIFY PASS`（12 文件哈希一致，`status_exit=0`）。
+- 回执：`preserved/resp-integration-20261216/receipt.json`（8,104 B，含四个提交、产物哈希、导入表、运行时读数与未完成项）。
+
+### 构建缺陷与修正
+
+集成构建脚本原先不带静态链接，产物导入 `libstdc++-6.dll`、`libgcc_s_seh-1.dll`；本机这两个 DLL 既不在包内也不在 PATH，直接运行返回 `0xC0000135`（双击无反应）。已改为 `-static` 并把该硬要求写进 `docs/build-5.10.23.md`。对照：已部署的 5.10.22 与仓库内预编译 exe 均为零 MinGW 依赖。
+
+### D3 合成帧通道原型（`codex/resp-d3c-20261217`，commit `3386de0`，未进主链接）
+
+- 文件：`src/nm_resp_d3c.h/.cpp`（判定）、`src/nm_resp_d3c_win.h/.cpp`（DWM 采样）、`tools/resp-d3c-selftest.cpp`（12 用例）、`tools/resp-d3c-probe.cpp`、`docs/response-a2-d3-compose-channel.md`；12/12 自测与 13/13 既有配对层回归通过，零告警。
+- 口径：帧取「内容侧自绘 ack」与「呈现侧 DWM 合成时钟」的交集，`k = ack<=qpcCompose ? 0 : ceil((ack-qpcCompose)/refresh)`，`present = qpcVBlank + k*refresh`，且必须观察到 `cFrame` 越过该帧才判 `Acquired`；`NoFrame/Unavailable/Invalid` 一律不升 D3。
+- 实机：`channel_available=true`，refresh=16.6661 ms（60.00 Hz）；探针没有自绘 ack，返回 `no-frame`（`need=123 seen=4`），即通道给未知而不是编时刻；空闲 500 ms 只前进 1 帧，印证 DWM 按需合成。
+
+### 仍开放（08:45 更新）
+
+整应用启动/退出验收（生产实例 pid 17784 持有单实例互斥，未停它）；真实 `paired` 记录仍为零（观察窗内无真实 mouse_down）；UI/采集线程尚未实际调用 `ExpActSetResponse`／`ExpRespRecordPair`；D3 通道未进主链接、面板自绘 ack 未接 `uiPaintQpc`；内存动作总闸仍关闭；未部署 `D:\Wu`；工具链 zip 与 `tmp/` 残留未清理；五个 `codex/*` 分支仍只有本地提交。
+

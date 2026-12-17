@@ -6548,7 +6548,6 @@ static DWORD g_tbParkLogged = 0;    // 停靠/自愈日志节流：同一状态 
 static DWORD g_tbCoverLogged = 0;
 static DWORD g_tbRaiseAt = 0;         // 上一次真的去调和 z 序的时刻（5.10.4：抬价 1 秒最多一次）
 static int   g_tbPaintSkipped = 0;    // 压力下跳过过重绘：压力落下后补一帧（5.10.4）
-static bool  g_tbTextMeasureDirty = false; // 压力期间文本状态变化，恢复后再测宽和重排
 
 // 5.10.4：FindWindow 要沿桌面窗口表找一遍（5.10.3 之后它每秒被调两次，还夹在健康拍里）。
 // Explorer 不重启时句柄一直在，缓存 10 秒足够；IsWindow 只查本进程句柄表，不跨进程。
@@ -6631,22 +6630,38 @@ static void TbMeasure(void)
     if (g_tbW < PX(150)) g_tbW = PX(150);
 }
 
-// 任务栏条的离屏缓存（5.10.24）：文字/尺寸/配色不变时，WM_PAINT 只 BitBlt 这张位图，
-// 不在界面线程里重排字体。渲染只发生在内容变化那一拍。
-static HDC      g_tbCacheDc = NULL;
-static HBITMAP  g_tbCacheBm = NULL, g_tbCacheOld = NULL;
-static int      g_tbCacheW = 0, g_tbCacheH = 0;
-static wchar_t  g_tbCacheText[80] = L"";
-static COLORREF g_tbCacheBg = 0, g_tbCacheFg = 0;
-static bool     g_tbCacheValid = false;
+// 任务栏条的双槽离屏帧（5.10.24 R4）：渲染整个搬到外壳线程，界面线程的 WM_PAINT 只做一次 BitBlt。
+// R1–R3 把 DrawTextW 留在 UI 线程：宿主 100% CPU 时一次渲染实测 2125–4765 ms
+// （ui.log: taskbar: paint stages total=4734 render=4734 blit=0 → slow msg 0x000F 4734 ms），
+// 这就是夜间 5 次 ui stall 的全部来源（0x000F 是 WM_PAINT，不是 WM_TIMER；WM_TIMER 是 0x0113）。
+// 两个槽位交替：外壳线程只往“未发布”的槽里画，画完原子发布；界面线程只读已发布槽做 BitBlt；
+// 仅当界面正在 BitBlt 时外壳线程才跳过这一拍的重画（下一秒再来）。
+struct TbFrame { HDC dc; HBITMAP bm; HGDIOBJ old; int w, h; };
+static TbFrame g_tbFrame[2] = {};
+static volatile LONG g_tbPub = -1;          // 已发布槽位 -1 / 0 / 1
+static volatile LONG g_tbBlitActive = 0;    // 界面线程正在 BitBlt
+static volatile LONG g_tbFontDirty = 0, g_tbColorDirty = 0;   // 界面线程置位、外壳线程处理
+static wchar_t  g_tbFrameText[80] = L"";    // 外壳线程自用：上一帧渲染的文字/配色/尺寸
+static COLORREF g_tbFrameBg = 0, g_tbFrameFg = 0;
+static int      g_tbFrameW = 0, g_tbFrameH = 0;
+static ULONGLONG g_tbPaintSlowUntil = 0;    // 慢画冷却：在此之前 WM_PAINT 只清更新区不重画
+static DWORD g_tbLkMs = 0, g_tbSpMs = 0;    // TbLayout 分段探针：取任务栏/托盘几何 vs SetWindowPos
+
+static void TbFrameFree(TbFrame* f)
+{
+    if (f->dc && f->old) { SelectObject(f->dc, f->old); f->old = NULL; }
+    if (f->bm) { DeleteObject(f->bm); f->bm = NULL; }
+    if (f->dc) { DeleteDC(f->dc); f->dc = NULL; }
+    f->w = 0; f->h = 0;
+}
 
 static void TbCacheReset(void)
 {
-    if (g_tbCacheDc && g_tbCacheOld) { SelectObject(g_tbCacheDc, g_tbCacheOld); g_tbCacheOld = NULL; }
-    if (g_tbCacheBm) { DeleteObject(g_tbCacheBm); g_tbCacheBm = NULL; }
-    if (g_tbCacheDc) { DeleteDC(g_tbCacheDc); g_tbCacheDc = NULL; }
-    g_tbCacheW = 0; g_tbCacheH = 0; g_tbCacheText[0] = 0;
-    g_tbCacheValid = false;
+    InterlockedExchange(&g_tbPub, -1);
+    TbFrameFree(&g_tbFrame[0]);
+    TbFrameFree(&g_tbFrame[1]);
+    g_tbFrameText[0] = 0; g_tbFrameW = 0; g_tbFrameH = 0;
+    g_tbFrameBg = 0; g_tbFrameFg = 0;
 }
 
 // 把整条任务栏条画进任意 DC（缓存 DC 或真实的窗口 DC）：底色 + 数字文字 + 右端“优化”药丸。
@@ -6676,23 +6691,54 @@ static void TbRenderBar(HDC dc, int w, int h, const wchar_t* t)
     SelectObject(dc, old);
 }
 
+// 外壳线程：把这一帧画进“未发布”的槽并原子发布。返回 true 表示有新帧可显示（调用方 InvalidateRect）。
+static bool TbPublishFrame(int w, int h, const wchar_t* t)
+{
+    if (w <= 0 || h <= 0) return false;
+    // 界面线程正在从某个槽 BitBlt 时不去动任何槽；等一小会儿，等不到就这一拍不画（下一秒再来）。
+    for (int i = 0; i < 100 && InterlockedCompareExchange(&g_tbBlitActive, 0, 0); i++) Sleep(1);
+    if (InterlockedCompareExchange(&g_tbBlitActive, 0, 0)) return false;
+    int cur = (int)InterlockedCompareExchange(&g_tbPub, 0, 0);
+    int work = (cur == 0) ? 1 : 0;
+    TbFrame* f = &g_tbFrame[work];
+    if (!f->dc || f->w != w || f->h != h)
+    {
+        TbFrameFree(f);
+        HDC sdc = GetDC(NULL);
+        if (sdc)
+        {
+            f->dc = CreateCompatibleDC(sdc);
+            if (f->dc)
+            {
+                f->bm = CreateCompatibleBitmap(sdc, w, h);
+                if (f->bm) { f->old = (HGDIOBJ)SelectObject(f->dc, f->bm); f->w = w; f->h = h; }
+                else { DeleteDC(f->dc); f->dc = NULL; }
+            }
+            ReleaseDC(NULL, sdc);
+        }
+    }
+    if (!f->dc) return false;
+    const ULONGLONG r0 = GetTickCount64();
+    TbRenderBar(f->dc, w, h, t);
+    const ULONGLONG rms = GetTickCount64() - r0;
+    if (rms >= 100) UiLog("taskbar: shell render %llu ms (%dx%d)\n", (unsigned long long)rms, w, h);
+    wcscpy_s(g_tbFrameText, 80, t);
+    g_tbFrameBg = g_tbBg; g_tbFrameFg = g_tbFg; g_tbFrameW = w; g_tbFrameH = h;
+    InterlockedExchange(&g_tbPub, work);
+    return true;
+}
+
 static void TbPaint(void)
 {
     if (!g_tb) return;
     const ULONGLONG paintStart = GetTickCount64();
     // 压力闸（5.10.4）：条子是 Shell_TrayWnd 的子窗，它的重绘要跟 Explorer 的窗口管理打交道。
     // 实测整机算满时这一支 WM_PAINT 吃掉 7125 ms（ui.log: slow msg 0x000F 7125 ms NotchMonTaskBar）。
-    // CPU 到 85% 起就不画了：只把这次重绘验掉（BeginPaint/EndPaint），数字停在上一帧，
-    // 等压力落下去那一拍再重画。少一格数字换不掉一次停顿——这正是这套工具的定义。
-    if (CpuPressed())
+    // CPU 到 85% 起就不画；判据过期（5.10.24 R3）也按压力算；慢画冷却期内（R4）同样不画：
+    // 只清更新区（ValidateRect，不取 DC）。少一格数字换不掉一次停顿——这正是这套工具的定义。
+    if (CpuPressed() || GetTickCount64() < g_tbPaintSlowUntil)
     {
-        // 5.10.25：跳过这一拍连 DC 都不要取。原来用 BeginPaint/EndPaint 把重绘验掉，
-        // 但取 DC 与释放 DC 本身在 win32k 拥塞时照样能堵上数秒；ValidateRect 只是
-        // 清掉更新区，不碰 GDI。条窗背景由自身绘制，这里也不会触发 WM_ERASEBKGND。
-        const ULONGLONG skipStart = GetTickCount64();
         ValidateRect(g_tb, NULL);
-        const ULONGLONG skipMs = GetTickCount64() - skipStart;
-        if (skipMs >= 100) UiLog("taskbar: skipped paint validate %llu ms\n", (unsigned long long)skipMs);
         if (!g_tbPaintSkipped) UiLog("taskbar: paint skipped under pressure; previous frame may be stale\n");
         g_tbPaintSkipped = 1;
         return;
@@ -6701,60 +6747,35 @@ static void TbPaint(void)
     {
         g_tbPaintSkipped = 0;
         UiLog("taskbar: paint resumed after pressure\n");
-        InvalidateRect(g_tb, NULL, FALSE);
     }
 
+    // 界面线程只做一件事：把外壳线程发布的帧 BitBlt 到窗口 DC。不再有 DrawTextW、不再有字体排版。
     PAINTSTRUCT ps; HDC dc = BeginPaint(g_tb, &ps);
-    RECT rc; GetClientRect(g_tb, &rc);
-    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
-    wchar_t t[80]; TbText(t, 80);
-
-    // 离屏缓存（5.10.24）：实测整机算满时这一支 WM_PAINT 单次 4781 ms，时间全落在 DrawTextW
-    //（ui.log: taskbar: paint stages total=4781 fill=0 text=4781 pill=0 end=0 → slow msg 0x000F 4781 ms）。
-    // 文字/尺寸/配色没变时只把缓存位图 BitBlt 上去，WM_PAINT 里不再做字体排版与 GDI 分配；
-    // 变了才重新渲染一次缓存。压力闸仍走上面的跳过分支，两者互不影响。
-    const bool needRender = !g_tbCacheValid || w != g_tbCacheW || h != g_tbCacheH
-                            || wcscmp(t, g_tbCacheText) != 0 || g_tbBg != g_tbCacheBg || g_tbFg != g_tbCacheFg;
-    const ULONGLONG renderStart = GetTickCount64();
-    if (needRender && w > 0 && h > 0)
-    {
-        if (!g_tbCacheDc || w != g_tbCacheW || h != g_tbCacheH)
-        {
-            TbCacheReset();
-            g_tbCacheDc = CreateCompatibleDC(dc);
-            if (g_tbCacheDc)
-            {
-                g_tbCacheBm = CreateCompatibleBitmap(dc, w, h);
-                if (g_tbCacheBm)
-                {
-                    g_tbCacheOld = (HBITMAP)SelectObject(g_tbCacheDc, g_tbCacheBm);
-                    g_tbCacheW = w; g_tbCacheH = h;
-                }
-                else { DeleteDC(g_tbCacheDc); g_tbCacheDc = NULL; }
-            }
-        }
-        if (g_tbCacheDc)
-        {
-            TbRenderBar(g_tbCacheDc, w, h, t);
-            wcscpy_s(g_tbCacheText, 80, t);
-            g_tbCacheBg = g_tbBg; g_tbCacheFg = g_tbFg;
-            g_tbCacheValid = true;
-        }
-        else
-        {
-            TbRenderBar(dc, w, h, t);     // 缓存建不起来（GDI 句柄耗尽）：退回直画，行为同旧版
-        }
-    }
-    const ULONGLONG renderMs = GetTickCount64() - renderStart;
+    const int idx = (int)InterlockedCompareExchange(&g_tbPub, 0, 0);
+    int bw = 0, bh = 0;
     const ULONGLONG blitStart = GetTickCount64();
-    if (g_tbCacheValid && g_tbCacheDc) BitBlt(dc, 0, 0, w, h, g_tbCacheDc, 0, 0, SRCCOPY);
+    if ((idx == 0 || idx == 1) && g_tbFrame[idx].dc)
+    {
+        TbFrame* f = &g_tbFrame[idx];
+        InterlockedExchange(&g_tbBlitActive, 1);
+        bw = f->w; bh = f->h;
+        BitBlt(dc, 0, 0, bw, bh, f->dc, 0, 0, SRCCOPY);
+        InterlockedExchange(&g_tbBlitActive, 0);
+    }
     const ULONGLONG blitMs = GetTickCount64() - blitStart;
     EndPaint(g_tb, &ps);
     const ULONGLONG paintMs = GetTickCount64() - paintStart;
     if (paintMs >= 100)
-        UiLog("taskbar: paint stages total=%llu render=%llu blit=%llu ms cached=%d\n",
-              (unsigned long long)paintMs, (unsigned long long)renderMs,
-              (unsigned long long)blitMs, needRender ? 0 : 1);
+        UiLog("taskbar: paint stages total=%llu blit=%llu ms frame=%d (%dx%d)\n",
+              (unsigned long long)paintMs, (unsigned long long)blitMs, idx, bw, bh);
+    if (paintMs >= 250)
+    {
+        ULONGLONG cool = paintMs * 6;
+        if (cool < 2000) cool = 2000;
+        if (cool > 30000) cool = 30000;
+        g_tbPaintSlowUntil = GetTickCount64() + cool;
+        UiLog("taskbar: slow paint %llu ms, back off %llu ms\n", (unsigned long long)paintMs, (unsigned long long)cool);
+    }
 }
 
 // 算出该在哪、要不要挂到任务栏上；返回 false 表示任务栏当前不可见（自动隐藏/全屏）
@@ -6768,6 +6789,7 @@ static bool TbLayout(void)
         if (g_tb && IsWindowVisible(g_tb)) ShowWindow(g_tb, SW_HIDE);
         return false;
     }
+    const DWORD lk0 = GetTickCount();
     HWND tk = SysTaskbar();
     if (!tk || !IsWindowVisible(tk)) return false;
 
@@ -6775,6 +6797,7 @@ static bool TbLayout(void)
     RECT rcTray = rcBar;
     HWND tray = FindWindowExW(tk, NULL, L"TrayNotifyWnd", NULL);
     if (tray) GetWindowRect(tray, &rcTray);
+    g_tbLkMs = GetTickCount() - lk0;
 
     int barH = rcBar.bottom - rcBar.top;
     if (barH <= 0) barH = g_tbH;
@@ -6810,7 +6833,9 @@ static bool TbLayout(void)
         RECT want = { pt.x, pt.y, pt.x + g_tbW, pt.y + g_tbH };
         if (!g_tbLaid || g_tbLastParent != tk || !EqualRect(&want, &g_tbLast) || !IsWindowVisible(g_tb))
         {
+            const DWORD sp0 = GetTickCount();
             SetWindowPos(g_tb, HWND_TOP, pt.x, pt.y, g_tbW, g_tbH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            g_tbSpMs = GetTickCount() - sp0;
             g_tbLast = want; g_tbLastParent = tk; g_tbLaid = true;
         }
     }
@@ -6843,8 +6868,10 @@ static bool TbLayout(void)
         RECT want = { px, py, px + pw, py + ph };
         if (!g_tbLaid || g_tbLastParent != NULL || !EqualRect(&want, &g_tbLast) || !IsWindowVisible(g_tb))
         {
+            const DWORD sp0 = GetTickCount();
             SetWindowPos(g_tb, HWND_TOPMOST, px, py, pw, ph,
                          SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            g_tbSpMs = GetTickCount() - sp0;
             g_tbLast = want; g_tbLastParent = NULL; g_tbLaid = true;
         }
     }
@@ -6982,6 +7009,7 @@ static void TbTick(void)
     int availMB = AvailPhysMB();
     bool pressed = CpuPressed();
     bool deferShell = OptPressureGate(pressed, availMB); // 复用同一压力判据，低内存时不碰 Explorer 窗口
+    g_tbLkMs = 0; g_tbSpMs = 0;
     DWORD tk0 = GetTickCount();      // 分段探针（5.10.4）：闸门是开的那一拍要能说出卡在哪一句
     DWORD tkEnsure = 0, tkTaskbar = 0, tkRaise = 0, tkLayout = 0;
     if (deferShell && !g_tbVisibilityDeferred)
@@ -7000,6 +7028,18 @@ static void TbTick(void)
         TbRaise(true);
     if (!deferShell)
     {
+        // 5.10.24 R4：DPI/配色变化的字体重建、定宽测量与重排都放到这条外壳线程里做，
+        // 界面线程的 WM_DPICHANGED / WM_SETTINGCHANGE 只置位，不再在里面 GetDC(NULL)/SetWindowPos。
+        if (InterlockedCompareExchange(&g_tbFontDirty, 0, 0))
+        {
+            InterlockedExchange(&g_tbFontDirty, 0);
+            TbFontMake(); TbMeasure(); g_tbLaid = false;
+        }
+        if (InterlockedCompareExchange(&g_tbColorDirty, 0, 0))
+        {
+            InterlockedExchange(&g_tbColorDirty, 0);
+            TbPickColors();
+        }
         if (!TbEnsure()) return;
         tkEnsure = GetTickCount() - tk0;
 
@@ -7037,22 +7077,24 @@ static void TbTick(void)
         }
     }
     wchar_t t[80]; TbText(t, 80);
-    static wchar_t last[80] = L"";
-    bool textChanged = wcscmp(t, last) != 0;
-    if (textChanged) wcscpy_s(last, 80, t);
-    if (textChanged && deferShell) g_tbTextMeasureDirty = true;
-    if (!deferShell && (textChanged || g_tbTextMeasureDirty))
+    if (!deferShell && g_tb && g_showMode == 1)
     {
-        TbMeasure();
-        TbLayout();
-        if (g_tb) InvalidateRect(g_tb, NULL, FALSE);
-        g_tbTextMeasureDirty = false;
+        // 5.10.24 R4：外壳线程负责把这一帧画进离屏槽（界面线程里不再有 DrawTextW）。
+        // 文字/尺寸/配色与上一帧一致就不重画；有变化才重画并通知界面线程来取这一帧。
+        RECT rc; GetClientRect(g_tb, &rc);
+        const int w = rc.right - rc.left, h = rc.bottom - rc.top;
+        const int pub = (int)InterlockedCompareExchange(&g_tbPub, 0, 0);
+        const bool need = pub < 0 || w != g_tbFrameW || h != g_tbFrameH
+                          || wcscmp(t, g_tbFrameText) != 0 || g_tbBg != g_tbFrameBg || g_tbFg != g_tbFrameFg;
+        if (need && w > 0 && h > 0 && TbPublishFrame(w, h, t))
+            InvalidateRect(g_tb, NULL, FALSE);
     }
     DWORD tkAll = GetTickCount() - tk0;
     if (tkAll >= 200)
-        UiLog("slow tickbreak %lu ms（ensure=%lu taskbar=%lu raise=%lu layout=%lu pressed=%d）\n",
+        UiLog("slow tickbreak %lu ms（ensure=%lu taskbar=%lu raise=%lu layout=%lu lk=%lu setpos=%lu pressed=%d）\n",
               (unsigned long)tkAll, (unsigned long)tkEnsure, (unsigned long)tkTaskbar,
-              (unsigned long)tkRaise, (unsigned long)tkLayout, pressed ? 1 : 0);
+              (unsigned long)tkRaise, (unsigned long)tkLayout, (unsigned long)g_tbLkMs,
+              (unsigned long)g_tbSpMs, pressed ? 1 : 0);
 }
 
 // 任务栏外壳线程：TbTick 里的 TbEnsure/SysTaskbar/遮挡遍历/SetWindowPos 都是跨进程 Explorer 调用，
@@ -7135,7 +7177,9 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DPICHANGED:
         g_dpi = (int)HIWORD(w);
         if (g_dpi < 96) g_dpi = 96;
-        TbFontMake(); TbMeasure(); TbLayout(); g_tbCacheValid = false; InvalidateRect(h, NULL, FALSE);
+        // 5.10.24 R4：界面线程只置位。字体重建、定宽测量与 SetWindowPos 都在外壳线程里做
+        //（以前这一支在 UI 线程直接 GetDC(NULL)+GetTextExtent+SetWindowPos，满负载时可被拖数秒）。
+        InterlockedExchange(&g_tbFontDirty, 1);
         return 0;
     case WM_DISPLAYCHANGE:
         UiLog("taskbar: display change %dx%d, relay\n", (int)LOWORD(l), (int)HIWORD(l));
@@ -7143,7 +7187,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
         TbShow();
         return 0;
     case WM_SETTINGCHANGE:
-        TbPickColors(); TbLayout(); g_tbCacheValid = false; InvalidateRect(h, NULL, FALSE);
+        InterlockedExchange(&g_tbColorDirty, 1);
         return 0;
     case WM_DESTROY:
         return 0;
@@ -7816,7 +7860,11 @@ static volatile LONG g_sampStage = 0;     // 退出超时时点名：1 轮询/2 
 
 static DWORD WINAPI SampleThreadProc(LPVOID)
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // 5.10.24 R4：BELOW_NORMAL 在宿主 100% CPU 时被饿到 3 秒以上（过夜 191 分钟里 715 条
+    // slow sampler、≥3 s 184 条、最大 12985 ms）。这条线程每拍只做 1 次 GetSystemTimes/内存/
+    // 共享内存读 + 一次 MSR 读，工作量不增，抬到 ABOVE_NORMAL（与界面线程/看门狗同级）
+    // 只是让 1 Hz 的短活先于宿主那几千个普通优先级的忙线程拿到时间片。
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     DWORD next = GetTickCount();
     bool first = true;
     for (;;)
@@ -7892,7 +7940,7 @@ static void SampleThreadStart(void)
         CloseHandle(g_evSampReady); g_evSampReady = NULL;
         return;
     }
-    UiLog("sampler: started (1 s cadence, below-normal; 界面线程不再做系统查询)\n");
+    UiLog("sampler: started (1 s cadence, above-normal; 界面线程不再做系统查询)\n");
 }
 
 static bool SampleThreadStop(void)

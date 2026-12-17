@@ -28,6 +28,7 @@ Copy-Item (Join-Path $Root 'IdleScan.ps1')      (Join-Path $Pl 'IdleScan.ps1')  
 Copy-Item (Join-Path $Root 'README.md')         (Join-Path $Pl 'README.md')         -Force
 Copy-Item (Join-Path $Root 'tools\setup-ui-task.ps1') (Join-Path $Pl 'tools\setup-ui-task.ps1') -Force
 Copy-Item (Join-Path $Root 'setup-optimize-task.ps1') (Join-Path $Pl 'setup-optimize-task.ps1') -Force
+Copy-Item (Join-Path $Root 'IntelMSR.bin') (Join-Path $Pl 'IntelMSR.bin') -Force
 
 # --- 安装包 ---
 $windres = 'E:\app\MinGW\bin\windres.exe'
@@ -55,7 +56,7 @@ New-Item -ItemType Directory -Path (Join-Path $st 'tools') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $st 'diag')  -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $st 'bin')   -Force | Out-Null
 
-foreach ($f in 'NotchMon.exe','NotchMonSens.exe','NotchMonGuard.exe','Optimize.ps1','IdleScan.ps1','README.md','setup-optimize-task.ps1','setup-ui.bat','uninstall.ps1','idle-test.ps1','NotchMon.ini') {
+foreach ($f in 'NotchMon.exe','NotchMonSens.exe','NotchMonGuard.exe','Optimize.ps1','IdleScan.ps1','README.md','setup-optimize-task.ps1','setup-ui.bat','uninstall.ps1','idle-test.ps1','NotchMon.ini','IntelMSR.bin') {
     $src = Join-Path $Root $f
     if (Test-Path -LiteralPath $src) { Copy-Item $src (Join-Path $st $f) -Force }
 }

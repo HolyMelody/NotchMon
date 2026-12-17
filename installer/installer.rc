@@ -10,3 +10,4 @@
 109 RCDATA "..\\dist\\payload\\tools\\setup-guard-task.ps1"
 110 RCDATA "..\\dist\\payload\\nm.exe"
 
+111 RCDATA "..\\dist\\payload\\IntelMSR.bin"

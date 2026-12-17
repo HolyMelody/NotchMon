@@ -162,6 +162,11 @@ static bool CpuPressed(void)
     if (g_cpuEma >= 85.0) return true;
     DWORD now = GetTickCount();
     DWORD at  = (DWORD)g_cpuInstAt;
+    // 5.10.25：闸门的输入本身也会被饿死。采样线程是 BELOW_NORMAL，整机算满时它常被拖住
+    // 3 秒以上（ui.log: slow sampler 5375 ms），此刻 g_cpuInst 过期、EMA 还没爬过 85%，
+    // 闸门在最不该开的时候开着——实测 13 s 那一次 WM_PAINT 就是这么进去的。
+    // 判据过期 = 拿不到“现在不忙”的证据，按压力处理；下一次采样（1 Hz）回来自然放行。
+    if (at && (DWORD)(now - at) >= 3000) return true;
     if (at && (DWORD)(now - at) < 3000)
     {
         if ((double)InterlockedCompareExchange(&g_cpuInst, 0, 0) / 10.0 >= 85.0) return true;
@@ -6599,18 +6604,30 @@ static void TbFontMake(void)
 
 static int g_tbPillW = 0;      // 右端"优化"药丸宽度，TbMeasure 里定
 
+// 5.10.25：条宽按“最长可能出现的一行”定死，不再跟着当前文字每秒变。
+// 原来文字一变宽（CPU 9%→100%、可用 9.9G→10.0G）就重测、重排，于是外壳线程每秒
+// 一次 SetWindowPos 到 Explorer 的子窗上，整机算满时那次同步调用能堵 4.7 秒
+//（ui.log: slow tickbreak … layout=4750 ms）。定宽之后重排只在 DPI/字体/任务栏几何变化时发生。
 static void TbMeasure(void)
 {
     if (!g_tbFont) TbFontMake();
-    wchar_t t[80]; TbText(t, 80);
+    static const wchar_t* kMax[] = {
+        L"CPU 100% · 内存 100% · 100℃ · 可用 10.0G",
+        L"系统数据延迟 · CPU / 内存未刷新",
+    };
     HDC dc = GetDC(NULL);
     HGDIOBJ old = SelectObject(dc, g_tbFont);
-    SIZE sz = { 0, 0 };
-    GetTextExtentPoint32W(dc, t, (int)wcslen(t), &sz);
+    int maxCx = 0;
+    for (int i = 0; i < 2; i++)
+    {
+        SIZE sz = { 0, 0 };
+        GetTextExtentPoint32W(dc, kMax[i], (int)wcslen(kMax[i]), &sz);
+        if (sz.cx > maxCx) maxCx = sz.cx;
+    }
     SelectObject(dc, old);
     ReleaseDC(NULL, dc);
     g_tbPillW = PX(48);
-    g_tbW = sz.cx + PX(20) + g_tbPillW;
+    g_tbW = maxCx + PX(20) + g_tbPillW;
     if (g_tbW < PX(150)) g_tbW = PX(150);
 }
 
@@ -6669,11 +6686,13 @@ static void TbPaint(void)
     // 等压力落下去那一拍再重画。少一格数字换不掉一次停顿——这正是这套工具的定义。
     if (CpuPressed())
     {
+        // 5.10.25：跳过这一拍连 DC 都不要取。原来用 BeginPaint/EndPaint 把重绘验掉，
+        // 但取 DC 与释放 DC 本身在 win32k 拥塞时照样能堵上数秒；ValidateRect 只是
+        // 清掉更新区，不碰 GDI。条窗背景由自身绘制，这里也不会触发 WM_ERASEBKGND。
         const ULONGLONG skipStart = GetTickCount64();
-        PAINTSTRUCT ps0; ZeroMemory(&ps0, sizeof(ps0));
-        BeginPaint(g_tb, &ps0); EndPaint(g_tb, &ps0);
+        ValidateRect(g_tb, NULL);
         const ULONGLONG skipMs = GetTickCount64() - skipStart;
-        if (skipMs >= 100) UiLog("taskbar: skipped paint drain %llu ms\n", (unsigned long long)skipMs);
+        if (skipMs >= 100) UiLog("taskbar: skipped paint validate %llu ms\n", (unsigned long long)skipMs);
         if (!g_tbPaintSkipped) UiLog("taskbar: paint skipped under pressure; previous frame may be stale\n");
         g_tbPaintSkipped = 1;
         return;

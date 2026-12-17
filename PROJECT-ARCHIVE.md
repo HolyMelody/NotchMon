@@ -214,3 +214,64 @@ NotchMon 是一套基于控制论的动态优化系统（程序设定动态）�
 
 整应用启动/退出验收（生产实例 pid 17784 持有单实例互斥，未停它）；真实 `paired` 记录仍为零（观察窗内无真实 mouse_down）；UI/采集线程尚未实际调用 `ExpActSetResponse`／`ExpRespRecordPair`；D3 通道未进主链接、面板自绘 ack 未接 `uiPaintQpc`；内存动作总闸仍关闭；未部署 `D:\Wu`；工具链 zip 与 `tmp/` 残留未清理；五个 `codex/*` 分支仍只有本地提交。
 
+## 2026-12-17 优化六条 · 集成分支 · 统一构建 · 部署 · 实机温度与 30 分钟同负载复测
+
+### 六条工作流（均基于 `754c66a`，仅本地提交）
+
+| 工作流 | 分支 / 提交 | 内容 |
+| --- | --- | --- |
+| 数据新鲜度与温度 | `codex/opt-fresh-20261217` @`007e05c` | `nm_status.h` 新增 `temp_err_code`/`temp_err_reason`/`taskbar_deferred`/`budget_cut`；Sens 七类 errCode、5 s 重试、Tjmax 回落 100；采样 600 ms 预算 `SAMP_BUDGET_MS`；TbTick 迁到 BELOW_NORMAL 外壳线程 `TbShellStart/TbShellStop`；installer 文件表补 `IntelMSR.bin` |
+| 退出稳健性 | `codex/opt-shutdown-20261217` @`da0610d` | `JoinOwnedByDeadline` + `kExitTotalBudgetMs=15000`；`g_sampStage` 1–7 与 `g_sampQuit`/`g_ioQuit` 中段检查；AppWorkersStop 两轮 join |
+| 自耗与卡顿 | `codex/opt-perf-20261217` @`32e134e` | `OptElevatedRefresh` 30 s 限频；`ExpRecentActionsImpl` size+mtime 缓存 |
+| UI 设计审查（HIG） | `codex/opt-ui-hig-20261217` @`f87ebcd` | `COL_DIM`、`nm_format_text` 的 `if (esrc[0])` 与“温度暂无”、`docs/design-tokens.md`、`docs/design-review-hig.md` |
+| 响应测量接线 + D3 | `codex/opt-resp-wire-20261217` @`2a3cfbd` | `nm_resp_wire.*`、`nm_resp_d3c*`；`RespWireBegin` 于 1984/2044/3678 行（DeepStartIo/StartScriptDirect/OptFastThread/AccFlushIo），`RespWireSettle` 于 3753/7563，`RespWirePaintAck` 于 `nm_panel.cpp:2774`；`NM_MEMORY_ACTIONS_ENABLED` 保持 0 |
+| 配对观测验收 | 纯证据（无分支无提交） | `preserved/opt-paired-20261217/`（receipt.json、验收报告.md）：窗口内无完成信号，不回填 `t_done`，`matched` 候选仍为零 |
+
+### 集成分支与构建
+
+- `codex/opt-integrate-20261217`（工作树 `preserved/opt-integrate-20261217/work`）按 fresh → shutdown → perf → ui-hig → resp-wire 顺序 `--no-ff` 合并：`5a0f265`（无冲突）→ `a429fd1`（`src/NotchMon.cpp` 两处：600 ms 预算叠加 `g_sampStage` 与中段 quit 检查；`TbShellStop` 以 `tbShellOk` 并入两轮 deadline，日志加 `tbshell=%d`）→ `a808c00` → `9dc6e45`（`src/nm_status.h` 保留 `nm_sens_reason` 与 `if (esrc[0])` 条件输出）→ `6a5656f`。
+- 统一构建：单 g++ 串行、`-O2 -s -static -municode`，4 产物 rc=0、0 warning、0 error，导入表仅系统 DLL。R1（`6a5656f`）NotchMon.exe `3ad68aab…1ed2`（1,442,304 B）、nm.exe `2ca096aa…440b`、NotchMonSens.exe `1479510c…bebf`、NotchMonGuard.exe `f21bbc4d…dd45`。
+- 门禁三轮一致：C++ 自测 10/10（基线 8 + resp-d3c 2），R1 另跑 status-selftest 6032 checks PASS；Python 回归 6/6 首跑无超时。
+
+### 部署与温度验收（通过）
+
+- 备份：5.10.23 → `D:\Wu\NotchMon\diag\rollback-5.10.23-before-opt-20261217\`（NotchMon.exe `bfc17c07…390f` 695,808 B）；其后每轮部署前把上一轮存入 `rollback-opt-round1-20261217`、`rollback-opt-round2-20261217`。
+- 载荷 4 exe + `IntelMSR.bin`（5,452 B，sha `30a5a302…ce12`）。生产目录此前无此文件，正是 `temp_source=none` 的直接现场原因（reader.log `PawnIO open/blob failed`，Sens errCode 4）。PawnIO 服务本已 RUNNING，未装驱动、未重启整机。`schtasks /end` 两任务后 `/run` 重启。
+- 首次实机温度通过：`nm.exe status --json` 得 `temp_ok:true`、`temp_c` 45–47、`temp_source:"sens"`、`temp_err_code:0`；`reader.log` 有 `PawnIO open + blob loaded; Tjmax=100 ratio=31` 与 t01–t18 的 `198=0x000017C200001100`（0x198 倍频 1700 MHz），无 PawnIO/blob 报错。当前在线 R3：NotchMon pid 2712、NotchMonSens pid 7240（21:00 启动），NotchMon.exe sha `33acdc77…c510`。
+
+### 30 分钟同负载对比（三轮实跑）
+
+| 指标 | 改前基线（40 min） | R1（31 min） | R2（31 min） | R3（31 min，最终） |
+| --- | --- | --- | --- | --- |
+| ui stall | 14 次 2.0–2.5 s | 3 次 2062–2438 ms | 1 次 2079 ms | **0** |
+| slow msg 0x000F 最大 | 7734 ms | 4781 ms | 13063 ms（blit 7125） | **0 条** |
+| slow sampler | 230+，2782–5812 ms | 150，329–18375 | 181，312–5968（p50 844） | 42，344–5875（p50 906） |
+| slow sample 最大 | 52250 ms | 63672 ms | 9500 ms | **2375 ms** |
+| slow tickbreak/timer12 最大 | 13031 ms | 19016 ms | 10593 ms | 4750 ms（均在外壳线程） |
+| watchdog delayed | 最大 5296 ms | 1 次 5921 | 6 次 3062–5687 | 2 次 3282/3547 |
+| 快照年龄 p50/p95/max | 844 起；ledger 9765；queue 9781 | 953/4922/11641 | 766/4672/7828 | **594/1907/9734** |
+| 快照年龄 <2 s 占比 | — | 74.05% | 78.82% | **94.94%**（fresh 98.88%） |
+| 自耗 CPU（单核） | 约 0.5% | 0.462% | 0.499% | 0.612%（sens 0.005%） |
+| 温度 | none | 158/158，45–47℃ | 170/170，42–46℃ | 178/178，40–46℃，sens |
+| 主机 CPU p50/p95/max | — | 78.2/92.2/98.8 | 78.5/89.9/97.7 | 72.7/92.5/100 |
+
+负荷注记：R3 窗口主机 CPU 中位 72.7% 略低于 R1/R2 的约 78，但 p95 92.5%、峰值 100%，178 样本中 116 个为 heavy 场景。
+
+### 两轮追加调优（同分支本地提交）
+
+- R2 `79a181e`：任务栏条离屏缓存（`TbCacheReset`/`TbRenderBar` + `TbPaint` 单次 BitBlt，DPI/设置变化与退出失效）。文字排版耗时归零（`render=0`），但唯一一次重绘 `total=13063 blit=7125`——饱和主机上 win32k 的 BitBlt 与取/释放 DC 被拉长；且采样线程被饿死 >3 s 使 `g_cpuInst` 过期、EMA 未过 85%，压力闸在最不该开的一拍开着。构建 sha：NotchMon.exe `9fcef4e8…8fc2`、nm.exe `80d727cb…9508`、NotchMonSens.exe `3fc4d522…816c`、NotchMonGuard.exe `34206d91…0365`。
+- R3 `cf6b580`：`CpuPressed` 判据过期（>3 s 无采样）即按压力处理；跳过拍改 `ValidateRect(NULL)` 不取 DC；`TbMeasure` 按最长可能文本定宽，消除每秒一次跨进程 `SetWindowPos`（R2 `slow tickbreak … layout=4750`）。构建 sha：NotchMon.exe `33acdc77…c510`（1,442,816 B）、nm.exe `518f6d30…ea8c`、NotchMonSens.exe `f83c6e8a…e270`、NotchMonGuard.exe `a75d923c…4909`；C++ 10/10、Python 6/6 PASS 后部署。R3 结果：0 次 ui stall、0 条 slow msg、slow sample 最大 2375 ms、<2 s 占比 94.94%。
+
+### 回滚
+
+```
+schtasks /end /tn NotchMonSens ; schtasks /end /tn NotchMonUI
+copy /Y D:\Wu\NotchMon\diag\rollback-opt-round2-20261217\* D:\Wu\NotchMon\
+schtasks /run /tn NotchMonSens ; schtasks /run /tn NotchMonUI
+```
+
+回 5.10.23 把目录换成 `diag\rollback-5.10.23-before-opt-20261217\`；`IntelMSR.bin` 可保留。回执与报告：`preserved/opt-integrate-20261217/receipt.json`、`report.md`；原始采集 `out/run30`、`out/run30-r2`、`out/run30-r3`。
+
+### 仍开放（2026-12-17 21:40 更新）
+
+hwsm-selftest 入口 wmain 链接失败（非门禁）；resp-wire 的 D3 端到端未在真实动作链路取证（t_input/t_fg/t_show 恒 −1，面板 ack 与 75 s 结算窗口解耦）；配对观测无完成信号不回填 `t_done`；installer 实打包是否携带 `IntelMSR.bin` 未确认；生产缺 Optimize.ps1/IdleScan.ps1 等 installer 其余载荷（历史即如此，未拷）；`NM_VER_STR` 仍为 5.10.23；R3 自耗 0.612% 单核略高于基线约 0.5%；全部 `codex/*` 分支仍只有本地提交。

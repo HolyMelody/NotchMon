@@ -54,6 +54,10 @@ typedef struct NmStatus
     int32_t queue, uiResponseMs;
     uint32_t queueTick, uiResponseTick, uiPendingTick, uiResponseN, uiResponseMax;
     uint32_t samplerTick, samplerWorkMs;
+    uint32_t sensErrCode;        // 0=ok；1 dll；2 exports；3 open；4 blob missing；5 blob bad；6 load rc；7 read fail
+    char     sensErrReason[64];
+    uint32_t tbDeferred;         // 压力下任务栏可见性检查被推迟（显式降级态）
+    uint32_t sampCut;            // 采样预算截断次数（保留上一拍好值）
     LONG sequence; // 单写者：奇数=正在写；必须放末尾，读者校验前后序号
 } NmStatus;
 
@@ -136,11 +140,29 @@ static inline const wchar_t* nm_scene_tag(const NmStatus* s)
     return nm_scene_valid(s) ? tags[s->scene] : L"unknown";
 }
 
-// ---------------- 温度：Sens 主路（MSR）读不到才认“没有” ----------------
-typedef struct NmSens { double tempC; double freqMHz; uint32_t valid, stamp, magic; } NmSens;
-
-static double nm_sens_temp(void)
+// 温度读不到时的人话原因（对应传感器 errCode）；拿不到传感器映射时回落“无”
+static inline const wchar_t* nm_sens_reason(uint32_t code)
 {
+    switch (code)
+    {
+    case 1: return L"温度驱动库加载失败";
+    case 2: return L"温度驱动导出缺失";
+    case 3: return L"温度驱动打开失败";
+    case 4: return L"MSR 固件缺失";
+    case 5: return L"MSR 固件损坏";
+    case 6: return L"固件加载失败";
+    case 7: return L"MSR 读取出错";
+    default: return L"无";
+    }
+}
+
+// ---------------- 温度：Sens 主路（MSR）读不到才认“没有” ----------------
+typedef struct NmSens { double tempC; double freqMHz; uint32_t valid, stamp, magic, errCode; char errReason[64]; } NmSens;
+
+static double nm_sens_temp(uint32_t* errCode, char* errReason, size_t reasonCap)
+{
+    if (errCode) *errCode = 0;
+    if (errReason && reasonCap) errReason[0] = 0;
     HANDLE h = OpenFileMappingW(FILE_MAP_READ, FALSE, NM_SENS_MAP);
     if (!h) return 0.0;
     void* p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, sizeof(NmSens));
@@ -149,7 +171,16 @@ static double nm_sens_temp(void)
     memcpy(&s, p, sizeof(s));
     UnmapViewOfFile(p);
     CloseHandle(h);
-    if (s.magic != NM_SENS_MAGIC || s.valid != 1) return 0.0;
+    if (s.magic != NM_SENS_MAGIC) return 0.0;
+    if (errCode) *errCode = s.errCode;
+    if (errReason && reasonCap)
+    {
+        size_t n = strnlen(s.errReason, sizeof(s.errReason));
+        if (n >= reasonCap) n = reasonCap - 1;
+        memcpy(errReason, s.errReason, n);
+        errReason[n] = 0;
+    }
+    if (s.valid != 1) return 0.0;
     if (s.tempC <= 1.0 || s.tempC >= 125.0) return 0.0;
     return s.tempC;
 }
@@ -197,7 +228,7 @@ static void nm_collect_self(NmStatus* s)
         s->availMB    = ms.ullAvailPhys / 1048576.0;
     }
 
-    s->tempSens = nm_sens_temp();
+    s->tempSens = nm_sens_temp(&s->sensErrCode, s->sensErrReason, sizeof(s->sensErrReason));
     s->sensValid = s->tempSens > 0.0 ? 1u : 0u;
     s->tempPkg = 0.0;
     s->ledPagesIn = -1;
@@ -294,7 +325,7 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
     double pct = s->memTotalGB > 0 ? (s->memUsedGB / s->memTotalGB * 100.0) : 0.0;
     double tp = s->tempPkg > 0 ? s->tempPkg : s->tempSens;
     const wchar_t* show = s->showMode == 0 ? L"刘海条" : (s->showMode == 1 ? L"任务栏" : L"不显示");
-    const wchar_t* esrc = s->tempPkg > 0 ? L"HWiNFO" : (s->tempSens > 0 ? L"Sens(MSR)" : L"无");
+    const wchar_t* esrc = s->tempPkg > 0 ? L"HWiNFO" : (s->tempSens > 0 ? L"Sens(MSR)" : nm_sens_reason(s->sensErrCode));
 
     wchar_t t1[64];
     if (tp > 0) swprintf_s(t1, 64, L"%.0f℃", tp);
@@ -394,6 +425,7 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         L"\"cpu_sample_age_ms\":%lld,\"scene\":{\"tag\":\"%ls\",\"valid\":%ls,\"age_ms\":%lld,\"source\":\"heuristic_v1\"},"
         L"\"mem_total_gb\":%.2f,\"mem_used_gb\":%.2f,\"mem_pct\":%.1f,\"avail_mb\":%.0f,"
         L"\"temp_ok\":%ls,\"temp_c\":%.1f,\"temp_source\":\"%hs\",\"temp_pkg_c\":%.1f,\"temp_sens_c\":%.1f,"
+        L"\"temp_err_code\":%u,\"temp_err_reason\":\"%hs\","
         L"\"cores_c\":[",
         nm_source_str(s, fresh), NM_VER_STR, age,
         s->uiRunning ? bTrue : bFalse, fresh ? bTrue : bFalse,
@@ -402,7 +434,8 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         s->cpu, s->cpuEma,
         nm_age(s->cpuTick), nm_scene_tag(s), nm_scene_valid(s) ? bTrue : bFalse, nm_age(s->sceneTick),
         s->memTotalGB, s->memUsedGB, pct, s->availMB,
-        tempOk ? bTrue : bFalse, tp, tsrc, s->tempPkg, s->tempSens);
+        tempOk ? bTrue : bFalse, tp, tsrc, s->tempPkg, s->tempSens,
+        s->sensErrCode, s->sensErrReason);
 
     int nc = 0;
     for (int i = 0; i < (int)s->hwNCore && i < NM_CORES_MAX; i++)
@@ -423,7 +456,7 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         L"\"handles\":{\"gdi\":%lu,\"user\":%lu},"
         L"\"queue\":{\"value\":%d,\"valid\":%ls,\"age_ms\":%lld},"
         L"\"self_response\":{\"last_ms\":%lld,\"valid\":%ls,\"age_ms\":%lld,\"pending_age_ms\":%lld,\"window_ms\":60000,\"count\":%lu,\"max_ms\":%lld},"
-        L"\"sampler\":{\"last_work_ms\":%lld,\"age_ms\":%lld},"
+        L"\"sampler\":{\"last_work_ms\":%lld,\"age_ms\":%lld,\"taskbar_deferred\":%u,\"budget_cut\":%u},"
         L"\"top\":[",
         fresh && nm_ledger_age(s) >= 0 && nm_ledger_age(s) < 30000 ? bTrue : bFalse,
         s->ledAvailMB, s->ledStandbyMB, s->ledFreeZeroMB,
@@ -439,7 +472,8 @@ static void nm_format_json(const NmStatus* s, int fresh, const NmProc* procs, in
         fresh && s->uiResponseTick && nm_age(s->uiResponseTick) < 5000 ? bTrue : bFalse,
         nm_age(s->uiResponseTick), nm_age(s->uiPendingTick),
         (unsigned long)s->uiResponseN, s->uiResponseN ? (long long)s->uiResponseMax : -1LL,
-        s->samplerTick ? (long long)s->samplerWorkMs : -1LL, nm_age(s->samplerTick));
+        s->samplerTick ? (long long)s->samplerWorkMs : -1LL, nm_age(s->samplerTick),
+        s->tbDeferred, s->sampCut);
     wcscat_s(b, 4096, tail);
 
     for (int i = 0; i < np; i++)

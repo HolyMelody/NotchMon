@@ -49,6 +49,8 @@ struct SensData
     uint32_t valid;
     uint32_t stamp;
     uint32_t magic;
+    uint32_t errCode;    // 0=ok；1 dll；2 exports；3 open；4 blob missing；5 blob bad；6 load rc；7 read fail
+    char     errReason[64];
 };
 
 // ---------------- 常量（全部是 144dpi 下的物理像素，实际值走 PX() 缩放） ----------------
@@ -235,6 +237,8 @@ static SensData* g_sens = NULL;
 static uint32_t g_stampSeen = 0;
 static DWORD    g_stampChangeAt = 0;
 static bool     g_sensStale = false;
+static uint32_t g_sensErrCode = 0;
+static char     g_sensErrReason[64] = { 0 };
 
 // 排版
 static int   g_pt10 = 120;            // 字号（0.1pt），实测自适应
@@ -303,6 +307,9 @@ static bool     g_optHasState = false;      // 投递前这个文件是否存在
 #define WM_NM_LABDONE (WM_APP + 6)     // 实验台后台文件操作完成
 static NmResponse g_response;
 static DWORD g_sampBeat = 0, g_sampLastMs = 0; // 采样线程唯一所有者
+static volatile LONG g_sampCut = 0;             // 本轮采样超预算截断次数
+static bool g_tbVisibilityDeferred = false;    // 压力期间跳过窗口/遮挡检查，恢复后补查
+#define SAMP_BUDGET_MS 600                      // 单轮采样预算：超时跳过剩余重活
 
 struct NmProgInfo
 {
@@ -434,6 +441,8 @@ static volatile LONG g_uiTimer = 0;         // 正在处理的最后一条 WM_TI
 static volatile LONG g_uiInPaint = 0;       // 1 = 正卡在绘制里
 static volatile LONG g_shutdown = 0;
 static HANDLE g_evShutdown = NULL, g_thLedger = NULL, g_thWatch = NULL, g_thRefresh = NULL, g_thFast = NULL;
+static HANDLE g_evTbShell = NULL, g_thTbShell = NULL;
+static LONG  g_tbShellQuit = 0;
 static bool ShuttingDown(void) { return InterlockedCompareExchange(&g_shutdown, 0, 0) != 0; }
 
 // 按 DPI 缩放（基线 144）
@@ -653,6 +662,9 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 // 只写日志，不动界面、不杀进程 —— 取证用的，不是自愈用的。
 static DWORD WINAPI UiWatchThread(LPVOID)
 {
+    // 看门狗只做时间戳比对，几乎不占 CPU；抬到 ABOVE_NORMAL，避免整机算满时它自己被饿，
+    // 把“我没被调度”误记成“界面停了”。
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     // 5.10.4 修正：原来靠“计数有没有变”判停摆，而这条看门狗自己也是普通优先级线程，
     // 整机被算满时它会被延后调度 10 秒以上——于是把“我没看到”记成“界面停了 61 秒”，
     // 量出来的数是假的（同一段 ui.log 里 Responding 一直是 True）。
@@ -775,6 +787,8 @@ static void ReadSens(void)
     g_temp   = s.tempC;
     g_fValid = (s.freqMHz >= 300.0 && s.freqMHz <= 6000.0);
     g_freq   = s.freqMHz;
+    g_sensErrCode = s.errCode;
+    memcpy(g_sensErrReason, s.errReason, sizeof(g_sensErrReason));
 }
 
 // 温度口径只在这里定义一次：HWiNFO 封装值优先（0.5℃），没有才退回 Sens 的 MSR 值。
@@ -6443,6 +6457,10 @@ static void NmSnapPush(void)
     s->tempPkg = g_tempPkg;
     s->tempSens = g_tValid ? g_temp : 0.0;
     s->sensValid = (!g_sensStale && g_tValid) ? 1u : 0u;
+    s->sensErrCode = g_sensErrCode;
+    memcpy(s->sensErrReason, g_sensErrReason, sizeof(g_sensErrReason));
+    s->tbDeferred = g_tbVisibilityDeferred ? 1u : 0u;
+    s->sampCut = g_sampCut;
     s->hwOn = g_hwMap ? 1u : 0u;
     ZeroMemory(s->core, sizeof(s->core));
     s->hwNCore = (uint32_t)HwReadCores(s->core, NM_CORES_MAX);
@@ -6512,7 +6530,6 @@ static DWORD g_tbCoverLogged = 0;
 static DWORD g_tbRaiseAt = 0;         // 上一次真的去调和 z 序的时刻（5.10.4：抬价 1 秒最多一次）
 static int   g_tbPaintSkipped = 0;    // 压力下跳过过重绘：压力落下后补一帧（5.10.4）
 static bool  g_tbTextMeasureDirty = false; // 压力期间文本状态变化，恢复后再测宽和重排
-static bool  g_tbVisibilityDeferred = false; // 压力期间跳过窗口/遮挡检查，恢复后补查
 
 // 5.10.4：FindWindow 要沿桌面窗口表找一遍（5.10.3 之后它每秒被调两次，还夹在健康拍里）。
 // Explorer 不重启时句柄一直在，缓存 10 秒足够；IsWindow 只查本进程句柄表，不跨进程。
@@ -6942,6 +6959,49 @@ static void TbTick(void)
         UiLog("slow tickbreak %lu ms（ensure=%lu taskbar=%lu raise=%lu layout=%lu pressed=%d）\n",
               (unsigned long)tkAll, (unsigned long)tkEnsure, (unsigned long)tkTaskbar,
               (unsigned long)tkRaise, (unsigned long)tkLayout, pressed ? 1 : 0);
+}
+
+// 任务栏外壳线程：TbTick 里的 TbEnsure/SysTaskbar/遮挡遍历/SetWindowPos 都是跨进程 Explorer 调用，
+// 压在界面消息循环上就是“未响应”。这里以 BELOW_NORMAL 跑健康拍，界面线程只收事件、只重绘。
+static DWORD WINAPI TbShellProc(LPVOID)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;)
+    {
+        if (InterlockedCompareExchange(&g_tbShellQuit, 0, 0)) break;
+        WaitForSingleObject(g_evTbShell, 1000);
+        if (InterlockedCompareExchange(&g_tbShellQuit, 0, 0)) break;
+        DWORD t0 = GetTickCount();
+        TbTick();
+        DWORD d = GetTickCount() - t0;
+        if (d >= 200) UiLog("slow timer12 %lu ms（健康拍在外壳线程）\n", d);
+    }
+    return 0;
+}
+
+static void TbShellStart(void)
+{
+    if (g_thTbShell) return;
+    g_evTbShell = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!g_evTbShell) { UiLog("tb shell: event create failed err=%lu\n", GetLastError()); return; }
+    InterlockedExchange(&g_tbShellQuit, 0);
+    g_thTbShell = CreateThread(NULL, 0, TbShellProc, NULL, 0, NULL);
+    if (!g_thTbShell)
+    {
+        UiLog("tb shell: create failed err=%lu\n", GetLastError());
+        CloseHandle(g_evTbShell); g_evTbShell = NULL;
+        return;
+    }
+}
+
+static bool TbShellStop(void)
+{
+    if (!g_thTbShell) return true;
+    InterlockedExchange(&g_tbShellQuit, 1);
+    if (g_evTbShell) SetEvent(g_evTbShell);
+    if (!JoinOwned(g_thTbShell, "tb-shell")) return false;
+    if (g_evTbShell) { CloseHandle(g_evTbShell); g_evTbShell = NULL; }
+    return true;
 }
 
 static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -7414,10 +7474,8 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_TIMER:
         if (w == 12)
         {
-            DWORD t12 = GetTickCount();
-            TbTick();
-            DWORD d12 = GetTickCount() - t12;
-            if (d12 >= 200) UiLog("slow timer12 %lu ms（健康拍卡住）\n", d12);
+            // 健康拍的跨进程外壳活全部交给外壳线程，消息窗只发事件，不在 UI 线程上等待 Explorer。
+            if (g_evTbShell) SetEvent(g_evTbShell);
             return 0;
         }
         return 0;
@@ -7669,11 +7727,15 @@ static DWORD WINAPI SampleThreadProc(LPVOID)
         NmResponsePoll(g_response, g_msg, WM_NM_RESPONSE, t0);
         SampleCpu(); SampleMem(); ReadSens();
         HwEnsure(); HwPoll();                      // MSR 驱动 IOCTL 与 HWiNFO 映射，别再让界面等
-        OptElevatedRefresh();
-        // 全屏自动隐藏只服务于刘海模式；任务栏/关闭模式每秒枚举前台与桌面状态没有可见效果。
-        InterlockedExchange(&g_fullscreenOn,
-                            (g_showMode == 0 && FullscreenProbe()) ? 1 : 0);
+        // 测量预算：这一拍已经吃满预算就跳过其余重活，保留上一拍好值，不许一次测量拖垮整条链。
+        bool over = (GetTickCount() - t0) > SAMP_BUDGET_MS;
+        if (over) InterlockedIncrement(&g_sampCut);
+        if (!over)
         {
+            OptElevatedRefresh();
+            // 全屏自动隐藏只服务于刘海模式；任务栏/关闭模式每秒枚举前台与桌面状态没有可见效果。
+            InterlockedExchange(&g_fullscreenOn,
+                                (g_showMode == 0 && FullscreenProbe()) ? 1 : 0);
             static DWORD cfgAt = 0;
             DWORD nowCfg = GetTickCount();
             if (!cfgAt || nowCfg - cfgAt >= 10000) { cfgAt = nowCfg; AutoStartRefresh(); }
@@ -7820,6 +7882,7 @@ static void AppWorkersStop(void)
         TerminateProcess(GetCurrentProcess(), ERROR_TIMEOUT);
         return;
     }
+    ok = TbShellStop() && ok;
     ok = JoinOwned(g_thWatch, "watch") && ok;
     ok = JoinOwned(g_thRefresh, "refresh") && ok;
     ok = JoinOwned(g_thFast, "fast") && ok;
@@ -8153,6 +8216,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
         g_thWatch = CreateThread(NULL, 0, UiWatchThread, NULL, 0, NULL);
         if (!g_thWatch) UiLog("ui watch thread: create failed\n");
     }
+    // 任务栏外壳线程：健康拍跨进程调用在后台跑，界面消息循环不被 Explorer 卡住
+    TbShellStart();
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0)

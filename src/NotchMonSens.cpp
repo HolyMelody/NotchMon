@@ -1,14 +1,16 @@
-﻿// NotchMonSens —— 读数进程（计划任务 NotchMonSens 以 HighestAvailable 启动）
+﻿// NotchMonSens —— 读数进程（计划任务 NotchMonSens 以 HIGHEST 启动）
 // 读 PawnIO + IntelMSR.bin（全程只读，不写任何寄存器）：
-//   0x1A2  TEMP_TARGET            取 Tjmax
-//   0x1B1  IA32_PACKAGE_THERM_STATUS  取温度（bits[22:16] = 距 Tjmax 的偏移，1°C 粒度）
-//   0x198  IA32_PERF_STATUS       取倍频比 bits[15:8]/[15:0]（只诊断，UI 已不显示 FREQ）
-//   0xCE   MSR_PLATFORM_INFO      取非睿频最大倍频（仅日志）
+//   0x1A2  TEMP_TARGET            取 Tjmax（bits 16:23）
+//   0x1B1  IA32_PACKAGE_THERM_STATUS  封装温度（bits 22:16 = 距 Tjmax 偏移，1°C 粒度）
+//   0xCE   MSR_PLATFORM_INFO      非睿频最大倍频（仅日志）
+//   0x198  IA32_PERF_STATUS       倍频比（诊断，UI 不显示）
 // 写入共享内存 Local\NotchMonSens_v1，UI 进程只读。
-// 编译：g++ -O2 -s -mwindows -municode -o NotchMonSens.exe NotchMonSens.cpp -ladvapi32
+// 失败不再静默：errCode/errReason 随心跳一起发布，界面能看出"传感器活着但读不到"。
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
 #define SENS_MAGIC    0x4D4D5331u    // 'MMS1'，两边校验用
@@ -21,6 +23,8 @@ struct SensData
     uint32_t valid;      // 1 = 温度有效
     uint32_t stamp;      // 心跳序号
     uint32_t magic;      // == SENS_MAGIC
+    uint32_t errCode;    // 0=ok；1 dll；2 exports；3 open；4 blob missing；5 blob bad；6 load rc；7 read fail
+    char     errReason[64];
 };
 
 typedef long (__stdcall *fn_open)(HANDLE*);
@@ -35,6 +39,9 @@ static fn_close p_close = NULL;
 
 static SensData*  g_sens = NULL;
 static HANDLE     g_h    = NULL;
+static HMODULE    g_lib  = NULL;
+static bool       g_conn = false;
+static DWORD      g_lastTry = 0;
 static unsigned   g_tjmax = 0;          // 100
 static unsigned   g_ratioNominal = 0;   // 非睿频最大倍频，例如 31
 static wchar_t    g_exeDir[MAX_PATH] = { 0 };
@@ -64,6 +71,23 @@ static void Log(const char* fmt, ...)
     DWORD w = 0; WriteFile(g_log, buf, (DWORD)(n + 1), &w, NULL);
 }
 
+static void SetErr(uint32_t code, const char* fmt, ...)
+{
+    if (!g_sens) return;
+    g_sens->errCode = code;
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(g_sens->errReason, sizeof(g_sens->errReason), fmt, ap);
+    va_end(ap);
+    g_sens->errReason[sizeof(g_sens->errReason) - 1] = 0;
+}
+
+static void ClearErr(void)
+{
+    if (!g_sens) return;
+    g_sens->errCode = 0;
+    g_sens->errReason[0] = 0;
+}
+
 // ---------------- MSR ----------------
 static bool ReadMsr(uint64_t msr, uint64_t* val)
 {
@@ -81,23 +105,60 @@ static bool LoadBlob(const wchar_t* exeDir)
     wchar_t path[MAX_PATH];
     swprintf_s(path, MAX_PATH, L"%s\\IntelMSR.bin", exeDir);
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
-    if (f == INVALID_HANDLE_VALUE) return false;
+    if (f == INVALID_HANDLE_VALUE) { SetErr(4, "IntelMSR.bin missing (err=%lu)", GetLastError()); return false; }
     DWORD sz = GetFileSize(f, NULL);
-    if (sz == 0 || sz == INVALID_FILE_SIZE) { CloseHandle(f); return false; }
+    if (sz == 0 || sz == INVALID_FILE_SIZE) { CloseHandle(f); SetErr(5, "IntelMSR.bin empty"); return false; }
     unsigned char* blob = (unsigned char*)malloc(sz);
-    if (!blob) { CloseHandle(f); return false; }
+    if (!blob) { CloseHandle(f); SetErr(5, "blob malloc fail"); return false; }
     DWORD rd = 0;
     ReadFile(f, blob, sz, &rd, NULL);
     CloseHandle(f);
     long rc = p_load(g_h, blob, sz);
     free(blob);
-    return rc >= 0;
+    if (rc < 0) { SetErr(6, "pawnio_load rc=0x%lX", (unsigned long)rc); return false; }
+    return true;
+}
+
+static void CloseDev(void)
+{
+    if (p_close && g_h) p_close(g_h);
+    g_h = NULL;
+    g_conn = false;
+}
+
+// 连接/装固件：5 秒重试一次；失败原因写进共享内存，不再只留一句模糊的 open/blob failed。
+static void Connect(void)
+{
+    if (g_conn) return;
+    DWORD now = GetTickCount();
+    if (g_lastTry && now - g_lastTry < 5000) return;
+    g_lastTry = now;
+
+    if (!g_lib)
+    {
+        g_lib = LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll");
+        if (!g_lib) { SetErr(1, "PawnIOLib.dll load fail err=%lu", GetLastError()); return; }
+    }
+    p_open  = (fn_open)  (void*) GetProcAddress(g_lib, "pawnio_open");
+    p_load  = (fn_load)  (void*) GetProcAddress(g_lib, "pawnio_load");
+    p_exec  = (fn_exec)  (void*) GetProcAddress(g_lib, "pawnio_execute");
+    p_close = (fn_close) (void*) GetProcAddress(g_lib, "pawnio_close");
+    if (!p_open || !p_load || !p_exec || !p_close) { SetErr(2, "PawnIO exports missing"); return; }
+
+    long rc = p_open(&g_h);
+    if (rc < 0) { SetErr(3, "pawnio_open rc=0x%lX", (unsigned long)rc); g_h = NULL; return; }
+    if (!LoadBlob(g_exeDir)) { CloseDev(); return; }
+
+    uint64_t v = 0;
+    if (ReadMsr(0x1A2, &v)) g_tjmax = (unsigned)((v >> 16) & 0xFF);
+    if (g_tjmax == 0 || g_tjmax >= 130) g_tjmax = 100;   // 读不到就按封装默认上限，不冒充 0
+    if (ReadMsr(0xCE, &v)) g_ratioNominal = (unsigned)((v >> 8) & 0xFF);
+    g_conn = true;
+    Log("PawnIO open + blob loaded; Tjmax=%u ratio=%u", g_tjmax, g_ratioNominal);
 }
 
 // ---------------- 频率 ----------------
 // 界面从 v3 起不再显示 FREQ，这里只保留一条 0x198 的读数写进共享内存（不给 UI 用，只作诊断）。
-// v4 之前的 APERF/MPERF（0xE7/0xE8）降级方案已整段删除：它每秒多打三次 ioctl，
-// 读数还是间歇性 0（见 diag\reader.log 里 aperf=0/4410/3875 跳变），而 UI 早就不用这个值了。
 static double  g_freqMHz = 0;
 static int     g_freqMode = -1;   // 0 = 0x198 倍频, -1 = 读不到
 static uint64_t g_raw198 = 0;     // 本轮 0x198 原值（诊断用）
@@ -142,7 +203,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     Log("=== NotchMonSens start ===");
 
     // 单实例闸门：以前在文件管理器里多点两下就多出两个常驻，共享内存互相覆盖、温度乱跳。
-    // 第二个实例发现自己不是第一个，就直接写一行日志退出（绝不碰共享内存）。
     HANDLE once = CreateMutexW(NULL, FALSE, L"Local\\NotchMonSens_v1_once");
     if (once && GetLastError() == ERROR_ALREADY_EXISTS)
     {
@@ -159,53 +219,31 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
     ZeroMemory(g_sens, sizeof(SensData));
     g_sens->magic = SENS_MAGIC;
 
-    HMODULE lib = LoadLibraryW(L"C:\\Program Files\\PawnIO\\PawnIOLib.dll");
-    if (!lib) { Log("LoadLibrary PawnIOLib failed %lu", GetLastError()); return 2; }
-    p_open  = (fn_open) (void*) GetProcAddress(lib, "pawnio_open");
-    p_load  = (fn_load) (void*) GetProcAddress(lib, "pawnio_load");
-    p_exec  = (fn_exec) (void*) GetProcAddress(lib, "pawnio_execute");
-    p_close = (fn_close)(void*) GetProcAddress(lib, "pawnio_close");
-
-    if (p_open && p_load && p_exec)
-    {
-        if (p_open(&g_h) >= 0 && LoadBlob(g_exeDir))
-        {
-            Log("PawnIO open + blob loaded");
-            uint64_t v = 0;
-            if (ReadMsr(0x1A2, &v)) { g_tjmax = (unsigned)((v >> 16) & 0xFF); }
-            Log("0x1A2 Tjmax = %u", g_tjmax);
-            if (ReadMsr(0xCE, &v)) { g_ratioNominal = (unsigned)((v >> 8) & 0xFF); }
-            Log("0xCE nominal ratio = %u  (base %u MHz)", g_ratioNominal, g_ratioNominal * 100);
-
-            uint64_t m198 = 0;
-            bool ok198 = ReadMsr(0x198, &m198);
-            Log("0x198 readable=%d raw=0x%016llX ratio=%u", (int)ok198, (unsigned long long)m198,
-                (unsigned)(m198 & 0xFFFF));
-            uint64_t t19C = 0, t1B1 = 0;
-            if (ReadMsr(0x19C, &t19C)) Log("0x19C raw=0x%016llX off=%u",
-                (unsigned long long)t19C, (unsigned)((t19C >> 16) & 0x7F));
-            if (ReadMsr(0x1B1, &t1B1)) Log("0x1B1 raw=0x%016llX off=%u",
-                (unsigned long long)t1B1, (unsigned)((t1B1 >> 16) & 0x7F));
-        }
-        else { Log("PawnIO open/blob failed"); }
-    }
-    else { Log("PawnIO exports missing"); }
-
     uint32_t tick = 0;
     static int g_logN = 0;
     while (1)
     {
-        uint64_t therm = 0;
-        bool ok = (g_h && g_tjmax > 0 && g_tjmax < 130 && ReadMsr(0x1B1, &therm));
-        if (ok)
+        Connect();
+        if (g_conn)
         {
-            unsigned off = (unsigned)((therm >> 16) & 0x7F);
-            g_sens->tempC = (double)g_tjmax - (double)off;
-            g_sens->valid = 1;
+            uint64_t therm = 0;
+            bool ok = ReadMsr(0x1B1, &therm);
+            if (ok)
+            {
+                unsigned off = (unsigned)((therm >> 16) & 0x7F);
+                g_sens->tempC = (double)g_tjmax - (double)off;
+                g_sens->valid = 1;
+                ClearErr();
+            }
+            else
+            {
+                g_sens->valid = 0;
+                SetErr(7, "therm MSR read fail");
+            }
         }
         else
         {
-            g_sens->valid = 0;
+            g_sens->valid = 0;   // 失败原因保留在 errReason，供界面展示
         }
 
         SampleFreq();
@@ -224,6 +262,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int)
         Sleep(1000);
     }
 
-    if (p_close && g_h) p_close(g_h);
+    CloseDev();
     return 0;
 }

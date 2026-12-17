@@ -169,7 +169,7 @@ with tempfile.TemporaryDirectory(prefix="notchmon-status-") as directory:
     assert v["queue"] == {"value": 7, "valid": True, "age_ms": 500}
     assert v["self_response"] == {"last_ms": 250, "valid": True, "age_ms": 1200,
         "pending_age_ms": 600, "window_ms": 60000, "count": 4, "max_ms": 250}
-    assert v["sampler"] == {"last_work_ms": 17, "age_ms": 900}
+    assert v["sampler"] == {"last_work_ms": 17, "age_ms": 900, "taskbar_deferred": 0, "budget_cut": 0}
     assert not documents["response_stale"]["queue"]["valid"]
     assert documents["response_stale"]["queue"]["value"] == -1
     assert not documents["response_stale"]["self_response"]["valid"]

@@ -38,6 +38,7 @@ static Entry g_files[] = {
     { 108, L"NotchMonGuard.exe" },
     { 109, L"tools\\setup-guard-task.ps1" },
     { 110, L"nm.exe" },
+    { 111, L"IntelMSR.bin" },
 };
 
 static wchar_t g_dir[MAX_PATH] = { 0 };

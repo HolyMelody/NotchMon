@@ -329,7 +329,7 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
 
     wchar_t t1[64];
     if (tp > 0) swprintf_s(t1, 64, L"%.0f℃", tp);
-    else wcscpy_s(t1, 64, L"—℃");
+    else wcscpy_s(t1, 64, L"温度暂无");
 
     wchar_t head[256];
     if (fresh)
@@ -346,14 +346,20 @@ static void nm_format_text(const NmStatus* s, int fresh, const NmProc* procs, in
         wcscpy_s(head, 256, L"NotchMon 未运行（下面是现采值，CPU 为 700ms 区间近似）\n");
 
     wchar_t line2[256];
-    swprintf_s(line2, 256, L"CPU %.0f%%（条上均值 %.0f%%） · 内存 %.0f%%（%.1f/%.1fG） · 可用 %.0fM · %ls %ls\n",
-               s->cpu, s->cpuEma, pct, s->memUsedGB, s->memTotalGB,
-               s->availMB, t1, esrc);
+    if (esrc[0])
+        swprintf_s(line2, 256, L"CPU %.0f%%（条上均值 %.0f%%） · 内存 %.0f%%（%.1f/%.1fG） · 可用 %.0fM · %ls（%ls）\n",
+                   s->cpu, s->cpuEma, pct, s->memUsedGB, s->memTotalGB,
+                   s->availMB, t1, esrc);
+    else
+        swprintf_s(line2, 256, L"CPU %.0f%%（条上均值 %.0f%%） · 内存 %.0f%%（%.1f/%.1fG） · 可用 %.0fM · %ls\n",
+                   s->cpu, s->cpuEma, pct, s->memUsedGB, s->memTotalGB,
+                   s->availMB, t1);
     wcscat_s(out, cap, head);
     wcscat_s(out, cap, line2);
     wchar_t sceneLine[256];
+    const wchar_t* sceneProse = nm_scene_valid(s) ? nm_scene_tag(s) : L"未判定";
     swprintf_s(sceneLine, 256, L"场景观察 %ls · 最近有效判定 %lld ms 前 · CPU 样本 %lld ms 前（其他活动不代表空闲；无收益结论）\n",
-               nm_scene_tag(s), nm_age(s->sceneTick), nm_age(s->cpuTick));
+               sceneProse, nm_age(s->sceneTick), nm_age(s->cpuTick));
     wcscat_s(out, cap, sceneLine);
     wchar_t responseLine[256];
     swprintf_s(responseLine, 256, L"本程序消息响应 %lld ms · 回执 %lld ms 前 · 待回执 %lld ms · 最近 60 s 共 %lu 次/最大 %lu ms（不代表其他应用）\n",

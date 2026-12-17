@@ -112,7 +112,7 @@ static const COLORREF COL_MEM_SUB = RGB(146, 198, 222);  // “/4.2G free” 小
 static const COLORREF COL_FREQ    = RGB(250, 190, 110);
 static const COLORREF COL_TEMP    = RGB(248, 146, 146);
 static const COLORREF COL_MUTED   = RGB(124, 132, 146);
-static const COLORREF COL_DEAD    = RGB(96, 102, 116);    // reader 心跳断了用的更暗色
+static const COLORREF COL_DIM     = RGB(126, 136, 149);  // 卡片 / 名单次级文字（对比度 5.05 on CARD）
 static const COLORREF COL_PILL_BG = RGB(27, 30, 37);
 static const COLORREF COL_PILL_BD = RGB(74, 82, 98);   // 常态描边
 static const COLORREF COL_PILL_HI = RGB(126, 138, 158); // 悬停 / 触发后的亮边
@@ -1274,7 +1274,7 @@ static void DrawFrame(void)
         }
         else
         {
-            COLORREF c = g_tValid ? COL_TEMP : (g_sensStale ? COL_DEAD : COL_MUTED);
+            COLORREF c = g_tValid ? COL_TEMP : COL_MUTED;
             DrawRight(g_dcFrame, g_fVal, right, g_sTemp, c);
         }
     }
@@ -1314,7 +1314,7 @@ static void Refresh(void)
     // 没接才退回 Sens 的 MSR 值 —— 同一条机器两种形态不该给出两个温度。
     double tp = TempDisplay();
     if (tp > 0.0)  swprintf_s(g_sTemp, 16, L"%.0f\u00B0C", tp);
-    else           wcscpy_s(g_sTemp, 16, g_sensStale ? L"off" : L"--");
+    else           wcscpy_s(g_sTemp, 16, g_sensStale ? L"断开" : L"—");
 
     double t0 = g_cpuEma / 100.0;
     double t1 = (g_memTotal > 0) ? (g_memUsed / g_memTotal) : 0.0;
@@ -3018,7 +3018,7 @@ static void CardPaint(void)
     CDText(g_cdf.dc, g_cfSmall, g_cTitleL, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
            COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     CDText(g_cdf.dc, g_cfSmall, g_cTitleR, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
-           RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+           COL_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     // ✕
     CDText(g_cdf.dc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
            RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -3083,7 +3083,7 @@ static void CardPaint(void)
         y += PX(2);
         CDText(g_cdf.dc, g_cfSmall, L"资源变化", x0, y, PX(120), PX(CD_SEC_H), RGB(150, 160, 176),
                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_cdf.dc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
+        CDText(g_cdf.dc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), COL_DIM,
                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         y += PX(CD_SEC_H);
         for (int i = 0; i < g_cRowsN; i++)
@@ -3105,7 +3105,7 @@ static void CardPaint(void)
         y += PX(2);
         CDText(g_cdf.dc, g_cfSmall, L"回落", x0, y, PX(120), PX(CD_SEC_H), COL_DROP,
                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        CDText(g_cdf.dc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), RGB(92, 100, 114),
+        CDText(g_cdf.dc, g_cfSmall, L"MB", x0, y, W - 2 * PX(CD_PAD) - PX(88), PX(CD_SEC_H), COL_DIM,
                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         y += PX(CD_SEC_H);
         for (int i = 0; i < g_cRowsN; i++)
@@ -4256,7 +4256,7 @@ static void PolPaint(void)
             // 下行：路径（左）+ 加进名单的日期（右）
             CDText(g_polf.dc, g_pfSmall, g_pr[i].exe[0] ? g_pr[i].exe : L"按进程名（不看路径）",
                    x0 + PX(2), dy + PX(20), zr - PX(104) - (x0 + PX(2)), PX(18),
-                   RGB(104, 112, 126), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                   COL_DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             wchar_t adline[40] = L"";
             if (g_pr[i].added[0])
             {
@@ -4266,7 +4266,7 @@ static void PolPaint(void)
                 swprintf_s(adline, 40, L"加入 %ls", ad2);
             }
             CDText(g_polf.dc, g_pfSmall, adline, zr - PX(104), dy + PX(20), PX(104), PX(18),
-                   RGB(96, 104, 118), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                   COL_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
             PolBtn(g_polf.dc, &rbTog, eff ? L"停用" : L"启用", false, g_pfBtn);
             PolBtn(g_polf.dc, &rbDel, L"删掉", false, g_pfBtn);
@@ -6582,7 +6582,7 @@ static void TbText(wchar_t* out, int cap)
     double tp = TempDisplay();
     wchar_t tps[16];
     if (tp > 0) swprintf_s(tps, 16, L"%.0f℃", tp);
-    else wcscpy_s(tps, 16, L"—℃");
+    else wcscpy_s(tps, 16, L"温度暂无");
     swprintf_s(out, cap, L"CPU %.0f%% · 内存 %.0f%% · %ls · 可用 %.1fG",
                g_cpuEma, memPct, tps, availG);
 }

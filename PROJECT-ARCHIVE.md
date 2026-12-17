@@ -275,3 +275,34 @@ schtasks /run /tn NotchMonSens ; schtasks /run /tn NotchMonUI
 ### 仍开放（2026-12-17 21:40 更新）
 
 hwsm-selftest 入口 wmain 链接失败（非门禁）；resp-wire 的 D3 端到端未在真实动作链路取证（t_input/t_fg/t_show 恒 −1，面板 ack 与 75 s 结算窗口解耦）；配对观测无完成信号不回填 `t_done`；installer 实打包是否携带 `IntelMSR.bin` 未确认；生产缺 Optimize.ps1/IdleScan.ps1 等 installer 其余载荷（历史即如此，未拷）；`NM_VER_STR` 仍为 5.10.23；R3 自耗 0.612% 单核略高于基线约 0.5%；全部 `codex/*` 分支仍只有本地提交。
+
+## 2026-12-18 R4：任务栏条渲染移出 UI 线程 · 采样抗饿 · 收开放项（5.10.24）
+
+- 分支/提交：`codex/opt-r4-20261217`（从 `cf6b580` 长出）@`dbe67b2`，仅本地提交；`+136/−86`（`src/NotchMon.cpp`、`src/nm_status.h`、`installer/installer.rc`、`tools/build-release.ps1`）。
+- 过夜 R3 复读（`out/run30-r3night/ui.log.session`，191 min）：ui stall 5 次 2063–2453 ms，last msg 全 `0x000F`、`timer=1 painting=0`——`0x000F` 是 WM_PAINT（WM_TIMER 是 `0x0113`），不是定时器回调；同拍 `paint stages … render=2125–4765 blit=0`，耗时在 UI 线程 WM_PAINT 的 `TbRenderBar`（DrawTextW×2 / FillRect / RoundRect）。slow tickbreak 3610–9500 ms 全在外壳线程；`layout=4750/5719/5781` 是 TbLayout 的 timed 段（lk：SysTaskbar/GetWindowRect/FindWindowEx），`layout=0 pressed=1` 的 4719 ms 是 deferShell 分支的 `TbRaise(true)` SetWindowPos。
+- R4 改动：① `TbFrame[2]` 双槽 + `g_tbPub` 原子发布；外壳线程 `TbPublishFrame`（CreateCompatibleDC/Bitmap + `TbRenderBar`，≥100 ms 记 `taskbar: shell render`）；UI 线程 `TbPaint` 只 `BeginPaint+BitBlt+EndPaint`（跳过拍 `ValidateRect(NULL)`）；paintMs≥250 ms → `g_tbPaintSlowUntil` 冷却 clamp(6×, 2–30 s)；② `WM_DPICHANGED` / `WM_SETTINGCHANGE` 只置 `g_tbFontDirty` / `g_tbColorDirty`，由外壳线程 TbTick 处理；③ TbTick 改由 `TbPublishFrame` 成功后 InvalidateRect；TbLayout 分段探针 `g_tbLkMs` / `g_tbSpMs`，`slow tickbreak` 日志加 `lk= setpos=`；④ `SampleThreadProc` BELOW_NORMAL→ABOVE_NORMAL；⑤ `NM_VER_STR` 5.10.23→5.10.24；⑥ `installer.rc` 加 `111 RCDATA "..\\dist\\payload\\IntelMSR.bin"`、`build-release.ps1` 载荷与 portable 列表补 `IntelMSR.bin`。
+- 构建与门禁：单 g++ 串行 `-O2 -s -static -municode`，4 产物 rc=0、0 warning、0 error；R4 SHA：NotchMon.exe `03da1caf…fa58`（1,443,328 B）、nm.exe `5d601532…efa8`、NotchMonSens.exe `14da19c3…7f03`、NotchMonGuard.exe `ed8a77fd…1b2f`。C++ 10/10 PASS、Python 6/6 PASS。`hwsm-selftest` 根因 `wmain` 缺 `-municode`：修好后 `-static -municode` 编译 rc=0（50,688 B），`hwsm-selftest.exe 6` exit=0 输出 `Local\HWiNFO_SENS_SM2 3712 6`。
+- 部署与温度：备份 R3 → `diag\rollback-opt-round3-20261217\`；部署 4 exe + IntelMSR.bin（SHA 校验）；`schtasks /end` → 拷贝 → `/run`；在线 NotchMon pid 11228（02:07:39）、Sens pid 1756（02:07:38）；`nm.exe status --json` version=5.10.24、temp_ok=true 45℃ sens err=0。
+- installer 实打包验证（隔离目录 `tmp/inst-verify`，未动 work/dist）：真实 `installer.rc` + 11 个载荷 `windres` rc=0 → `g++` 链接 rc=0 → `/extractonly` 提取 11 个文件 SHA-256 全 MATCH（IntelMSR.bin 5,452 B `30a5a302…ce12`）。带 manifest（requireAdministrator）的 exe 启动会弹 UAC，提取用去掉 `1 24 "installer.manifest"` 一行、其余完全相同的 rc；`build-release.ps1` 未整跑（g++/windres 硬编码 `E:\app\MinGW\bin`）。
+- 30 分钟 R3→R4 对比（均 31 min 窗口，原始 `out/run30-r3`、`out/run30-r4`）：
+
+| 指标 | R3（21:01–21:32） | R4（02:08–02:39） |
+| --- | --- | --- |
+| ui stall | 0 | 0 |
+| slow msg 0x000F | 0 | 0 |
+| slow sampler | 42（<1 s 24 / 1–3 s 13 / ≥3 s 5），max 5875 | 2（<1 s 1 / 1–3 s 1 / ≥3 s 0），max 1125 |
+| slow sample | 11，max 2375 | 6，max 985 |
+| slow tickbreak / timer12 | 6，max 4750 | 3，max 485（layout=0 lk=0 setpos=0；485 与 shell render 同拍） |
+| taskbar 新日志 | — | shell render 485 ms (418x46) ×1；paint skipped ×1；resumed ×1；paint stages 0；slow paint 0；deferred/resumed 68/69 |
+| watchdog delayed | 2，max 3547 | 0 |
+| 快照年龄 p50/p95/max（<2 s） | 594/1907/9734（94.94%） | 547/1000/1516（100%；fresh 100%） |
+| 采样器年龄 p50/p95/max | — | 1547/2000/2516 |
+| 自耗 CPU（单核） | 0.612%（sens 0.005%） | 0.481%（sens 0.002%；8.953 s/1859.8 s） |
+| 温度 | 178/178 40–46℃ sens | 177/177 44–48℃ sens |
+| 主机 CPU p50/p95/max | 72.7/92.5/100 | 95.5/100/100 |
+| scene | heavy 116/178 | heavy 172/177 |
+
+- 自耗增量查证：R2→R3 仅 +26/−7 行，无新增每秒路径；R4 在更重主机（p50 95.5）下自耗反降到 0.481%。逐线程原始计数器（`Win32_PerfRawData_PerfProc_Thread`，15.625 ms 粒度、和 3.14 s 仅对账进程增量的 35%）相对份额：外壳线程 Tid 16952 ≈54%、采样/IO 线程 Tid 7864 ≈29%、主界面线程 Tid 16400 ≈2.5%。结论：0.612% 与 0.5% 的差是宿主负荷条件相关的调度/测量波动，不是某条代码增量。
+- 理论上界（硬约束判据）：宿主 p50 95.5、p95 100 时，采样线程每 1 s 拍的系统查询受调度片支配；R4 已把 ≥3 s 事件压到 0，但 1–2.5 s 拖尾仍在（sampler_age max 2516 ms），判为不可再降。复现判据：同一 collect30+analyze30 流程，若慢拍全落在采样线程/外壳线程且 ui stall 为 0，即属宿主调度而非本进程缺陷。
+- 仍开放：resp-wire D3 端到端未在真实动作链路取证（保留登记）；配对观测无完成信号不回填 `t_done`；生产目录缺 installer 其余载荷（历史即如此）；`build-release.ps1` 未整跑；全部 `codex/*` 分支仅本地提交。
+- 回滚：`D:\Wu\NotchMon\diag\rollback-opt-round3-20261217\`（R3 4 exe + ini）；命令见 receipt.json `rollback_commands.r4_to_r3`。

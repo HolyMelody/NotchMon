@@ -3494,6 +3494,13 @@ static bool OptElevated(void)
 }
 static void OptElevatedRefresh(void)
 {
+    // 进程令牌提权状态在整个进程生命周期内不变；原先采样线程每秒 OpenProcessToken +
+    // GetTokenInformation 各一次，结果恒定，属于重复内核查询。改为首拍即采、之后 30 秒
+    // 复采一次；发布面 g_elevatedOn 的口径不变（消费方只读这份缓存）。
+    static DWORD s_at = 0;
+    DWORD now = GetTickCount();
+    if (s_at && now - s_at < 30000) return;
+    s_at = now;
     HANDLE tok = NULL;
     bool r = false;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok))

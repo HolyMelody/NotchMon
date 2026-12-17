@@ -2516,8 +2516,28 @@ static int ExpRecentActionsImpl(NmActionRow* out, int cap)
 {
     if (!s_ready || !out || cap <= 0) return 0;
     wchar_t p[520]; P(p, 520, L"data\\actions.csv");
-    std::string text; if (!ReadAll(p, &text)) return 0;
-    std::vector<std::string> lines; ActSplitAll(text, &lines);
+    // 与 ExpLastAction 同一套“大小 + 修改时间”缓存：io 线程每秒两调（面板末条动作 +
+    // futile 结算），文件没变时不再整表重读。缓存未命中才 ReadAll，解析口径不变。
+    static std::string s_text;
+    static long long s_size = -1, s_wt = -1;
+    long long sz = FileSize(p), wt = 0;
+    {
+        WIN32_FILE_ATTRIBUTE_DATA d;
+        if (GetFileAttributesExW(p, GetFileExInfoStandard, &d))
+        {
+            LARGE_INTEGER li;
+            li.LowPart = d.ftLastWriteTime.dwLowDateTime; li.HighPart = d.ftLastWriteTime.dwHighDateTime;
+            wt = li.QuadPart;
+        }
+    }
+    if (sz != s_size || wt != s_wt)
+    {
+        s_text.clear();
+        ReadAll(p, &s_text);
+        s_size = sz; s_wt = wt;
+    }
+    if (s_text.empty()) return 0;
+    std::vector<std::string> lines; ActSplitAll(s_text, &lines);
     int n = 0;
     for (size_t i = lines.size(); i > 1 && n < cap; --i)
     {

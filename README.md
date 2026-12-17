@@ -1,3 +1,12 @@
+## v5.10.23（2026-12-17）响应配对测量接入动作账与导出（未部署）
+
+- **系统判断**：5.10.22 只测本程序自身消息响应与系统资源，没有前台应用“输入→完成”的配对测量；因此策略库只能停在暂停态。本轮把测量通道接到动作账与导出，但**不改变内存动作总闸**，也不产生收益结论。
+- **改动**：动作账表头 19→28 列，前 19 列一字节未动，尾部 9 列为 `resp_input, resp_fg, resp_show, resp_done, resp_level, resp_probe_ms, resp_status, resp_dropped, resp_source`；19 列老表头读入时就地补齐哨兵，不覆盖既有行。新增 `ExpActSetResponse`（写动作行尾部）、`ExpRespRecordPair`（追加 `data\resp_pairs.csv`）；`ExpExport` 仅在某条配对记录满足 `matched + ok + D3 + t_input>=0 + t_done>t_input + qpc_frequency>0` 且与 28 列动作行逐字段一致时才填 `response_benefit`（带 `verdict:paired_ok`、`action_response_ms`、`source`），否则保持 `null`；`recommended` 恒为 `false`。测量层 `nm_resp_capture` 提供 D3 判定与回退、QPC↔unix 锚点桥、非重叠基线候选窗；`nm_resp_bridge.h` 负责试验记录与 28 列双向映射。
+- **验证**：八个 C++ 自测（export / write-a3 / pending-tail / records / actions / act-response / resp-capture 13 项 / resp-export）以 `-O2 -Wall -Wextra` 全量重编，零告警、全部 PASS；六个隔离根 Python 回归（生命周期句柄 64→64、场景 71、状态 10035 次+12 组 JSON、响应 13、可见性 48 状态/18 次切换、账本策略 15）全部 PASS。
+- **构建修正**：集成构建脚本原先不带静态链接，产物导入 `libstdc++-6.dll`、`libgcc_s_seh-1.dll`，在本机直接运行 `0xC0000135`；加 `-static` 后 `NotchMon.exe` 695,808 B、`nm.exe` 35,840 B，导入表只剩系统 DLL，`/status` 与 `/status --json` 均返回 5.10.23、快照新鲜、JSON 合法（退出码 0，262 ms / 137 ms）。
+- **边界与未完成**：尚无任何真实 `paired` 记录——现有观察窗内没有真实鼠标输入，配对层只产出 `unpaired` / `incomparable`；D3 首帧通道只有原型（独立分支，未进主链接），实机探针取不到面板自绘时刻，返回 `no-frame` 而不是编造时刻。整应用启动/退出验收未做：生产实例持有单实例互斥，未干扰。**未部署到 `D:\Wu`，未推送任何远端**。
+- **指纹**：`NotchMon.exe` 695,808 B / SHA-256 `BFC17C07F1C778C8066DCB1724174155A02AF7D6134DC13783A51457E979390F`；`nm.exe` 35,840 B / `D1424AEE376CEDD0EA50C8A803617F1DAB0005970D3B5A9960BECB67A73FC2EA`。
+
 ## v5.10.22（2026-12-15）资源观察与收益分开、减少重复解析（本机已部署）
 
 - **系统判断**：当前闭环测到了系统资源变化，却没有测量真实前台应用响应；因此“更好/更差/★建议”会把环境波动包装成策略结论。Windows 的可用内存、待机列表和硬缺页只能说明资源状态，不能代替应用响应结果。

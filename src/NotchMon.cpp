@@ -6614,6 +6614,51 @@ static void TbMeasure(void)
     if (g_tbW < PX(150)) g_tbW = PX(150);
 }
 
+// 任务栏条的离屏缓存（5.10.24）：文字/尺寸/配色不变时，WM_PAINT 只 BitBlt 这张位图，
+// 不在界面线程里重排字体。渲染只发生在内容变化那一拍。
+static HDC      g_tbCacheDc = NULL;
+static HBITMAP  g_tbCacheBm = NULL, g_tbCacheOld = NULL;
+static int      g_tbCacheW = 0, g_tbCacheH = 0;
+static wchar_t  g_tbCacheText[80] = L"";
+static COLORREF g_tbCacheBg = 0, g_tbCacheFg = 0;
+static bool     g_tbCacheValid = false;
+
+static void TbCacheReset(void)
+{
+    if (g_tbCacheDc && g_tbCacheOld) { SelectObject(g_tbCacheDc, g_tbCacheOld); g_tbCacheOld = NULL; }
+    if (g_tbCacheBm) { DeleteObject(g_tbCacheBm); g_tbCacheBm = NULL; }
+    if (g_tbCacheDc) { DeleteDC(g_tbCacheDc); g_tbCacheDc = NULL; }
+    g_tbCacheW = 0; g_tbCacheH = 0; g_tbCacheText[0] = 0;
+    g_tbCacheValid = false;
+}
+
+// 把整条任务栏条画进任意 DC（缓存 DC 或真实的窗口 DC）：底色 + 数字文字 + 右端“优化”药丸。
+static void TbRenderBar(HDC dc, int w, int h, const wchar_t* t)
+{
+    RECT rc = { 0, 0, w, h };
+    HBRUSH br = CreateSolidBrush(g_tbBg);
+    FillRect(dc, &rc, br);
+    DeleteObject(br);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g_tbFg);
+    HGDIOBJ old = SelectObject(dc, g_tbFont ? g_tbFont : GetStockObject(DEFAULT_GUI_FONT));
+    RECT rcT = rc; rcT.right -= g_tbPillW;
+    DrawTextW(dc, t, -1, &rcT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+    // 右端药丸：点它直接跑优化，点左边开管理页
+    RECT rp = { rc.right - g_tbPillW + PX(2), rc.top + PX(5), rc.right - PX(4), rc.bottom - PX(5) };
+    bool light = (GetRValue(g_tbBg) > 128);
+    HBRUSH pb = CreateSolidBrush(light ? RGB(226, 232, 242) : RGB(56, 62, 72));
+    HGDIOBJ ob = SelectObject(dc, pb);
+    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+    RoundRect(dc, rp.left, rp.top, rp.right, rp.bottom, PX(8), PX(8));
+    SelectObject(dc, ob); SelectObject(dc, op);
+    DeleteObject(pb);
+    SetTextColor(dc, light ? RGB(40, 84, 160) : RGB(150, 196, 255));
+    DrawTextW(dc, L"优化", -1, &rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, old);
+}
+
 static void TbPaint(void)
 {
     if (!g_tb) return;
@@ -6642,39 +6687,55 @@ static void TbPaint(void)
 
     PAINTSTRUCT ps; HDC dc = BeginPaint(g_tb, &ps);
     RECT rc; GetClientRect(g_tb, &rc);
-    HBRUSH br = CreateSolidBrush(g_tbBg);
-    FillRect(dc, &rc, br);
-    DeleteObject(br);
-    const ULONGLONG fillMs = GetTickCount64() - paintStart;
-
+    const int w = rc.right - rc.left, h = rc.bottom - rc.top;
     wchar_t t[80]; TbText(t, 80);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, g_tbFg);
-    HGDIOBJ old = SelectObject(dc, g_tbFont ? g_tbFont : GetStockObject(DEFAULT_GUI_FONT));
-    RECT rcT = rc; rcT.right -= g_tbPillW;
-    DrawTextW(dc, t, -1, &rcT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    const ULONGLONG textMs = GetTickCount64() - paintStart - fillMs;
 
-    // 右端药丸：点它直接跑优化，点左边开管理页
-    RECT rp = { rc.right - g_tbPillW + PX(2), rc.top + PX(5), rc.right - PX(4), rc.bottom - PX(5) };
-    bool light = (GetRValue(g_tbBg) > 128);
-    HBRUSH pb = CreateSolidBrush(light ? RGB(226, 232, 242) : RGB(56, 62, 72));
-    HGDIOBJ ob = SelectObject(dc, pb);
-    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rp.left, rp.top, rp.right, rp.bottom, PX(8), PX(8));
-    SelectObject(dc, ob); SelectObject(dc, op);
-    DeleteObject(pb);
-    SetTextColor(dc, light ? RGB(40, 84, 160) : RGB(150, 196, 255));
-    DrawTextW(dc, L"优化", -1, &rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, old);
-    const ULONGLONG pillMs = GetTickCount64() - paintStart - fillMs - textMs;
+    // 离屏缓存（5.10.24）：实测整机算满时这一支 WM_PAINT 单次 4781 ms，时间全落在 DrawTextW
+    //（ui.log: taskbar: paint stages total=4781 fill=0 text=4781 pill=0 end=0 → slow msg 0x000F 4781 ms）。
+    // 文字/尺寸/配色没变时只把缓存位图 BitBlt 上去，WM_PAINT 里不再做字体排版与 GDI 分配；
+    // 变了才重新渲染一次缓存。压力闸仍走上面的跳过分支，两者互不影响。
+    const bool needRender = !g_tbCacheValid || w != g_tbCacheW || h != g_tbCacheH
+                            || wcscmp(t, g_tbCacheText) != 0 || g_tbBg != g_tbCacheBg || g_tbFg != g_tbCacheFg;
+    const ULONGLONG renderStart = GetTickCount64();
+    if (needRender && w > 0 && h > 0)
+    {
+        if (!g_tbCacheDc || w != g_tbCacheW || h != g_tbCacheH)
+        {
+            TbCacheReset();
+            g_tbCacheDc = CreateCompatibleDC(dc);
+            if (g_tbCacheDc)
+            {
+                g_tbCacheBm = CreateCompatibleBitmap(dc, w, h);
+                if (g_tbCacheBm)
+                {
+                    g_tbCacheOld = (HBITMAP)SelectObject(g_tbCacheDc, g_tbCacheBm);
+                    g_tbCacheW = w; g_tbCacheH = h;
+                }
+                else { DeleteDC(g_tbCacheDc); g_tbCacheDc = NULL; }
+            }
+        }
+        if (g_tbCacheDc)
+        {
+            TbRenderBar(g_tbCacheDc, w, h, t);
+            wcscpy_s(g_tbCacheText, 80, t);
+            g_tbCacheBg = g_tbBg; g_tbCacheFg = g_tbFg;
+            g_tbCacheValid = true;
+        }
+        else
+        {
+            TbRenderBar(dc, w, h, t);     // 缓存建不起来（GDI 句柄耗尽）：退回直画，行为同旧版
+        }
+    }
+    const ULONGLONG renderMs = GetTickCount64() - renderStart;
+    const ULONGLONG blitStart = GetTickCount64();
+    if (g_tbCacheValid && g_tbCacheDc) BitBlt(dc, 0, 0, w, h, g_tbCacheDc, 0, 0, SRCCOPY);
+    const ULONGLONG blitMs = GetTickCount64() - blitStart;
     EndPaint(g_tb, &ps);
     const ULONGLONG paintMs = GetTickCount64() - paintStart;
     if (paintMs >= 100)
-        UiLog("taskbar: paint stages total=%llu fill=%llu text=%llu pill=%llu end=%llu ms\n",
-              (unsigned long long)paintMs, (unsigned long long)fillMs,
-              (unsigned long long)textMs, (unsigned long long)pillMs,
-              (unsigned long long)(paintMs - fillMs - textMs - pillMs));
+        UiLog("taskbar: paint stages total=%llu render=%llu blit=%llu ms cached=%d\n",
+              (unsigned long long)paintMs, (unsigned long long)renderMs,
+              (unsigned long long)blitMs, needRender ? 0 : 1);
 }
 
 // 算出该在哪、要不要挂到任务栏上；返回 false 表示任务栏当前不可见（自动隐藏/全屏）
@@ -7055,7 +7116,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DPICHANGED:
         g_dpi = (int)HIWORD(w);
         if (g_dpi < 96) g_dpi = 96;
-        TbFontMake(); TbMeasure(); TbLayout(); InvalidateRect(h, NULL, FALSE);
+        TbFontMake(); TbMeasure(); TbLayout(); g_tbCacheValid = false; InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_DISPLAYCHANGE:
         UiLog("taskbar: display change %dx%d, relay\n", (int)LOWORD(l), (int)HIWORD(l));
@@ -7063,7 +7124,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
         TbShow();
         return 0;
     case WM_SETTINGCHANGE:
-        TbPickColors(); TbLayout(); InvalidateRect(h, NULL, FALSE);
+        TbPickColors(); TbLayout(); g_tbCacheValid = false; InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_DESTROY:
         return 0;
@@ -8354,6 +8415,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
     if (g_bmFrame) DeleteObject(g_bmFrame);
     if (g_dcBg) DeleteDC(g_dcBg);
     if (g_dcFrame) DeleteDC(g_dcFrame);
+    TbCacheReset();
     if (g_dcScreen) ReleaseDC(NULL, g_dcScreen);
     if (g_proc) CloseHandle(g_proc);
     if (g_sens) UnmapViewOfFile(g_sens);

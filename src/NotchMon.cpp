@@ -311,6 +311,7 @@ static bool     g_optHasState = false;      // 投递前这个文件是否存在
 #define WM_NM_LABHINT (WM_APP + 4)      // 实验台窗口期满 → 界面统一发托盘提示
 #define WM_NM_RESPONSE (WM_APP + 5)
 #define WM_NM_LABDONE (WM_APP + 6)     // 实验台后台文件操作完成
+#define WM_NM_OPTREQ (WM_APP + 7)      // 脚本入口 diag\opt_request.flag：w=1 先开面板，再走一次 DoOptimize
 static NmResponse g_response;
 static DWORD g_sampBeat = 0, g_sampLastMs = 0; // 采样线程唯一所有者
 static volatile LONG g_sampCut = 0;             // 本轮采样超预算截断次数
@@ -470,7 +471,7 @@ struct GfxFrame
 // 安装包会把程序放到 Program Files，绿色版可能被解压到任何盘，所以不能再写死 D:\Wu\NotchMon。
 static wchar_t g_root[260] = L"D:\\Wu\\NotchMon";
 static wchar_t P_UI_LOG[520], P_IDLE_HIST[520], P_RESULT[520], P_ACK[520], P_STATE[520];
-static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_IDLE_PS1[520], P_DIAG[520], P_GUARD[520], P_INI[520];
+static wchar_t P_PROG[520], P_POLICY[520], P_OPT_LOG[520], P_OPT_PS1[520], P_IDLE_PS1[520], P_DIAG[520], P_GUARD[520], P_INI[520], P_OPTREQ[520];
 
 static void PathUnder(wchar_t* dst, size_t cap, const wchar_t* rel)
 {
@@ -496,6 +497,7 @@ static void InitPaths(void)
     PathUnder(P_OPT_PS1,   520, L"Optimize.ps1");
     PathUnder(P_IDLE_PS1,  520, L"IdleScan.ps1");
     PathUnder(P_GUARD,     520, L"diag\\guard.log");
+    PathUnder(P_OPTREQ,    520, L"diag\\opt_request.flag");
     PathUnder(P_INI,       520, L"NotchMon.ini");
     CreateDirectoryW(P_DIAG, NULL);       // 被拷到新目录时 diag 还不存在，先建出来
 }
@@ -7559,6 +7561,12 @@ static LRESULT CALLBACK NoteProc(HWND h, UINT m, WPARAM w, LPARAM l)
 static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_NM_RESPONSE) { NmResponseAck(g_response, (DWORD)w, GetTickCount()); return 0; }
+    if (m == WM_NM_OPTREQ) {
+        // 脚本入口（nm.exe optimize）：与托盘/面板「优化」同一条 DoOptimize()，不新增权限或旁路。
+        if (w && !NmPanelIsOpen()) Pan2Open();
+        DoOptimize();
+        return 0;
+    }
     if (m == WM_NM_LABDONE) {
         if (InterlockedCompareExchange(&g_labRequestState, 0, 0) == 2) {
             if (g_labDoneOpenDir && g_labDoneDir[0])
@@ -7737,6 +7745,52 @@ static bool IoNext(int stage)
     return true;
 }
 
+// ---- 脚本入口（G3）：nm.exe optimize 写 diag\opt_request.flag，这里每拍（约 1 秒）消费一次 ----
+// 只认：普通文件（拒绝重解析点）、写入时间在 15 秒内（旧文件过期即删，防重放）、正文以 "opt=1" 开头。
+// 读到即删（一次消费一次派发），然后 PostMessage 到界面线程走 WM_NM_OPTREQ —— 与点击「优化」
+// 完全同一条 DoOptimize()，安全闸（NM_MEMORY_ACTIONS_ENABLED）语义不变。正文含 "panel=1" 时
+// 先把面板亮出来再动手（D3 需要面板自绘 ack；不开面板的请求只走托盘优化那条路）。
+static void OptRequestPollIo(void)
+{
+    if (!P_OPTREQ[0]) return;
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(P_OPTREQ, GetFileExInfoStandard, &d)) return;
+    if (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+    {
+        DeleteFileW(P_OPTREQ);
+        UiLog("opt request: reparse point rejected\n");
+        return;
+    }
+    ULARGE_INTEGER ft, now;
+    ft.LowPart = d.ftLastWriteTime.dwLowDateTime; ft.HighPart = d.ftLastWriteTime.dwHighDateTime;
+    GetSystemTimeAsFileTime((FILETIME*)&now);
+    unsigned long long ageMs = now.QuadPart > ft.QuadPart ? (now.QuadPart - ft.QuadPart) / 10000ULL : 0ULL;
+    if (ageMs > 15000ULL)
+    {
+        DeleteFileW(P_OPTREQ);
+        UiLog("opt request: stale flag dropped (age=%llu ms)\n", ageMs);
+        return;
+    }
+    char buf[128] = { 0 };
+    HANDLE f = CreateFileW(P_OPTREQ, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD n = 0;
+    BOOL rd = ReadFile(f, buf, sizeof(buf) - 1, &n, NULL);
+    CloseHandle(f);
+    if (!rd || n >= sizeof(buf)) n = 0;
+    buf[n] = 0;
+    DeleteFileW(P_OPTREQ);            // 先删再派发：一次请求只消费一次
+    if (strncmp(buf, "opt=1", 5) != 0)
+    {
+        UiLog("opt request: bad body ignored\n");
+        return;
+    }
+    const int panel = strstr(buf, "panel=1") != NULL ? 1 : 0;
+    UiLog("opt request: consumed (panel=%d) -> WM_NM_OPTREQ\n", panel);
+    if (!PostMessageW(g_msg, WM_NM_OPTREQ, (WPARAM)panel, 0))
+        UiLog("opt request: post failed err=%lu\n", GetLastError());
+}
+
 static DWORD WINAPI IoThreadProc(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -7756,6 +7810,7 @@ static DWORD WINAPI IoThreadProc(LPVOID)
 
         if (!IoNext(3)) break;
         LabRunRequestIo();
+        OptRequestPollIo();
 
         // 顺序有讲究：先复位任务、再写进度种子、然后才回读进度——回读才不会读到上一轮的尾巴
         if (InterlockedExchange(&g_ioNeedKill, 0)) KillTaskInstance();

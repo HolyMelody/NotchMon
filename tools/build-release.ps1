@@ -162,20 +162,17 @@ foreach ($b in 'status.bat','start.bat','stop.bat','restart.bat','setup-task.bat
 
 $zip = Join-Path $Dist "NotchMon-$Ver-portable.zip"
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
-$sevenZip = 'C:\Program Files\7-Zip\7z.exe'
-if (Test-Path -LiteralPath $sevenZip) {
-    # zip 会写入修改/访问/创建三个时间，统一固定值（本 7z 21.03 的 zip 不接受 -mtc/-mta 开关）
-    $fixedTime = [datetime]::new(2026, 12, 21, 0, 0, 0, [DateTimeKind]::Local)
-    Get-ChildItem -LiteralPath (Join-Path $Dist 'portable') -Recurse -Force | ForEach-Object {
-        try { $_.CreationTime = $fixedTime } catch {}
-        try { $_.LastAccessTime = $fixedTime } catch {}
-        try { $_.LastWriteTime = $fixedTime } catch {}
-    }
-    & $sevenZip a -tzip -mx=9 $zip (Join-Path $Dist 'portable\*') | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw '7z 打包失败' }
-} else {
-    Compress-Archive -Path (Join-Path $Dist 'portable\NotchMon-*') -DestinationPath $zip -CompressionLevel Optimal -Force
-}
+# 5.10.27：确定性 zip。7z 21.03 的 zip 会把文件时间写进 extra field 且不接受 -mtc/-mta 开关，
+# 两次构建字节不同；改由 tools\mkzip-deterministic.py（stdlib zipfile）固定条目顺序（字典序）、
+# 时间戳（2026-12-21 00:00:00）、权限位、压缩参数（deflate 9），不写额外字段。
+$mkzip = Join-Path $Root 'tools\mkzip-deterministic.py'
+$pyExe = $null
+$pyCmd = Get-Command python -ErrorAction SilentlyContinue
+if ($pyCmd) { $pyExe = $pyCmd.Source }
+if (-not $pyExe) { $pyCmd = Get-Command py -ErrorAction SilentlyContinue; if ($pyCmd) { $pyExe = $pyCmd.Source } }
+if (-not $pyExe) { throw '找不到 python；portable.zip 需要 tools\mkzip-deterministic.py' }
+& $pyExe @($mkzip, (Join-Path $Dist "portable\NotchMon-$Ver"), "NotchMon-$Ver", $zip) | Out-Null
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $zip)) { throw 'portable.zip 打包失败' }
 
 # 只出一套：真嵌任务栏（bar=embed）实测在 Win10 上不渲染，已并入贴窗方案（详见 README v5.7.4）
 

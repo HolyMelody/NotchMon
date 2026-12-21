@@ -58,7 +58,7 @@
 | 107 | `setup-optimize-task.ps1` | 注册 `NotchMonOptimize` 免 UAC 优化任务 |
 | 108 | `NotchMonGuard.exe` | 守护清理原生小程序：读 `diag\guard_request.flag` 的 `cmd`（`cmd=4` 清全部待机；缺省 `cmd=5` 清低优先级待机），写 `diag\guard_ack.log` 回执；安全闸 `NM_MEMORY_ACTIONS_ENABLED=0` 时只写 `blocked:` 行即退出 |
 | 109 | `tools\setup-guard-task.ps1` | 注册 `NotchMonPurge` 守护任务 |
-| 110 | `nm.exe` | 状态查询命令行（`nm status --json`） |
+| 110 | `nm.exe` | 状态查询 + 脚本优化入口（`nm status --json`；`nm optimize [--wait [秒]] [--open-panel] [--root 目录]`，见 4.3） |
 | 111 | `IntelMSR.bin` | PawnIO 固件 blob（Intel MSR 温度读取） |
 
 ## 3. 计划任务（4 条）
@@ -98,6 +98,22 @@
 
 - 桌面：`NotchMon.lnk`，目标 `NotchMon.exe`，工作目录为安装目录；
 - 开始菜单：`NotchMon.lnk`，同上；描述为「刘海条监控 + 一键内存优化」。
+
+### 4.3 `nm.exe optimize`（脚本触发的一次优化）
+
+`nm.exe optimize`（别名 `opt`）是 5.10.27 起的脚本入口：往 `<安装目录>\diag\opt_request.flag` 写一份请求文件，界面落盘线程约 1 秒内消费，走与托盘/面板「优化」同一条 `DoOptimize()`。
+
+```powershell
+& '<安装目录>\nm.exe' optimize                        # 写请求，不等结果（面板关着）
+& '<安装目录>\nm.exe' optimize --wait 25 --open-panel # 等 D3：面板未开则先打开，等 resp-wire: D3 行
+& '<安装目录>\nm.exe' optimize --root '<安装目录>'    # 指定安装目录（默认取 nm.exe 所在目录）
+```
+
+- 选项：`--wait [秒]`（默认 15 s；等 `diag\ui.log` 出现本轮 `opt request: consumed` 后的新 `resp-wire: D3 t_done=` 行，并回显 `data\actions.csv` 与 `data\resp_pairs.csv` 末行）；`--open-panel`（面板未开时先打开——D3 要等面板自绘 ack，10 s 窗口）；`--root <目录>`。
+- 返回码：`0` 成功；`2` 用法或目录/日志文件缺失；`3` 界面没在运行或快照不新鲜（>5000 ms）；`4` 超时未见 D3。
+- 请求文件规则：只接受 15 s 内新写的普通文件（更旧记为 `opt request: stale flag dropped` 并删）、读后先删再派发（防重放）、拒绝重解析点（`opt request: reparse point rejected`）、正文须 `opt=1` 开头（否则 `opt request: bad body ignored`）。
+- 安全语义与手点一致：`NM_MEMORY_ACTIONS_ENABLED=0` 时 `DoOptimize()` 只读早退，不清待机、不裁剪。
+- 验收样例（隔离宏=1 实例）：`nm.exe optimize --wait 25 --open-panel` → `rc=0`，`ui.log` 出现 `opt request: consumed (panel=1) -> WM_NM_OPTREQ`、`fast lane: … ms=15 …`、`resp-wire: D3 t_done=…`，`actions.csv` 与 `resp_pairs.csv` 末行的 `t_done` 同值。
 
 ## 5. 温度通道与 PawnIO 依赖
 
@@ -154,6 +170,8 @@
 3. 删除桌面与开始菜单快捷方式；
 4. 删除 HKLM 下的卸载注册表项；
 5. 复制一份自身到 `%TEMP%`，由辅助进程等主进程退出后清空安装目录并自删，不留残壳。
+
+第 1 步与第 2 步需要与安装相同（管理员）权限：非提权会话里跑 `Uninstall.exe /uninstall /quiet` 时 `schtasks /delete` 会 `Access denied`（任务保留，`NotchMonUI` 仍指向已删目录）、提权运行的 `NotchMon.exe` 不会被 `taskkill` 结束（2026-12-21 真实安装包演练实测）；此时需要管理员执行卸载，或从演练前备份的 XML 重建任务（见 `preserved\opt-gate-20261222\out\inst-real\`）。
 
 ### 6.2 `uninstall.ps1`（脚本卸载）
 

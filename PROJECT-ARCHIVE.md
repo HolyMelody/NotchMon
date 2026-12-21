@@ -361,3 +361,9 @@ hwsm-selftest 入口 wmain 链接失败（非门禁）；resp-wire 的 D3 端到
 - **折中方案「手动才清」评估（仅结论，未实现）**：技术可行（约一个版本：把一把宏拆成 manual/auto 两把，并改面板与卡片文案、确认交互、status schema、actions.csv、全套门禁），但**不建议现在做**——与 2026-12-15 验收纪律相反（「内存修剪/清待机继续由统一安全闸拒绝」），收益无证据、短期可能因重读盘更差、不可回滚；若用户拍板：独立开关默认关 + 手动入口 + 每次确认（写明不可撤销/效果未知）+ 自动守护全关（状态显示「仅手动」）+ 照常记 `actions.csv` + 同套门禁与 31 分钟观测。更便宜的替代：只做状态展示与引导。
 - 回执与报告：`preserved/opt-gate2-20261222/receipt.json`、`report.md`、`archive-section.md`、`out/report-notes.md`。回滚：本轮未部署、未改生产文件（仅 `NotchMonGuard.exe` 在 `elev-run.ps1` 运行期间临时替换后已还原，sha 一致）。
 - 仍开放：配对实验（需 ~20 分钟机器空闲、前台稳定窗口）；拿到 ≥6 对 matched 且 c′ 达标后再走开闸→5.10.28→备份 R7→部署→31 分钟观测→生产 D3→tag/推 release；下轮更正预登记 V 措辞。
+
+### run1 实跑补充（2026-12-21 17:48–18:05，空闲窗口）
+- 触发：17:47:10 `elev-run.ps1 -Action launch`（隔离实例 pid 12720，elevated，5.10.27-gateiso2）→ 17:48:11 `run-gate-pair-g3.ps1 -Pairs 6 -Tag run1` → 18:05:16 DONE（`out/pair-g3-run1/`）→ analyze verdict：`pairs 6, V_pass 0, a_pass 6, b_matched 0, c_not_worse 0, cprime 0, d_hardfault_ok 5, pressure_skip_lines 5, pass_gate_open false`。
+- 动作臂：slot0 `elev=1 pressure=0 purge=0 purge_ms=1203`（samples 证清待机真生效：standby 4726→427，free 3→4479；`purge=` 是 avail 差，待机页也算 avail 所以显示 0）；slot2/4/6/8 `pressure skip`（cpu 90–100）；slot10 `elev=1 pressure=1 purge=220`（sb 4039→649）。「purge 真执行」2/6，按原字段 0/6。
+- 前台：slot0 fg_share 0.658（461/700 落 Notepad 16524）；slot1–11 fg_share 0.000（全落豆包 Chrome_WidgetWin_1 pid 8872 / explorer 8776）；fg_reset 每槽 7–8 次，ForceFront(Notepad) 17:49:50 起失效。CPU 比 pair0 1.572、pair5 1.410 超 25%，pair4 比值 0.778 但 scene 不一致。
+- 结论：V 与 b 未过 → 安全闸保持关闭，未开闸、未发版、未 tag。18:07 `elev-run.ps1 -Action kill` 收掉隔离实例（ui_running:false，只剩生产 16492），guard sha 一致。下一步：等 20 分钟「豆包不在前台 + 无后台扫描」窗口原样重跑 run2，或改预登记用真实前台窗口作观察对象（设计变更需拍板）。

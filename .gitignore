@@ -1,4 +1,4 @@
-﻿# 运行时产物 / 诊断证据，不入库（可随时重新生成）
+# 运行时产物 / 诊断证据，不入库（可随时重新生成）
 diag/
 *.log
 *.log.1
@@ -41,3 +41,8 @@ dist/portable/
 *.exe.new
 *.ini.bak
 dist/installer_res.o
+
+# 发布成品（构建产物，随 release 目录留档，不入库）
+dist/*.zip
+dist/*-setup*.exe
+dist/release-manifest-sha256.txt

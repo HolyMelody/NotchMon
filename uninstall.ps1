@@ -79,6 +79,17 @@ if ($LASTEXITCODE -eq 0) {
     }
 } else { Step ('优化任务 ' + $TaskOpt + ' 本来就不存在（双击药丸走静默模式，不会弹 UAC）') }
 
+# 2c) 计划任务（界面登录自启 NotchMonUI；由 tools\setup-ui-task.ps1 注册）
+$t = & schtasks.exe /query /tn 'NotchMonUI' /fo LIST 2>&1
+if ($LASTEXITCODE -eq 0) {
+    if ($DryRun) { Would '删除计划任务 NotchMonUI' }
+    else {
+        & schtasks.exe /delete /tn 'NotchMonUI' /f 2>&1 | Out-Null
+        $t2 = & schtasks.exe /query /tn 'NotchMonUI' /fo LIST 2>&1
+        Step ('界面自启任务已删除: ' + ($LASTEXITCODE -ne 0))
+    }
+} else { Step '界面自启任务本来就不存在' }
+
 # 3) 进程
 foreach ($n in 'NotchMon', 'NotchMonSens') {
     $p = @(Get-Process -Name $n -ErrorAction SilentlyContinue)
@@ -125,6 +136,7 @@ if (-not $DryRun) {
 Write-Host ''
 Write-Host '装回去的命令（需要时复制执行）：'
 Write-Host ('  reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v NotchMon /t REG_SZ /d ' + $ExeUI + ' /f')
+Write-Host ('  powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $Root 'tools\setup-ui-task.ps1') + '"   ← 重新注册 NotchMonUI 登录自启（一次 UAC）')
 Write-Host ('  schtasks /create /tn NotchMonSens /tr "' + $ExeSens + '" /sc onlogon /rl highest /ru ' + $env:USERNAME + ' /f')
 Write-Host '  powershell -NoProfile -ExecutionPolicy Bypass -File "D:\Wu\NotchMon\setup-optimize-task.ps1"   ← 一次 UAC，之后优化不再弹框'
 Write-Host '  或直接跑 src\backup\restore.ps1 -To new 让它把两个 exe 摆回去再自己拉起'

@@ -17,7 +17,7 @@
 #include <stdarg.h>
 #include <stddef.h>
 
-#define NM_VER_STR      L"5.10.24"
+#define NM_VER_STR      L"5.10.25"
 #ifndef NM_STATUS_MAP
 #define NM_STATUS_MAP   L"Local\\NotchMon_Status_v4"
 #endif

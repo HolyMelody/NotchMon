@@ -251,7 +251,7 @@ static int   g_pt10 = 120;            // 字号（0.1pt），实测自适应
 static int   g_boxX[3] = { 0 }, g_boxW[3] = { 0 };          // 每项整体（含胶囊）
 static int   g_lblW[3] = { 0 }, g_valW[3] = { 0 }, g_subW = 0;
 static bool  g_gauge[3] = { true, true, false };            // 只有 CPU/MEM 套胶囊
-static const wchar_t* g_lbl[3] = { L"CPU", L"MEM", L"TEMP" };
+static const wchar_t* g_lbl[3] = { L"处理器", L"内存", L"温度" };   // HIG B3：中文标签与条上中文文案一致；宽度由 TextW 动态量
 static RECT  g_gearRect = { 0, 0, 0, 0 };                    // 唯一可点区域（长药丸）
 static wchar_t g_sCpu[16], g_sMemPct[8], g_sMemSub[24], g_sTemp[16];
 
@@ -2708,6 +2708,7 @@ static GfxFrame g_cdf;
 static HDC     g_cdMeas = NULL;              // 量字宽专用的兼容 DC（画布还没建时也能量)
 static int     g_cdDpi = 0;
 static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0}, g_cdPolBtn = {0,0,0,0};
+static RECT    g_cdCloseHit = {0,0,0,0};   // HIG B1：关闭按钮命中区（视觉仍 20×20，命中四周各外扩 4 CSS px → 28×28）
 static int     g_cdLeft = 20;                 // 还剩几秒自动消失
 static bool    g_cdHover = false;
 static bool    g_cdWaitLeave = false;
@@ -3023,6 +3024,8 @@ static void CardPaint(void)
     // 标题行：左边“本次优化”，右边时间 + 关闭按钮
     g_cdClose.left = R - PX(CD_PAD) - PX(20); g_cdClose.top = y - PX(4);
     g_cdClose.right = g_cdClose.left + PX(20); g_cdClose.bottom = g_cdClose.top + PX(20);
+    g_cdCloseHit = g_cdClose;
+    InflateRect(&g_cdCloseHit, PX(4), PX(4));
     CDText(g_cdf.dc, g_cfSmall, g_cTitleL, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
            COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     CDText(g_cdf.dc, g_cfSmall, g_cTitleR, x0, y, W - 2 * PX(CD_PAD) - PX(70), PX(CD_TITLE_H),
@@ -3834,7 +3837,7 @@ static LRESULT CALLBACK CardProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_LBUTTONDOWN:
         {
             POINT pt = { (int)(short)LOWORD(l), (int)(short)HIWORD(l) };
-            if (PtInRect(&g_cdClose, pt))
+            if (PtInRect(&g_cdCloseHit, pt))
             {
                 KillTimer(h, 9); ShowWindow(h, SW_HIDE);
             }
@@ -8122,6 +8125,9 @@ static void AppWorkersStop(void)
     if (g_evShutdown) { CloseHandle(g_evShutdown); g_evShutdown = NULL; }
 }
 
+// Response A2 接线（nm_resp_wire）的日志出口：把待结算/ D3 判定结果落进 ui.log。
+static void WireLogLine(const char* s) { UiLog("resp-wire: %s\n", s); }
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 {
     InitPaths();      // 先按 exe 位置把所有绝对路径算出来，后面一律不再写死
@@ -8283,6 +8289,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int)
 
     UiLogReset();
     UiLogStart();                               // 日志落盘线程：此后 UiLog 只入队，界面线程不写盘
+    RespWireSetLog(WireLogLine);                // resp-wire 待结算/D3 判定摘要进 ui.log
     SetUnhandledExceptionFilter(CrashFilter);   // 崩了先在 ui.log 留一行证据，再按系统默认流程结束
 
     // 自动回收目前整体暂停；启动时就收紧守护开关，避免首轮账本到达前短暂显示/运行成开启。

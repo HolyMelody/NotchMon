@@ -1,0 +1,219 @@
+# NotchMon 安装指南（5.10.25）
+
+本指南覆盖两种交付形态的安装方式、落位清单、计划任务、注册表、温度通道（PawnIO）依赖、卸载与回滚。程序内部组成、采样判据与脚本说明见仓库根目录 `README.md`。
+
+## 1. 交付形态
+
+| 产物 | 形态 | 安装方式 |
+|---|---|---|
+| `NotchMon-<版本>-setup.exe` | 薄安装包（自带 C++ 安装器，无第三方运行时） | 双击，安装时弹一次 UAC |
+| `NotchMon-<版本>-portable.zip` | 绿色版（解压即用） | 解压后双击 `setup-ui.bat` 补装任务 |
+
+运行环境：Windows 10 / 11；PowerShell 5.1 及以上（安装器以 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File` 调用脚本）。安装包未签名，首次运行可能出现 SmartScreen「未知发布者」提示。
+
+### 1.1 薄安装包 setup.exe
+
+默认安装目录为 `C:\Program Files\NotchMon`，可用命令行开关覆盖。
+
+| 开关 | 作用 |
+|---|---|
+| `/dir=<路径>` | 指定安装目录（含空格需加引号） |
+| `/quiet` | 不弹确认框、不弹结果框、不出进度条（供脚本调用） |
+| `/extractonly <目录>` | 只把内嵌文件摊到目录，不写任务、不写注册表（验包用） |
+| `/uninstall` | 走卸载流程（安装目录里的 `Uninstall.exe` 就是它自己） |
+
+安装流程（`DoInstall`）：
+
+1. 创建安装目录与 `diag\` 子目录；
+2. 展开内嵌的 11 项载荷（见第 2 节）；
+3. 把安装器自身复制为安装目录下的 `Uninstall.exe`；
+4. 依次调用三个 setup 脚本注册计划任务（见第 3 节）；
+5. 创建桌面与开始菜单快捷方式；
+6. 写入 HKLM 卸载注册表项；
+7. 安装完成后立即拉起 `NotchMon.exe`。
+
+任务装不上不会把整次安装判为失败：界面会退回免提权（`-NoElevate`）模式，需要管理员的步骤只记日志、跳过。
+
+### 1.2 绿色版 portable.zip
+
+解压后目录内包含界面、传感器、守护三个原生程序与优化/闲置扫描脚本。补装登录自启任务的步骤：
+
+- 双击 `setup-ui.bat`（等价于运行 `tools\setup-ui-task.ps1`），首次弹一次 UAC；之后每次登录由系统静默拉起。
+- 传感器任务 `NotchMonSens` 由 `tools\nm.ps1 -Action setup` 补建（`schtasks /create /sc ONLOGON /rl HIGHEST`）。
+
+绿色版包内文件（`tools\build-release.ps1` 的 portable 清单）：`NotchMon.exe`、`NotchMonSens.exe`、`NotchMonGuard.exe`、`Optimize.ps1`、`IdleScan.ps1`、`README.md`、`setup-optimize-task.ps1`、`setup-ui.bat`、`uninstall.ps1`、`idle-test.ps1`、`NotchMon.ini`、`IntelMSR.bin`、`nm.exe`、`tools\setup-ui-task.ps1`、`tools\nm.ps1`，以及 `status.bat`、`start.bat`、`stop.bat`、`restart.bat`、`setup-task.bat`、`guard-setup.bat`、`tail-log.bat` 包装脚本。
+
+## 2. 安装落位清单（11 项载荷）
+
+安装器内嵌资源 RCDATA 101–111，与落位文件一一对应（来源：`installer\installer.rc`、`installer\Installer.cpp` 的 `g_files`）：
+
+| 资源 ID | 落位文件 | 作用 |
+|---|---|---|
+| 101 | `NotchMon.exe` | 界面进程：监控条、结果卡、托盘、10 秒进程采样 |
+| 102 | `NotchMonSens.exe` | 传感器进程：温度/频率读数，写共享内存 `Local\NotchMonSens_v1` |
+| 103 | `Optimize.ps1` | 一键优化入口：触发一轮评估，结果写 `optimize_result.txt` |
+| 104 | `IdleScan.ps1` | 闲置识别与分级清理（A1 / A1g / A2 / B） |
+| 105 | `README.md` | 仓库说明文档 |
+| 106 | `tools\setup-ui-task.ps1` | 注册 `NotchMonUI` 登录自启任务 |
+| 107 | `setup-optimize-task.ps1` | 注册 `NotchMonOptimize` 免 UAC 优化任务 |
+| 108 | `NotchMonGuard.exe` | 守护清理原生小程序（只清低优先级待机） |
+| 109 | `tools\setup-guard-task.ps1` | 注册 `NotchMonPurge` 守护任务 |
+| 110 | `nm.exe` | 状态查询命令行（`nm status --json`） |
+| 111 | `IntelMSR.bin` | PawnIO 固件 blob（Intel MSR 温度读取） |
+
+## 3. 计划任务（4 条）
+
+生产环境实际存在四条任务，可用 `schtasks /query /tn <任务名> /fo list /v` 只读核对：
+
+| 任务名 | 触发 | 运行身份 / 权限 | 动作 | 作用 |
+|---|---|---|---|---|
+| `NotchMonUI` | 登录时 | 当前用户，最高权限（HIGHEST） | `NotchMon.exe` | 界面自启；电池可用、无运行时限、多实例并行（经 XML 补写） |
+| `NotchMonSens` | 登录时 | 当前用户，最高权限（HIGHEST） | `NotchMonSens.exe` | 传感器读数进程，心跳写入共享内存 |
+| `NotchMonOptimize` | 仅手动触发 | 当前用户，最高权限（HIGHEST） | `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<安装目录>\Optimize.ps1" -Safe -Idle -NoElevate` | 双击药丸触发的一轮优化；任务本身带管理员令牌，不再每次弹 UAC |
+| `NotchMonPurge` | 无触发（一次性条目） | 当前用户，最高权限（HIGHEST） | `NotchMonGuard.exe` | 只由界面进程 `schtasks /run` 调起；内存极紧时清低优先级待机 |
+
+说明：
+
+- `NotchMonOptimize` 的执行时限为 30 分钟，多实例策略 `IgnoreNew`，允许电池启动。
+- 守护任务单开一条，是因为主优化任务 `IgnoreNew` 会拒收 `/run`；且内存极紧时 PowerShell 自身起不来，必须走原生 exe。
+- 任务缺失时的补装：绿色版跑 `setup-ui.bat`；传感器任务用 `tools\nm.ps1 -Action setup`，或手工执行 `schtasks /create /tn NotchMonSens /tr "<NotchMonSens.exe 路径>" /sc ONLOGON /rl HIGHEST /ru <用户名> /f`。
+
+## 4. 注册表与快捷方式
+
+### 4.1 卸载注册表项
+
+安装器写入 `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\NotchMon`：
+
+| 值名 | 内容 |
+|---|---|
+| `DisplayName` | `NotchMon` |
+| `DisplayVersion` | 安装版本号（编译期由 `src\nm_status.h` 的 `NM_VER_STR` 传入） |
+| `Publisher` | `HolyMelody` |
+| `InstallLocation` | 安装目录 |
+| `DisplayIcon` | `C:\Windows\System32\shell32.dll,13` |
+| `UninstallString` | `"<安装目录>\Uninstall.exe" /uninstall` |
+| `NoModify` / `NoRepair` | `1`（禁止修改与修复入口） |
+
+### 4.2 快捷方式
+
+- 桌面：`NotchMon.lnk`，目标 `NotchMon.exe`，工作目录为安装目录；
+- 开始菜单：`NotchMon.lnk`，同上；描述为「刘海条监控 + 一键内存优化」。
+
+## 5. 温度通道与 PawnIO 依赖
+
+### 5.1 读数链路
+
+`NotchMonSens.exe` 的温度取数路线（来源：`src\NotchMonSens.cpp`）：
+
+1. 加载 `C:\Program Files\PawnIO\PawnIOLib.dll`；
+2. 取导出符号 `pawnio_open` / `pawnio_load` / `pawnio_execute` / `pawnio_close`，打开 PawnIO 系统驱动；
+3. 从 exe 所在目录读取 `IntelMSR.bin` 作为固件 blob，交给 `pawnio_load`；
+4. 经 `ioctl_read_msr` 读 MSR：`0x1A2`（TEMP_TARGET，取 Tjmax）、`0x1B1`（IA32_PACKAGE_THERM_STATUS，封装温度）、`0xCE`（MSR_PLATFORM_INFO，非睿频倍频，仅日志）、`0x198`（IA32_PERF_STATUS，诊断用）；
+5. 温度 = Tjmax − 距 Tjmax 偏移，写入共享内存供界面只读。
+
+全程只读，不写任何寄存器。
+
+### 5.2 IntelMSR.bin 校验
+
+- 大小：5,452 字节；
+- SHA-256：`30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12`；
+- 核对命令：`Get-FileHash "<安装目录>\IntelMSR.bin" -Algorithm SHA256`。
+
+源码树 `modules\` 目录下另存有 AMD、AppleT2、Nvidia、Zhaoxin 等其他平台 blob；安装包载荷只携带 `IntelMSR.bin`。
+
+### 5.3 降级与错误码
+
+无 PawnIO 运行库、驱动未起、blob 缺失或损坏时，温度不显示，界面进入降级态。错误码随共享内存心跳发布，可由状态口读取：
+
+```powershell
+& '<安装目录>\nm.exe' status --json | ConvertFrom-Json
+```
+
+关注字段：`temp_ok`、`temp_c`、`temp_source`、`temp_err_code`、`temp_err_reason`。
+
+| errCode | 含义 |
+|---|---|
+| 1 | `PawnIOLib.dll` 加载失败（PawnIO 未安装或路径变更） |
+| 2 | PawnIO 导出符号缺失 |
+| 3 | `pawnio_open` 失败（驱动未起或权限不足） |
+| 4 | `IntelMSR.bin` 缺失 |
+| 5 | blob 为空或损坏 |
+| 6 | `pawnio_load` 返回负 rc |
+| 7 | 热状态 MSR 读取失败 |
+
+传感器启动诊断写在 `diag\reader.log`：前两行为 `=== NotchMonSens start ===` 与 `PawnIO open + blob loaded; Tjmax=100 …`。
+
+## 6. 卸载
+
+### 6.1 `Uninstall.exe`（薄安装包自带）
+
+`Uninstall.exe /uninstall`（等价于 `setup.exe /uninstall`）执行流程：
+
+1. 删除四条计划任务：`NotchMonUI`、`NotchMonSens`、`NotchMonOptimize`、`NotchMonPurge`；
+2. `taskkill` 结束 `NotchMon.exe`、`NotchMonSens.exe`；
+3. 删除桌面与开始菜单快捷方式；
+4. 删除 HKLM 下的卸载注册表项；
+5. 复制一份自身到 `%TEMP%`，由辅助进程等主进程退出后清空安装目录并自删，不留残壳。
+
+### 6.2 `uninstall.ps1`（脚本卸载）
+
+脚本位于安装目录，用法：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1           # 基线
+powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -Purge    # 连产物一起删
+powershell -NoProfile -ExecutionPolicy Bypass -File uninstall.ps1 -DryRun  # 只打印，不动手
+```
+
+基线行为：
+
+- 删除自启项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\NotchMon`；
+- 删除计划任务 `NotchMonSens`、`NotchMonPurge`、`NotchMonOptimize`；
+- 结束 `NotchMon`、`NotchMonSens` 进程；
+- 全部文件与日志保留。
+
+`-Purge` 在基线之上再删：`optimize.log`、`optimize.log.1`、`idlescan.log`、`idlescan.log.1`、`.optstate.json`、`diag\` 目录，以及 `NotchMon.exe`、`NotchMonSens.exe`。
+
+刻意不动的内容：`src\`（源码与旧版备份）、`Optimize.ps1`、`setup-optimize-task.ps1`、桌面「一键优化.bat」。需要彻底删干净，卸载完成后手动删除整个安装目录即可。
+
+## 7. 回滚
+
+### 7.1 备份目录
+
+安装目录下 `diag\rollback-*` 为各轮变更前的文件备份。实测生产目录（只读列出）共 5 个：
+
+| 备份目录 | 内含文件 |
+|---|---|
+| `rollback-5.10.22-before-5.10.23-20261217` | `NotchMon.exe`、`NotchMon.ini`、`NotchMonSens.exe` |
+| `rollback-5.10.23-before-opt-20261217` | `nm.exe`、`NotchMon.exe`、`NotchMon.ini`、`NotchMonSens.exe` |
+| `rollback-opt-round1-20261217` | `nm.exe`、`NotchMon.exe`、`NotchMon.ini`、`NotchMonGuard.exe`、`NotchMonSens.exe` |
+| `rollback-opt-round2-20261217` | `nm.exe`、`NotchMon.exe`、`NotchMon.ini`、`NotchMonGuard.exe`、`NotchMonSens.exe` |
+| `rollback-opt-round3-20261217` | `nm.exe`、`NotchMon.exe`、`NotchMon.ini`、`NotchMonGuard.exe`、`NotchMonSens.exe` |
+
+### 7.2 恢复步骤
+
+1. 先停掉界面与传感器进程（`stop.bat`，或 `taskkill /f /im NotchMon.exe`、`taskkill /f /im NotchMonSens.exe`）；
+2. 从选定的 `rollback-*` 目录把 `NotchMon.exe`、`NotchMonSens.exe`、`NotchMonGuard.exe`、`nm.exe`、`NotchMon.ini` 复制回安装目录，覆盖现有文件；
+3. 重新拉起界面，核对状态。
+
+更早的基线（2026-12-10 改造前的卡片版、单行版）由源码树 `src\backup\restore.ps1` 管理：
+
+```powershell
+powershell -File src\backup\restore.ps1 -Check     # 只核对，不动手
+powershell -File src\backup\restore.ps1 -To old    # 回卡片版
+powershell -File src\backup\restore.ps1 -To new    # 回单行版
+```
+
+### 7.3 回滚后验证
+
+- `nm.exe status --json` 返回 `ok: true`；
+- `diag\reader.log` 前两行为 `=== NotchMonSens start ===` 与 `PawnIO open + blob loaded; Tjmax=100 …`；
+- 温度字段 `temp_ok` 为 `true`，`temp_c` 有合理读数。
+
+## 8. 安装后核对清单
+
+- [ ] 四条计划任务均存在：`schtasks /query /tn NotchMonUI`、`NotchMonSens`、`NotchMonOptimize`、`NotchMonPurge`；
+- [ ] `nm status` 显示界面运行、快照新鲜；
+- [ ] 托盘图标与顶部状态条可见；
+- [ ] 温度有读数，`temp_err_code` 为 0；
+- [ ] 桌面与开始菜单快捷方式指向正确目录。

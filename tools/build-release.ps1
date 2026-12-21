@@ -97,8 +97,9 @@ foreach ($p in $payload) {
 
 # --- nm.exe：用同一工具链现场编（-static，单 g++ 串行）---
 $nmOut = Join-Path $Pl 'nm.exe'
-& $gpp -O2 -s -static -municode -finput-charset=UTF-8 -o $nmOut (Join-Path $Root 'src\nm.cpp')
-if ($LASTEXITCODE -ne 0) { throw 'nm.exe 编译失败' }
+$nmArgs = @('-O2','-s','-static','-municode','-Wl,--no-insert-timestamp','-finput-charset=UTF-8','-o',$nmOut,(Join-Path $Root 'src\nm.cpp'))
+$p = Start-Process -FilePath $gpp -ArgumentList $nmArgs -NoNewWindow -Wait -PassThru
+if ($p.ExitCode -ne 0) { throw "nm.exe 编译失败 rc=$($p.ExitCode)" }
 
 # --- 安装包（正式版：带 requireAdministrator 清单，双击即弹 UAC）---
 $res = Join-Path $Dist 'installer_res.o'
@@ -113,10 +114,10 @@ $setup = Join-Path $Dist "NotchMon-$Ver-setup.exe"
 $verHdr = Join-Path $Root 'installer\_appversion.h'
 Set-Content -LiteralPath $verHdr -Value ("#define APPVERSION L`"$Ver`"") -Encoding ASCII
 try {
-    & $gpp -O2 -s -mwindows -municode -UUNICODE -U_UNICODE -finput-charset=UTF-8 -include $verHdr -o $setup `
-        (Join-Path $Root 'installer\Installer.cpp') $res `
-        -lole32 -loleaut32 -luuid -lshlwapi -lshell32 -lgdi32
-    if ($LASTEXITCODE -ne 0) { throw 'g++ 失败（setup）' }
+    $setupArgs = @('-O2','-s','-mwindows','-municode','-UUNICODE','-U_UNICODE','-Wl,--no-insert-timestamp','-finput-charset=UTF-8','-include',$verHdr,'-o',$setup,
+        (Join-Path $Root 'installer\Installer.cpp'),$res,'-lole32','-loleaut32','-luuid','-lshlwapi','-lshell32','-lgdi32')
+    $p = Start-Process -FilePath $gpp -ArgumentList $setupArgs -NoNewWindow -Wait -PassThru
+    if ($p.ExitCode -ne 0) { throw "g++ 失败（setup）rc=$($p.ExitCode)" }
 } finally { Remove-Item -LiteralPath $verHdr -Force -ErrorAction SilentlyContinue }
 
 # --- 可选：无清单版（去 1 24 "installer.manifest"），仅供 /extractonly 隔离测试，不弹 UAC ---
@@ -133,10 +134,10 @@ if ($NoManifest) {
     $setupNoMan = Join-Path $Dist "NotchMon-$Ver-setup-nomanifest.exe"
     Set-Content -LiteralPath $verHdr -Value ("#define APPVERSION L`"$Ver`"") -Encoding ASCII
     try {
-        & $gpp -O2 -s -mwindows -municode -UUNICODE -U_UNICODE -finput-charset=UTF-8 -include $verHdr -o $setupNoMan `
-            (Join-Path $Root 'installer\Installer.cpp') $res `
-            -lole32 -loleaut32 -luuid -lshlwapi -lshell32 -lgdi32
-        if ($LASTEXITCODE -ne 0) { throw 'g++ 失败（setup NoManifest）' }
+        $setupArgs2 = @('-O2','-s','-mwindows','-municode','-UUNICODE','-U_UNICODE','-Wl,--no-insert-timestamp','-finput-charset=UTF-8','-include',$verHdr,'-o',$setupNoMan,
+            (Join-Path $Root 'installer\Installer.cpp'),$res,'-lole32','-loleaut32','-luuid','-lshlwapi','-lshell32','-lgdi32')
+        $p = Start-Process -FilePath $gpp -ArgumentList $setupArgs2 -NoNewWindow -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "g++ 失败（setup NoManifest）rc=$($p.ExitCode)" }
     } finally { Remove-Item -LiteralPath $verHdr -Force -ErrorAction SilentlyContinue }
 }
 
@@ -163,6 +164,13 @@ $zip = Join-Path $Dist "NotchMon-$Ver-portable.zip"
 Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
 $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
 if (Test-Path -LiteralPath $sevenZip) {
+    # zip 会写入修改/访问/创建三个时间，统一固定值（本 7z 21.03 的 zip 不接受 -mtc/-mta 开关）
+    $fixedTime = [datetime]::new(2026, 12, 21, 0, 0, 0, [DateTimeKind]::Local)
+    Get-ChildItem -LiteralPath (Join-Path $Dist 'portable') -Recurse -Force | ForEach-Object {
+        try { $_.CreationTime = $fixedTime } catch {}
+        try { $_.LastAccessTime = $fixedTime } catch {}
+        try { $_.LastWriteTime = $fixedTime } catch {}
+    }
     & $sevenZip a -tzip -mx=9 $zip (Join-Path $Dist 'portable\*') | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '7z 打包失败' }
 } else {

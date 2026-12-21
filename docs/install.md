@@ -56,7 +56,7 @@
 | 105 | `README.md` | 仓库说明文档 |
 | 106 | `tools\setup-ui-task.ps1` | 注册 `NotchMonUI` 登录自启任务 |
 | 107 | `setup-optimize-task.ps1` | 注册 `NotchMonOptimize` 免 UAC 优化任务 |
-| 108 | `NotchMonGuard.exe` | 守护清理原生小程序（只清低优先级待机） |
+| 108 | `NotchMonGuard.exe` | 守护清理原生小程序：读 `diag\guard_request.flag` 的 `cmd`（`cmd=4` 清全部待机；缺省 `cmd=5` 清低优先级待机），写 `diag\guard_ack.log` 回执；安全闸 `NM_MEMORY_ACTIONS_ENABLED=0` 时只写 `blocked:` 行即退出 |
 | 109 | `tools\setup-guard-task.ps1` | 注册 `NotchMonPurge` 守护任务 |
 | 110 | `nm.exe` | 状态查询命令行（`nm status --json`） |
 | 111 | `IntelMSR.bin` | PawnIO 固件 blob（Intel MSR 温度读取） |
@@ -70,7 +70,7 @@
 | `NotchMonUI` | 登录时 | 当前用户，最高权限（HIGHEST） | `NotchMon.exe` | 界面自启；电池可用、无运行时限、多实例并行（经 XML 补写） |
 | `NotchMonSens` | 登录时 | 当前用户，最高权限（HIGHEST） | `NotchMonSens.exe` | 传感器读数进程，心跳写入共享内存 |
 | `NotchMonOptimize` | 仅手动触发 | 当前用户，最高权限（HIGHEST） | `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<安装目录>\Optimize.ps1" -Safe -Idle -NoElevate` | 双击药丸触发的一轮优化；任务本身带管理员令牌，不再每次弹 UAC |
-| `NotchMonPurge` | 无触发（一次性条目） | 当前用户，最高权限（HIGHEST） | `NotchMonGuard.exe` | 只由界面进程 `schtasks /run` 调起；内存极紧时清低优先级待机 |
+| `NotchMonPurge` | 无触发（一次性条目） | 当前用户，最高权限（HIGHEST） | `NotchMonGuard.exe` | 只由界面进程 `schtasks /run` 调起；按 `diag\guard_request.flag` 的 `cmd` 清待机（界面当前发 `cmd=4` 全部待机），结果追加到 `diag\guard_ack.log` |
 
 说明：
 

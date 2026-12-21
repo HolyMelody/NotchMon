@@ -54,6 +54,39 @@
 #include "nm_resp_wire.h"  // 面板自绘完成 -> 响应层内容侧 ack（D3 两路信号之一）
 
 // ---------------------------------------------------------------------------
+// 0) 实验台开关（5.10.28）
+// ---------------------------------------------------------------------------
+// 隔离实验（配对响应测量）时，面板如果居中置顶 + SetForegroundWindow，会挡住屏幕中央并
+// 抢走前台，用户的真实点击落在面板上（或直接把它关了），整段实验作废。打开这个开关后：
+//   * 面板窗口建在虚拟桌面之外（虚拟屏右缘外 16 px），不进任务栏/Alt-Tab（WS_EX_TOOLWINDOW）；
+//   * 不再 SetForegroundWindow / HWND_TOP / TOPMOST，显示用 SW_SHOWNOACTIVATE，
+//     WM_MOUSEACTIVATE 返回 MA_NOACTIVATE，绝不抢焦点；
+//   * 切页/DPI 校正时也不把窗口夹回工作区（保持屏外位置）。
+// 其余一切照旧：WM_PAINT 照走 PaintNow → RespWirePaintAck，D3 首帧判定不变。
+// 正常运行不设 NM_TEST_RIG，行为与 5.10.27 一致；隔离测试构建可加 -DNM_TEST_RIG_FORCE 强制打开。
+static bool TestRigOn(void)
+{
+#ifdef NM_TEST_RIG_FORCE
+    return true;
+#else
+    static int s = -1;
+    if (s < 0) {
+        wchar_t v[8] = { 0 };
+        DWORD n = GetEnvironmentVariableW(L"NM_TEST_RIG", v, 8);
+        s = (n == 1 && v[0] == L'1') ? 1 : 0;
+    }
+    return s == 1;
+#endif
+}
+
+// 屏外落位坐标：虚拟桌面右缘外 16 px（任何"把面板挪回工作区"的路径都改走这里）。
+static void TestRigParkPos(int* x, int* y)
+{
+    *x = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 16;
+    *y = GetSystemMetrics(SM_YVIRTUALSCREEN) + 16;
+}
+
+// ---------------------------------------------------------------------------
 // 1) 尺寸表 SZ —— 全部是 96 DPI 下的逻辑像素，运行时统一 D(v) 换算
 // ---------------------------------------------------------------------------
 namespace SZ {
@@ -2816,6 +2849,7 @@ static void PageGo(Pg p)
     if (y + D(lh) > mi.rcWork.bottom - 8) y = mi.rcWork.bottom - D(lh) - 8;
     if (x < mi.rcWork.left) x = mi.rcWork.left;
     if (y < mi.rcWork.top) y = mi.rcWork.top;
+    if (TestRigOn()) TestRigParkPos(&x, &y);   // 5.10.28 实验台：切页不把窗口夹回工作区
     SetWindowPos(g_hwnd, nullptr, x, y, D(lw), D(lh),
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
     SurfDrop(&g_cache);
@@ -3053,6 +3087,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_MOUSEACTIVATE:   // 5.10.28 实验台：被点到也不抢前台
+        if (TestRigOn()) return MA_NOACTIVATE;
+        break;
 
     case WM_SIZE:
         RoundRegion(h);
@@ -3308,8 +3346,9 @@ static HWND CreateProtoWindow(int lw, int lh)
     int w = D(lw), h = D(lh);
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
+    if (TestRigOn()) TestRigParkPos(&x, &y);   // 5.10.28 实验台：屏外建窗，不遮挡、不抢焦点
 
-    return CreateWindowExW(WS_EX_APPWINDOW, L"NotchMonUiProto", L"NotchMon · 管理面板",
+    return CreateWindowExW(TestRigOn() ? WS_EX_TOOLWINDOW : WS_EX_APPWINDOW, L"NotchMonUiProto", L"NotchMon · 管理面板",
                            WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX,
                            x, y, w, h, nullptr, nullptr, wc.hInstance, nullptr);
 }
@@ -3746,10 +3785,14 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
     g_pull = pull;
     if (g_hwnd && IsWindow(g_hwnd)) {
         // 从托盘/任务栏按钮回来：最小化时先复原，隐藏时直接亮
-        ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
+        if (TestRigOn()) {
+            if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
+            ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);   // 5.10.28 实验台：不抢前台
+        } else
+            ShowWindow(g_hwnd, IsIconic(g_hwnd) ? SW_RESTORE : SW_SHOW);
         g_open = true;
         SetTimer(g_hwnd, 1, g_loading ? 50 : 5000, nullptr); // 首读延后；常规刷新每 5 秒，减轻 UI 消息线程
-        SetForegroundWindow(g_hwnd);
+        if (!TestRigOn()) SetForegroundWindow(g_hwnd);
         // 先显示现有帧，完整取数与构建交给下一拍，避免占住任务栏 WM_LBUTTONUP 的同步调用链。
         InvalidateRect(g_hwnd, nullptr, FALSE);
         return;
@@ -3769,6 +3812,7 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
             int w = D(SZ::WIN_W_S), h = D(SZ::WIN_H_S);
             int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
             int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - h) / 2;
+            if (TestRigOn()) TestRigParkPos(&x, &y);   // 5.10.28 实验台：DPI 校正也不挪回工作区
             SetWindowPos(g_hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
@@ -3781,9 +3825,14 @@ NM_PANEL_EXPORT void NmPanelOpen(NmPanelPullFn pull)
             else if (!_wcsicmp(pg, L"pro")) PageGo(PG_PRO);
         }
     }
-    ShowWindow(g_hwnd, SW_SHOW);
-    SetForegroundWindow(g_hwnd);
-    SetWindowPos(g_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    if (TestRigOn()) {
+        // 5.10.28 实验台：SW_SHOWNOACTIVATE 不激活、不 SetForegroundWindow、不抬 z 序
+        ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
+    } else {
+        ShowWindow(g_hwnd, SW_SHOW);
+        SetForegroundWindow(g_hwnd);
+        SetWindowPos(g_hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    }
     // 不在调用者（常为任务栏鼠标回调）里同步强制首帧 WM_PAINT；
     // ShowWindow 后由消息循环自然派发首帧，避免低内存时点击路径被绘制拖住。
     SetTimer(g_hwnd, 1, 50, nullptr);     // 首帧只显示读取提示；先返回任务栏点击，再拉真值

@@ -182,6 +182,23 @@ static bool OptPressureGate(bool cpuPressed, int availableMB)
     return cpuPressed || availableMB < 2560;
 }
 
+// 实验实例开关（只在隔离构建里开）：-DNM_TEST_RIG_FORCE 或环境变量 NM_TEST_RIG=1。
+// nm_panel.cpp 里那份 TestRigOn() 管的是“窗口屏外+不抢焦点”，这里这一份只管
+// “配对实验要不要放宽内存压力门槛”——分开写，谁改谁不影响谁。
+static bool RigOverride(void)
+{
+#ifdef NM_TEST_RIG_FORCE
+    return true;
+#endif
+    static int cached = -1;
+    if (cached < 0)
+    {
+        wchar_t b[8] = { 0 };
+        cached = (GetEnvironmentVariableW(L"NM_TEST_RIG", b, 8) > 0 && b[0] == L'1') ? 1 : 0;
+    }
+    return cached == 1;
+}
+
 static void UiLog(const char* fmt, ...);
 static int g_blitSkip = 0;
 static DWORD g_blitSkipLog = 0;
@@ -424,6 +441,9 @@ static void IoAccQueue(int d, int cut, int ok, const wchar_t* how)
 static void   OptBaseSnap(void);            // 定义在账本快照之后（那里才拿得到 g_led）
 static int    OptFzNow(void);               // 同一份新鲜度判据，FZ 无效时才回退可用差
 static int    StandbyLowMB(void);           // 同上：低优先级待机 MB（压力闸门用）
+static int    StandbyLowMBFresh(void);      // 现采低优先级待机 MB（-1=取不到）；清待机前后各一次，差值即清掉量
+static int    CommitUsedPct(void);          // 已提交/提交上限（%），0=取不到
+static int    IniGet(const wchar_t* sec, const wchar_t* key, int def);   // 定义在配置加载之后
 
 // 可用物理内存（MB）：只用来给"真回收"记账，口径固定，不和 PDH 那套混着算。
 // 5.10.4：改成读采样线程发布的缓存值。这一句原来是 GlobalMemoryStatusEx ——
@@ -3487,7 +3507,17 @@ static void CardPollIo(void)
 // 所以再抠脚本也抠不出这几分钟。这只进程本来就在跑，清待机、收工作集都是几毫秒的
 // 系统调用，加起来几百毫秒就能出结果——这才是“点了立刻有东西”。
 #define NM_SYS_MEM_LIST   80
-#define NM_PURGE_STANDBY  4
+// 清待机有两条档，区别只在“放掉哪一层待机”，不在清多少：
+//   5 = 只放 0/1 级（低优先级）待机 —— 正在被读的文件缓存那层（2 级以上）留着，
+//       清完不会触发整片重读盘，代价是可清量小、有时不足 300 MB 就不动手；
+//   4 = 连正常优先级一起放 —— 把所有待机（含热文件缓存）交出去，实测一次阻塞 85 秒
+//       （22:38:09 → 22:39:34），且清完必然重读盘。
+// R6–R8 的动作路径一直写的是 4：R8 夜间 30 轮 180 个动作槽全部走 4，硬缺页判据 d 30 轮
+// 0 次达标（最高 4/6，均值 2.57/6）。这条负结果的因果到此为止一直没被隔离验证过——
+// 4 把热缓存一起丢了，重读盘是必然的，跟“清了有没有用”根本不是同一个问题。
+// 故默认改 5；4 降级为救急档，只在显式配置 + 清完低优先级仍低于 800 MB 时才允许（见 OptFastThread）。
+#define NM_PURGE_STANDBY_LOW   5
+#define NM_PURGE_STANDBY_ALL   4
 
 typedef long (WINAPI* PFN_NtSetSysInfo)(int, void*, unsigned long);
 typedef BOOL (WINAPI* PFN_EmptyWs)(HANDLE);
@@ -3498,6 +3528,18 @@ static int OptFreeMB(void)
     ms.dwLength = sizeof(ms);
     if (!GlobalMemoryStatusEx(&ms)) return 0;
     return (int)(ms.ullAvailPhys / (1024 * 1024));
+}
+
+// 已提交 / 提交上限（%）。0 = 取不到。
+// 为什么加这条：可用物理内存高不代表不缺内存——提交量贴着上限时，任何一次分配都可能触发
+// 系统自己去腾（页文件回写、压缩），那时候清低优先级待机是真的有用；反之可用量只是一时高，
+// 清了纯属白清。两条合起来判“内存到底紧不紧”。
+static int CommitUsedPct(void)
+{
+    PERFORMANCE_INFORMATION pi; ZeroMemory(&pi, sizeof(pi));
+    if (!GetPerformanceInfo(&pi, sizeof(pi)) || !pi.CommitLimit) return 0;
+    unsigned long long used = (unsigned long long)pi.CommitTotal * 100ull;
+    return (int)(used / (unsigned long long)pi.CommitLimit);
 }
 
 static volatile LONG g_elevatedOn = 0;
@@ -3548,7 +3590,7 @@ static bool OptPriv(const wchar_t* nm)
 
 // 清待机列表：一个系统调用，放掉的是“压在内存里但没人要的页”，不关任何程序。
 // 要 SeProfileSingleProcessPrivilege（管理员），提权版本才有。返回清出来的 MB。
-static int OptPurgeStandby(int* denied)
+static int OptPurgeStandby(int cmd, int* denied)
 {
     if (denied) *denied = 0;
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
@@ -3561,17 +3603,24 @@ static int OptPurgeStandby(int* denied)
         if (denied) *denied = 1;
         return 0;
     }
-    int cmd = NM_PURGE_STANDBY;
-    int before = OptFreeMB();
+    // 计量口径（R9 修正）：清掉多少 = 低优先级待机的前后差。
+    // 以前用 avail 差（OptFreeMB 前后），但待机页本来就计入 avail —— 清掉只是把页从
+    // 待机列表挪进空闲列表，总量不变，所以 avail 差恒为 0：R8 三十轮里满屏的 purge=0
+    // 不是“没清”，是“量错了”（那时的 V 判据靠 purge_ms 才没被带偏）。
+    // 现采不用 g_led：那是采样线程 1 Hz 发布的缓存，清一次只要几百毫秒，前后读到的是同一份。
+    int before = StandbyLowMBFresh();
+    if (before < 0) before = StandbyLowMB();
     long st = fn(NM_SYS_MEM_LIST, &cmd, (unsigned long)sizeof(cmd));
-    int after = OptFreeMB();
+    int after = StandbyLowMBFresh();
     if (st != 0)
     {
-        UiLog("purge ntstatus=0x%08lX\n", (unsigned long)st);
+        UiLog("purge cmd=%d ntstatus=0x%08lX\n", cmd, (unsigned long)st);
         if (denied && (unsigned long)st == 0xC0000061UL) *denied = 1;
         return 0;
     }
-    int got = after - before;
+    if (after < 0) return 0;
+    int got = before - after;
+    UiLog("purge cmd=%d sb_low %d->%d MB got=%d\n", cmd, before, after, got > 0 ? got : 0);
     return got > 0 ? got : 0;
 }
 
@@ -3614,9 +3663,12 @@ static bool OptTrim(DWORD pid)
 }
 
 // 结果卡文件：格式跟脚本写的一模一样（time/head/delta/sub/gain/mute），界面直接照着画
-static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int denied, bool elevated, bool pressure, bool paused, DWORD ms)
+// skipKind（R9 新增，带默认值，旧调用点不用改）：0=这一轮真做了动作 1=内存不紧没做 2=CPU 忙没清待机
+static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int denied, bool elevated,
+                           bool pressure, bool paused, DWORD ms, int skipKind = 0, int purgeCmd = 0, int commitPct = 0)
 {
     (void)elevated;                       // 结果卡不再按权限分支：这一栏留着只为调用点语义不变
+    (void)purgeCmd;
     char buf[1100];
     int n = 0;
 #define APP(...) do { int _r = snprintf(buf + n, sizeof(buf) - (size_t)n, __VA_ARGS__); if (_r > 0) n += _r; if (n > (int)sizeof(buf) - 2) n = (int)sizeof(buf) - 2; } while (0)
@@ -3645,14 +3697,20 @@ static void OptWriteResult(int f0, int f1, int f2, int purgeMB, int trims, int d
         APP("sub|在常驻进程里直接动手，没起 PowerShell：%lu 毫秒出结果；但这只进程没有管理员权限，待机列表清不了\r\n", (unsigned long)ms);
     else if (paused)
         APP("sub|内存回收与深度扫描已暂时暂停。本轮只读取状态；前后变化含系统并发分配，不作为优化收益。\r\n");
+    else if (skipKind == 1)
+        APP("sub|内存不紧（可用 %d MB，提交 %d%%），这一轮什么都没动：清待机只在内存真的不够时才划算。%lu 毫秒\r\n",
+            f0, commitPct, (unsigned long)ms);
+    else if (skipKind == 2)
+        APP("sub|CPU 正忙（%.0f%%），这一轮不清待机——清了也会被重读盘拖住。%lu 毫秒\r\n",
+            g_cpuEma, (unsigned long)ms);
     else if (pressure)
         APP("sub|检测到 CPU 繁忙或可用内存低于 2.5 GB，本轮未清理；前后变化包含系统并发分配，不作为优化收益。%lu 毫秒\r\n", (unsigned long)ms);
     else if (purgeMB <= 0 && trims <= 0)
-        APP("sub|内存已经够用（可用 %d MB），这一轮什么都没动\r\n", f0);
+        APP("sub|低优先级待机不足 300 MB（可用 %d MB），没东西可清，这一轮什么都没动\r\n", f0);
     else
         APP("sub|动作完成，用时 %lu 毫秒；内存读数变化已记录，前台响应效果未知。\r\n", (unsigned long)ms);
 
-    if (purgeMB > 0) APP("gain|%d|腾出空闲页（待机→空闲）\r\n", purgeMB);
+    if (purgeMB > 0) APP("gain|%d|清掉低优先级待机（热文件缓存那层留着）\r\n", purgeMB);
     if (trims > 0)
     {
         int t = gain - purgeMB;
@@ -3690,25 +3748,56 @@ static DWORD WINAPI OptFastThread(LPVOID)
     CardWriteProg(L"清待机", 5, now);
     int denied = 0;
     bool elevated = OptElevated();
-    // 低于 2.5 GB 可用内存就视为压力期，先拒绝清理；本机负优化复现中 749 MB
-    // 可用量仍通过了旧 CPU-only 闸，随后一次 EmptyWorkingSet 耗时 35 秒、硬缺页升高。
-    bool pressure = OptPressureGate(CpuPressed(), f0);
-    int sbLowMB = 0, purgeMB = 0;
+    // ================= 触发判据（R9 修正：从“CPU 压力”改成“内存压力”） =================
+    // 清待机解决的是“内存不够”，不是“CPU 忙”。旧闸门是 `cpuPressed || avail < 2560`，两头都拧着：
+    //   ① 内存真的紧、CPU 却安静时它不拦（该拦的是内存这一头）；
+    //   ② 内存完全不紧时它照样放行去清——R8 夜间 30 轮就是这样：16 GB 的机器整夜可用 6.3–7.9 GB
+    //      （44% 空闲，最低 3.4 GB），180 个动作槽照清不误，收益自然为零，重读盘的代价却全额付了。
+    // 新判据：低优先级待机 ≥300 MB（有料可清）且（可用 <1200 MB 或提交量 ≥85% 上限）才动作；
+    // CPU 忙不清待机（一次同步内核调用在 CPU 满载时会拖几十秒），但允许继续按配额收工作集。
+    bool  cpuPressed = CpuPressed();
+    int   sbLowMB    = StandbyLowMB();
+    int   commitPct  = CommitUsedPct();
+    bool  memTight   = (f0 < 1200) || (commitPct >= 85);
+    // 实验实例（NM_TEST_RIG，只在隔离构建里开）放宽“内存紧”这一条：本机整夜没有内存压力，
+    // 按产品判据 30 轮会一个动作都不做，配对实验拿不到任何 d 数据。放宽的只有这一条门槛，
+    // 判据 V/a/b/c/c′/d 与“单轮 6 对全过”一字不动；每次动作都把真实的 avail/commit 记进 ui.log，
+    // 好让报告能同时回答“cmd 5 行不行”和“这台机器上产品判据会不会真的触发”。
+    bool  rig        = RigOverride();
+    if (rig) memTight = true;
+    bool  actPurge   = memTight && (sbLowMB >= 300) && !cpuPressed;
+    int   skipKind   = 0;                        // 0=动作 1=没内存压力 2=CPU 忙（有料但不清）
+    if (memTight && !actPurge && sbLowMB >= 300) skipKind = 2;
+
+    int purgeMB = 0, purgeAllMB = 0;
     DWORD purgeT0 = GetTickCount(), purgeMs = 0;
-    if (!pressure)
+    if (actPurge)
     {
-        sbLowMB = StandbyLowMB();
-        purgeMB = (sbLowMB >= 300) ? OptPurgeStandby(&denied) : 0;
+        purgeMB = OptPurgeStandby(NM_PURGE_STANDBY_LOW, &denied);
+        // 救急档 cmd 4（连热文件缓存一起清）：默认关闭。只有 ini [guard] purge_all=1、
+        // 且清完低优先级之后可用量仍低于 800 MB 才允许——它一次能阻塞几十秒，清完必然重读盘。
+        if (purgeMB > 0 && IniGet(L"guard", L"purge_all", 0) == 1 && OptFreeMB() < 800)
+        {
+            purgeAllMB = OptPurgeStandby(NM_PURGE_STANDBY_ALL, &denied);
+            UiLog("fast lane: emergency cmd4 purge_all=%d MB (avail still < 800)\n", purgeAllMB);
+            if (purgeAllMB > 0) purgeMB += purgeAllMB;
+        }
         purgeMs = GetTickCount() - purgeT0;
     }
+    else if (!memTight)
+        UiLog("fast lane: no memory pressure (avail=%d MB commit=%d%% sb_low=%d MB) -> no purge\n",
+              f0, commitPct, sbLowMB);
+    else if (cpuPressed)
+        UiLog("fast lane: cpu busy (ema=%.0f) -> no purge (avail=%d MB commit=%d%% sb_low=%d MB)\n",
+              g_cpuEma, f0, commitPct, sbLowMB);
     int f1 = OptFreeMB();
 
     int trims = 0, cand = 0;
     // 动作期间可用量继续跌入压力区时，也拒绝对任何进程执行工作集裁剪。
-    pressure = pressure || OptPressureGate(CpuPressed(), f1);
-    if (pressure)
+    bool outPressure = OptPressureGate(CpuPressed(), f1);
+    if (outPressure)
         UiLog("fast lane: pressure skip purge/trims (cpu=%.0f f0=%d f1=%d)\n", g_cpuEma, f0, f1);
-    if (!pressure && OptFreeMB() < 2560)         // 清完已经够用，就别再去动别人的页
+    if (memTight && !outPressure && OptFreeMB() < 2560)   // 清完已经够用，就别再去动别人的页
     {
         CardWriteProg(L"收工作集", 8, now);
         DWORD fgPid = 0;
@@ -3749,7 +3838,7 @@ static DWORD WINAPI OptFastThread(LPVOID)
         }
         UiLog("fast lane: trim candidates=%d done=%d spent=%d/%d MB\n", cand, trims, spent, budget);
     }
-    else if (!pressure) UiLog("fast lane: trims skipped (free already enough)\n");
+    else if (memTight && !outPressure) UiLog("fast lane: trims skipped (free already enough)\n");
 
     int f2 = OptFreeMB();
     DWORD ms = GetTickCount() - t0;
@@ -3764,9 +3853,16 @@ static DWORD WINAPI OptFastThread(LPVOID)
         g_optBaseMB = -1;
     }
 
-    OptWriteResult(f0, f1, f2, purgeMB, trims, denied, elevated, pressure, false, ms);
-    UiLog("fast lane: f0=%d f1=%d f2=%d purge=%d trims=%d ms=%lu purge_ms=%lu elev=%d pressure=%d\n",
-          f0, f1, f2, purgeMB, trims, (unsigned long)ms, (unsigned long)purgeMs, (int)elevated, (int)pressure);
+    OptWriteResult(f0, f1, f2, purgeMB, trims, denied, elevated,
+                   skipKind != 0, false, ms, skipKind, actPurge ? NM_PURGE_STANDBY_LOW : 0, commitPct);
+    // 这一行是配对分析脚本的解析口（analyze-gate-pair-g3-*.py 的正则锚定
+    // "f0= f1= f2= purge= trims= ms= purge_ms= elev= pressure=" 这段前缀）：
+    // 老字段一个都不能删、顺序不能变，新信息一律追加在末尾。
+    UiLog("fast lane: f0=%d f1=%d f2=%d purge=%d trims=%d ms=%lu purge_ms=%lu elev=%d pressure=%d"
+          " skip=%d cmd=%d mem_tight=%d cpu_pressed=%d commit=%d%% sb_low=%d rig=%d\n",
+          f0, f1, f2, purgeMB, trims, (unsigned long)ms, (unsigned long)purgeMs, (int)elevated,
+          (int)(skipKind != 0), skipKind, actPurge ? NM_PURGE_STANDBY_LOW : 0,
+          (int)memTight, (int)cpuPressed, commitPct, sbLowMB, (int)rig);
 
     InterlockedExchange(&g_fastBusy, 0);
     return 0;
@@ -4499,6 +4595,36 @@ static int StandbyLowMB(void)
     if (m > 0) return m;
     int est = (int)ledger.availMB - (int)ledger.freeZeroMB;
     return est > 0 ? est : 0;
+}
+// 现采一次低优先级待机（MB），取不到返回 -1。
+// 自己开一条独立 PDH 查询：g_pdhQ 归采样线程和 LedgerRefresh 用，清待机是同步内核调用，
+// 前后各要一次“此刻”的数，不能去抢那条共享查询的锁，也不能读 1 Hz 的缓存（差值会恒为 0）。
+static PDH_HQUERY   s_sbq = NULL;
+static PDH_HCOUNTER s_sbN = NULL, s_sbR = NULL;
+static int PdhGaugeMB(PDH_HCOUNTER h)
+{
+    if (!h) return -1;
+    PDH_FMT_COUNTERVALUE v; SecureZeroMemory(&v, sizeof(v));
+    if (PdhGetFormattedCounterValue(h, PDH_FMT_LARGE, NULL, &v) != ERROR_SUCCESS) return -1;
+    if (v.CStatus != PDH_CSTATUS_VALID_DATA && v.CStatus != PDH_CSTATUS_NEW_DATA) return -1;
+    if (v.largeValue < 0) return -1;
+    return (int)((unsigned long long)v.largeValue / (1024ull * 1024ull));
+}
+static int StandbyLowMBFresh(void)
+{
+    if (!s_sbq)
+    {
+        if (PdhOpenQueryW(NULL, 0, &s_sbq) != ERROR_SUCCESS) { s_sbq = NULL; return -1; }
+        if (PdhAddEnglishCounterW(s_sbq, L"\\Memory\\Standby Cache Normal Priority Bytes", 0, &s_sbN) != ERROR_SUCCESS) s_sbN = NULL;
+        if (PdhAddEnglishCounterW(s_sbq, L"\\Memory\\Standby Cache Reserve Bytes", 0, &s_sbR) != ERROR_SUCCESS) s_sbR = NULL;
+        if (!s_sbN && !s_sbR) { PdhCloseQuery(s_sbq); s_sbq = NULL; return -1; }
+    }
+    if (PdhCollectQueryData(s_sbq) != ERROR_SUCCESS) return -1;
+    int n = PdhGaugeMB(s_sbN), r = PdhGaugeMB(s_sbR);
+    if (n < 0 && r < 0) return -1;
+    if (n < 0) n = 0;
+    if (r < 0) r = 0;
+    return n + r;
 }
 static PDH_HQUERY g_pdhQ = NULL;
 static PDH_HCOUNTER g_hPoolNP = NULL, g_hPoolP = NULL, g_hStbN = NULL, g_hStbR = NULL, g_hFreeZ = NULL, g_hPagesIn = NULL;
@@ -5318,10 +5444,11 @@ static void GuardStep(const MemLedger& ledger)
 
     // 空闲页只剩三位数低位（≤100 M）时已经在疯狂换页，没时间先试温和档；
     // 100–300 M 之间仍先清低优先级，12 秒后还见底再升级。
-    // 命令 4：清全部待机。实测只有它能把空闲页从 2 M 真顶上去
-    //（命令 5 清完 1.5 G 正常优先级待机仍在、空闲页几乎不动）。
-    int cmd = 4;
-    const wchar_t* cmdName = L"全部待机";
+    // R9 修正：默认走 cmd 5（只清低优先级，热文件缓存留着）。cmd 4 确实能把空闲页从 2 M
+    // 真顶上去，但它一次阻塞几十秒、清完必然重读盘——降级为救急档，只在 ini
+    // [guard] purge_all=1（默认 0）且清完低优先级仍然不够时才升级。
+    int cmd = NM_PURGE_STANDBY_LOW;
+    const wchar_t* cmdName = L"低优先级待机";
 
     if (!EnablePurgePrivilege())
     {
@@ -5472,6 +5599,24 @@ static void GuardStep(const MemLedger& ledger)
     unsigned long long beforeAvail = ledger.availMB;
     bool ok = MemoryListCmd(cmd);
     LedgerRefresh();
+    // 救急档升级（R9）：低优先级清完，可用量仍低于 800 MB 时才有资格考虑 cmd 4；
+    // 且必须 ini 里显式开了 [guard] purge_all=1。没开就只留一行日志，不擅自连热缓存一起清。
+    int afterMB = OptFreeMB();
+    if (ok && cmd == NM_PURGE_STANDBY_LOW && afterMB < 800)
+    {
+        if (IniGet(L"guard", L"purge_all", 0) == 1)
+        {
+            GuardLog(L"守护 | 低优先级清完仍不够（可用 %d M），升级救急档 cmd4", afterMB);
+            if (MemoryListCmd(NM_PURGE_STANDBY_ALL))
+            {
+                cmd = NM_PURGE_STANDBY_ALL;
+                cmdName = L"全部待机（救急档）";
+                LedgerRefresh();
+            }
+        }
+        else
+            GuardLog(L"守护 | 低优先级清完仍不够（可用 %d M），救急档未启用（guard.purge_all=0）", afterMB);
+    }
     g_guardLast = now;
     if (ok) g_thrashHits = 0;
     GuardLog(ok ? L"守护 | 清%ls成功：可用 %llu -> %llu M，待机 %llu -> %llu M"

@@ -447,6 +447,43 @@ schtasks /run /tn NotchMonUI
 - **回滚**：`git revert` 本提交（新增 `tools\whoeats-capture.*` 一并删除；`src\nm.cpp` 回到 whoeats 两榜旧实现；文档回 §C.5 旧口径）。生产 `D:\Wu\NotchMon` 全程未动，`NM_MEMORY_ACTIONS_ENABLED=0`、`NM_VER_STR L"5.10.27"` 未改。
 - **归档**：`preserved\opt-gate2-20261222\report.md` §13、`archive-section.md`、`receipt.json` 的 `pivot_20261224`；调研底稿 `preserved\mem-research-20261224\report.md`。
 
+### 2026-12-24 晚 · 归因卡片接到「优化」药丸（不清理，只读）
+
+- **目标**：用户反馈「不要让我去找 bat，任务栏那个优化按钮怎么不用了」。把只读四维归因接到任务栏右端「优化」药丸单击，以及托盘「优化」/ `Win+Alt+O` / 面板「一键优化」（同一条 `DoOptimize()`）：点一下就在右下角弹现有自绘卡片——顶部大字「该关谁：<进程>」+ 一句话 + 四张榜（工作集 / CPU / IO / 硬缺页）前 2 名，2 秒采样、15 秒自收；`NM_MEMORY_ACTIONS_ENABLED` 保持 0，不走 purge。
+- **文件**：`src\nm_diag.h`（新，只读采样与判据，同 `nm.cpp` whoeats v3 口径，精简为 Top 2）、`src\NotchMon.cpp`（`DoOptimize()` 暂停分支 → `DoDiagRun()`；新增 `CARD_MODE_DIAG`/`CardPaintDiag`/`DiagFastThread`/`DiagCardShow`/`WM_NM_DIAG`；托盘提示改为「点一下看谁在吃」）、`docs\install.md` §4.4、`ENGINEERING.md` 本节。
+- **决定与取舍**：
+  1. 不启 `nm.exe` 子进程、不弹控制台、不写快照文件：直接把采样放进主程序后台线程（2 s 窗口，Top 2），复用 `g_fastBusy` 与 `g_thFast` 串行护栏（关闭时已有 join）。
+  2. 同一张自绘卡片新增 mode 3；保留旧结果 `g_diagHave/g_diagRes`（SRWLOCK 保护），再次点击先显示「上次 HH:MM:SS · 刷新中…」的旧结果，采样完成自动刷新（最多 2–3 秒）。
+  3. 卡片不遵守 `CpuPressed()` 跳过首帧：卡顿当下 CPU 常 ≥85%，第一版实测被 `BlitSkip` 跳过导致只有空窗；归因卡只做一次内存 DIB 绘制，必须画出来。
+  4. 卡片只显示、不清理；`nm.exe` 仍独立保留，`whoeats-capture.bat` 保留给代理自用，不再要求用户找文件。
+- **新踩的坑**：`CardPaint` 原有的压力节流（`CpuPressed`/`BlitSkip`）会把归因卡首帧跳过（ui.log: `blit skipped under pressure`，无 `card paint diag`）；归因卡去掉该早退后实测 `card paint diag: 584x622 at 1638,714`。高负载时第一次弹卡 `slow msg 0x8007 3719 ms`，属界面线程被系统拖慢，结果仍正常出。
+- **部署与验证**：`build/app/NotchMon.exe`（1,586,688 B，SHA-256 `A0698E60691956F7CC201661DF921B242313377974A151191FD09304A9A56664`）与 `build/app/nm.exe`（97,792 B）；备份生产 `D:\Wu\NotchMon` 至 `diag\rollback-20261224-1343\`（旧 `NotchMon.exe` `1B25A681…C003F4`、`nm.exe` `98F8F1CD…A3F9B6`）。替换 `NotchMon.exe`/`nm.exe` 后重启（新 pid 27800），`NotchMonSens`（pid 8604）未动。经 `diag\opt_request.flag`（与药丸/托盘/热键/面板同一条 `DoOptimize()`）实测两次：ui.log 依次出现 `opt request: consumed` → `diag card: running (have=0/1)` → `diag lane: ok=1 verdict=cpu_pressure culprit=Doubao.exe/msedge.exe sample_ms=2031/2313` → `card paint diag: 584x622` → `diag card: shown`。
+- **回滚**：停 `NotchMon.exe`，从 `D:\Wu\NotchMon\diag\rollback-20261224-1343\` 拷回 `NotchMon.exe`、`nm.exe`，重启 `NotchMon.exe`；工作树 `git revert` 本提交。
+
+### 2026-12-25 凌晨 · v5.10.28 定版（内部包）+ Option C 只读压力雷达 + Option B 受控基准
+
+- **目标**：把「换方向」正式定版为 5.10.28：清待机自动优化线停用（`NM_MEMORY_ACTIONS_ENABLED` 仍为 0）、优化按钮/托盘/热键/面板走只读四维归因卡片、满载时条带保底绘制；补上 Option C 只读压力雷达；Option B 只做受控微基准不默认开启。
+- **文件**：
+  - `src/nm_status.h`：`NM_VER_STR` → `5.10.28`。
+  - `src/nm_diag.h`：恢复进仓库（0fbfdf3 曾误删）；`GrabRaw` + `SRWLOCK g_grabLock` 保护共享快照缓冲；新增 `QuickTopWs()`（单次快照取最大工作集，仅点亮/每 60 秒调用）。
+  - `src/NotchMon.cpp`：Option C 雷达（`RadarTick()` 在外壳 1 Hz `TbTick` 里；`g_radarTicks/g_radarCold/g_radarActive/g_radarWho/g_radarAdvice` 与 `g_radarLock`；`TbText` 点亮时显示「内存真紧张 · 谁在吃：X」；`TbMeasure` 加雷达文案宽度；`TbRenderBar` 加 `DT_END_ELLIPSIS`；`CardPaintDiag` 点亮时加顶部横幅与关闭建议）。规则：`commit ≥ 90%` 或 `available < 10%` 连续 3 拍点亮；点亮后连续 3 拍不 hot 熄灭（避免抖动）；不清内存、不弹窗、不写注册表。
+  - `tools/build-release.ps1`：修 `-NoManifest` 未传时 `Get-Item -LiteralPath` 收到空串导致脚本尾报错退出 1 的 bug。
+  - `tools/radar-selftest.cpp`（纯逻辑自测）、`tools/yield-bench.cpp`（Option B ABBA 基准）、`docs/CHANGELOG-5.10.28.md`、`docs/install.md`（清理线停用/按钮入口/雷达说明）、`docs/内存优化分析.md`（顶部 3.4 换方向说明）。
+- **构建指纹（`E:\app\MinGW\bin\g++.exe`，16.2.0）**：
+  - `NotchMon.exe`：`-O2 -s -static -mwindows -municode`，1,589,248 B，SHA-256 `5ad68968c5009a52710f3548384f49ec64ae9fe5dd7ce3c6f27724d7b61f8a24`（必须带 `-static`，否则会导入 `libgcc_s_seh-1.dll`/`libstdc++-6.dll`，部署目录没有这两个 DLL）。
+  - `nm.exe`：`-O2 -s -static -municode -Wl,--no-insert-timestamp`，97,792 B，SHA-256 `0c05ed34a76ccff9a693a5d5fef3a502b1a3b7e0d046269530e700945cb9f64c`（与 build-release 重编一致）。
+  - 内部包（`dist\`）：`NotchMon-5.10.28-portable.zip` 787,160 B SHA-256 `484b420156898915416509df42945f7b3ab3227df7532fca56fc0a09683c429c`；`NotchMon-5.10.28-setup.exe` 2,101,248 B SHA-256 `845417fe5d0cd9bbb4df35c32e02fa0965e74bbf47d221defbe65ab9c91e1860`；`release-manifest-sha256.txt` 已写。未打对外 release tag。
+- **部署（2026-12-25 00:44–00:53）**：备份生产顶层文件到 `D:\Wu\NotchMon\diag\rollback-20261225-0044\`（旧 `NotchMon.exe` SHA `64bc91ca59a7c206d63f24bba25591c4dc3067803104fc65f87ba876fe809c34`，旧 `nm.exe` `78b28f1a2ca5794e75b7d9f8a50e5a41818f8ba4ecfc583f19ad0204040ce4ee`）；只替换 `NotchMon.exe`、`nm.exe`，`NotchMonSens`（pid 9336）未动。重启走 `schtasks /run /tn NotchMonUI`（提权，与登录自启一致），新 `NotchMon.exe` pid 20628（启动 00:53:14，普通手动启动版曾短暂验过一次后停掉）。启动日志 `hotkey=2(vk=K) err=1409` 是 `Win+Alt+M` 被别的进程占用后的正常降级；`optkey=O` 正常。
+- **验证证据**（原始记录 `preserved\mem-research-20261224\deploy-5.10.28-verify.txt`）：
+  - `nm.exe status`：`NotchMon 5.10.28 · 任务栏 · 提权 · 运行 2 分 44 秒 · 快照 140 毫秒前`。
+  - 条带：EnumWindows 实测 `NotchMonTaskBar visible=1 rect=933,903,1212,934`；CPU 100% 压力下虽有 `taskbar: paint skipped under pressure; previous frame may be stale` 与多次 `slow tickbreak`，窗口仍可见（0fbfdf3 保底 path 生效）。
+  - 归因卡片：`diag\opt_request.flag`（与药丸/托盘/热键/面板同一条 `DoOptimize()`）实测 `opt request: consumed (panel=0)` → `diag card: running (have=0)` → `diag lane: ok=1 verdict=cpu_pressure culprit=Doubao.exe sample_ms=2016` → `card paint diag: 584x622 at 1638,714` → `diag card: shown verdict=cpu_pressure culprit=Doubao.exe sample_ms=2016`；15 秒后 `NotchMonCard visible=0` 自收。高负载下从请求到弹出约 31 s（界面线程被系统 100% CPU 拖慢），空载应恢复到 2–3 s。
+  - 自耗：pid 20628 WS 15.7–19.5 MB（<30 MB）；20 s 空闲窗 CPU 0.06 s = 0.31% 单核（<1%）。峰值弹卡后短时约 32 MB，隐藏后回落。
+- **Option C 自测**：`tools\radar-selftest.cpp` 编译运行 `radar-selftest: PASS (thresholds, 3-tick on/off, jitter, single-dip)`（覆盖 90%/10% 边界、连续 3 拍亮/灭、抖动不误亮、单拍不误灭）。部署期间本机 commit 约 65%、可用 3.3–4.2 GB/15.8 GB（21–27%），未满足官方阈值，故 `ui.log` 暂无 `radar:` 行；待真实内存紧张时按阈值点亮（只读提示，无清理/弹窗）。
+- **Option B 结果**：`work\build\yield-bench.exe --pairs 10 --reps 30 --hogs 8`（自身 dummy 子进程，A=NORMAL / B=BELOW_NORMAL+EcoQoS，ABBA×10，约 8 分钟，全部子进程已终止还原）：唤醒额外延迟 A 263.77 ms → B 90.60 ms（改善 63.3%，10/10 对 B 更好）；1.5M 计算块 A 37.52 ms → B 18.50 ms（改善 49.2%，10/10 对 B 更好）；`api_ok=1`、B 优先级实测 16384。结论：合成饱和下方向成立，但真实轻载收益未测，**默认关闭不接入**；详见 `preserved\mem-research-20261224\option-b-design.md` / `option-b-report.md` / `yield-bench-result.json`。
+- **回滚**：停 `NotchMon.exe`（等进程完全退出；它退出可能需 10–30 s），从 `D:\Wu\NotchMon\diag\rollback-20261225-0044\` 拷回 `NotchMon.exe`、`nm.exe`（及需要时的其他顶层文件），`schtasks /run /tn NotchMonUI` 重启；工作树 `git revert` 本提交。
+- **未做/待观察**：`radar:` 运行时点亮日志待自然内存紧张时确认；Option B 真实桌面配对实验未做（默认不启用）；夜间 15 分钟探针继续到约 04:55，汇总见 `preserved\mem-research-20261224\night-report-20261224.md`。
+
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

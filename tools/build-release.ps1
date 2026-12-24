@@ -202,5 +202,7 @@ foreach ($a in @($setup, $setupNoMan, $zip)) {
 }
 Set-Content -LiteralPath $mani -Value ($lines -join "`r`n") -Encoding UTF8
 $lines | Write-Host
-Get-Item -LiteralPath @($setup, $setupNoMan, $zip) -ErrorAction SilentlyContinue |
+$outs = @($setup, $zip)
+if ($setupNoMan -and (Test-Path -LiteralPath $setupNoMan)) { $outs += $setupNoMan }
+Get-Item -LiteralPath $outs -ErrorAction SilentlyContinue |
     Where-Object { $_ } | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize

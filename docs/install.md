@@ -36,7 +36,7 @@
 
 ### 1.2 绿色版 portable.zip
 
-解压后目录内包含界面、传感器、守护三个原生程序与优化/闲置扫描脚本。补装登录自启任务的步骤：
+解压后目录内包含界面、传感器、守护三个原生程序与历史遗留的 `Optimize.ps1` / 闲置扫描脚本；**5.10.28 起清理线停用**，界面不再调用清理脚本或守护清理，只做只读诊断（安装目录里保留旧脚本仅为回滚/兼容）。补装登录自启任务的步骤：
 
 - 双击 `setup-ui.bat`（等价于运行 `tools\setup-ui-task.ps1`），首次弹一次 UAC；之后每次登录由系统静默拉起。
 - 传感器任务 `NotchMonSens` 由 `tools\nm.ps1 -Action setup` 补建（`schtasks /create /sc ONLOGON /rl HIGHEST`）。
@@ -51,12 +51,12 @@
 |---|---|---|
 | 101 | `NotchMon.exe` | 界面进程：监控条、结果卡、托盘、10 秒进程采样 |
 | 102 | `NotchMonSens.exe` | 传感器进程：温度/频率读数，写共享内存 `Local\NotchMonSens_v1` |
-| 103 | `Optimize.ps1` | 一键优化入口：触发一轮评估，结果写 `optimize_result.txt` |
+| 103 | `Optimize.ps1` | **历史脚本（5.10.28 起不随按钮/热键/面板调用）**：旧版一键优化入口；现行「优化」按钮只弹出只读归因卡片 |
 | 104 | `IdleScan.ps1` | 闲置识别与分级清理（A1 / A1g / A2 / B） |
 | 105 | `README.md` | 仓库说明文档 |
 | 106 | `tools\setup-ui-task.ps1` | 注册 `NotchMonUI` 登录自启任务 |
 | 107 | `setup-optimize-task.ps1` | 注册 `NotchMonOptimize` 免 UAC 优化任务 |
-| 108 | `NotchMonGuard.exe` | 守护清理原生小程序：读 `diag\guard_request.flag` 的 `cmd`（`cmd=4` 清全部待机；缺省 `cmd=5` 清低优先级待机），写 `diag\guard_ack.log` 回执；安全闸 `NM_MEMORY_ACTIONS_ENABLED=0` 时只写 `blocked:` 行即退出 |
+| 108 | `NotchMonGuard.exe` | **历史守护程序（5.10.28 起界面不再发清理请求）**：旧版读 `diag\guard_request.flag` 的 `cmd`（`cmd=4` 清全部待机；缺省 `cmd=5` 清低优先级待机），写 `diag\guard_ack.log` 回执；安全闸 `NM_MEMORY_ACTIONS_ENABLED=0` 时只写 `blocked:` 行即退出 |
 | 109 | `tools\setup-guard-task.ps1` | 注册 `NotchMonPurge` 守护任务 |
 | 110 | `nm.exe` | 状态查询 + 脚本优化入口（`nm status --json`；`nm whoeats [--json]` 只读诊断卡顿归因：内存/CPU/IO/硬缺页，见 4.4；`nm optimize [--wait [秒]] [--open-panel] [--root 目录]`，见 4.3） |
 | 111 | `IntelMSR.bin` | PawnIO 固件 blob（Intel MSR 温度读取） |
@@ -69,8 +69,8 @@
 |---|---|---|---|---|
 | `NotchMonUI` | 登录时 | 当前用户，最高权限（HIGHEST） | `NotchMon.exe` | 界面自启；电池可用、无运行时限、多实例并行（经 XML 补写） |
 | `NotchMonSens` | 登录时 | 当前用户，最高权限（HIGHEST） | `NotchMonSens.exe` | 传感器读数进程，心跳写入共享内存 |
-| `NotchMonOptimize` | 仅手动触发 | 当前用户，最高权限（HIGHEST） | `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<安装目录>\Optimize.ps1" -Safe -Idle -NoElevate` | 双击药丸触发的一轮优化；任务本身带管理员令牌，不再每次弹 UAC |
-| `NotchMonPurge` | 无触发（一次性条目） | 当前用户，最高权限（HIGHEST） | `NotchMonGuard.exe` | 只由界面进程 `schtasks /run` 调起；按 `diag\guard_request.flag` 的 `cmd` 清待机（界面当前发 `cmd=4` 全部待机），结果追加到 `diag\guard_ack.log` |
+| `NotchMonOptimize` | 仅手动触发（历史） | 当前用户，最高权限（HIGHEST） | `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "<安装目录>\Optimize.ps1" -Safe -Idle -NoElevate` | 旧版脚本优化任务；5.10.28 起界面不再调起它，保留仅为兼容 |
+| `NotchMonPurge` | 无触发（历史条目） | 当前用户，最高权限（HIGHEST） | `NotchMonGuard.exe` | 旧版清理任务；5.10.28 起界面不再 `schtasks /run` 调它，清理线已停 |
 
 说明：
 
@@ -97,7 +97,7 @@
 ### 4.2 快捷方式
 
 - 桌面：`NotchMon.lnk`，目标 `NotchMon.exe`，工作目录为安装目录；
-- 开始菜单：`NotchMon.lnk`，同上；描述为「刘海条监控 + 一键内存优化」。
+- 开始菜单：`NotchMon.lnk`，同上；描述为「刘海条监控 + 只读卡顿归因（不做内存清理）」。
 
 ### 4.3 `nm.exe optimize`（脚本触发的一次优化）
 
@@ -112,7 +112,7 @@
 - 选项：`--wait [秒]`（默认 15 s；等 `diag\ui.log` 出现本轮 `opt request: consumed` 后的新 `resp-wire: D3 t_done=` 行，并回显 `data\actions.csv` 与 `data\resp_pairs.csv` 末行）；`--open-panel`（面板未开时先打开——D3 要等面板自绘 ack，10 s 窗口）；`--root <目录>`。
 - 返回码：`0` 成功；`2` 用法或目录/日志文件缺失；`3` 界面没在运行或快照不新鲜（>5000 ms）；`4` 超时未见 D3。
 - 请求文件规则：只接受 15 s 内新写的普通文件（更旧记为 `opt request: stale flag dropped` 并删）、读后先删再派发（防重放）、拒绝重解析点（`opt request: reparse point rejected`）、正文须 `opt=1` 开头（否则 `opt request: bad body ignored`）。
-- 安全语义与手点一致：`NM_MEMORY_ACTIONS_ENABLED=0` 时 `DoOptimize()` 只读早退，不清待机、不裁剪。
+- 安全语义与手点一致：`NM_MEMORY_ACTIONS_ENABLED=0` 时 `DoOptimize()` 走只读归因（弹四维归因卡片），不清待机、不裁剪、不清理。
 - 验收样例（隔离宏=1 实例）：`nm.exe optimize --wait 25 --open-panel` → `rc=0`，`ui.log` 出现 `opt request: consumed (panel=1) -> WM_NM_OPTREQ`、`fast lane: … ms=15 …`、`resp-wire: D3 t_done=…`，`actions.csv` 与 `resp_pairs.csv` 末行的 `t_done` 同值。
 
 ### 4.4 `nm.exe whoeats`（只读诊断：卡顿归因，谁在吃、该关谁）
@@ -134,6 +134,8 @@
 - 返回码：`0` 成功；`2` 用法错误；`5` 取不到系统内存信息。
 - 配套一键采集/回看：`tools\whoeats-capture.bat`（双击采一次，默认 4000 ms、Top 10；落盘 `whoeats-captures\snap-*.json/.txt` + `index.tsv`），`whoeats-capture.bat -Latest` 回看最近一次，`-List` 列全部，`-Show <文件名>` 看指定。`nm.exe` 自身仍零写，写盘只发生在采集脚本。
 - 与旧脚本 `tools\who-eats.ps1` 的差别：`whoeats` 的 CPU 是**单核归一**（旧脚本是整机归一，差一个核数因子）；`whoeats` 现采待机分桶（旧脚本用状态快照账本，账本里没有 Normal/Reserve 细分）。两者不可混着比数。
+- **按钮入口（2026-12-24 晚）**：任务栏右端「优化」药丸点一下 / 托盘「优化」/ `Win+Alt+O` / 面板「一键优化」走同一条 `DoOptimize()`；`NM_MEMORY_ACTIONS_ENABLED=0` 时不再走清理快车道，改为直接用同一套四维采样（`src\nm_diag.h`，2 秒窗口）并在右下角弹出同一张自绘卡片：顶部大字「该关谁：<进程>」+ 一句话 + 四张榜前 2 名，15 秒自收；不写文件、不启子进程、不清内存。再次点击会先亮出上一次结果并刷新。
+- **内存真紧张只读雷达（5.10.28，Option C）**：外壳 1 Hz 读系统提交比与可用内存；`commit ≥ 90%` 或 `available < 10%` 连续 3 拍点亮，任务栏条显示「内存真紧张 · 谁在吃：<进程>」，归因卡片加同文案横幅与关闭建议；连续 3 拍回落熄灭。只读：不清内存、不弹窗、不写注册表，进程快照只在点亮时与之后每 60 秒取一次（单次只读快照，不 Sleep）。
 
 ## 5. 温度通道与 PawnIO 依赖
 

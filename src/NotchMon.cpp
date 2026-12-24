@@ -2738,6 +2738,16 @@ static volatile LONG g_diagRunning = 0;      // 采样线程在跑
 static DWORD g_diagAtMs = 0;
 static SRWLOCK g_diagLock = SRWLOCK_INIT;
 static HFONT g_cfDiagHead = NULL;
+// Option C：只读压力雷达（commit ≥ 90% 或 available < 10%，连续 3 拍才亮；不清内存、不弹窗）
+static volatile LONG g_radarTicks = 0;      // 连续 hot 拍数
+static volatile LONG g_radarCold = 0;       // 连续不 hot 拍数（点亮后连续 3 拍才熄灭）
+static volatile LONG g_radarActive = 0;
+static volatile LONG g_radarCommitPct = 0;
+static volatile LONG g_radarAvailPct = 0;
+static wchar_t g_radarWho[48] = L"";
+static wchar_t g_radarAdvice[256] = L"";
+static SRWLOCK g_radarLock = SRWLOCK_INIT;
+static DWORD g_radarRefreshAt = 0;
 static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0}, g_cdPolBtn = {0,0,0,0};
 static RECT    g_cdCloseHit = {0,0,0,0};   // HIG B1：关闭按钮命中区（视觉仍 20×20，命中四周各外扩 4 CSS px → 28×28）
 static int     g_cdLeft = 20;                 // 还剩几秒自动消失
@@ -3017,11 +3027,21 @@ static void CardPaintDiag(void)
     AcquireSRWLockShared(&g_diagLock);
     const bool have = (g_diagHave != 0);
     const bool running = (g_diagRunning != 0);
+    const bool radar = (InterlockedCompareExchange(&g_radarActive, 0, 0) != 0);
+    wchar_t rwho[48] = L"", radv[256] = L"";
+    if (radar)
+    {
+        AcquireSRWLockShared(&g_radarLock);
+        wcscpy_s(rwho, 48, g_radarWho);
+        wcscpy_s(radv, 256, g_radarAdvice);
+        ReleaseSRWLockShared(&g_radarLock);
+    }
     int M = PX(CD_SHADOW), W = PX(CD_W), pad = PX(CD_PAD);
     const int titleH = PX(CD_TITLE_H), headH = PX(46), gistH = PX(66), sysH = PX(22);
     const int secH = PX(24), rowH = PX(27), secGap = PX(8), footH = PX(52);
+    const int bannerH = radar ? PX(34) : 0;
     int nsec = have ? 4 : 0;
-    int bodyH = pad + titleH + headH + PX(6) + gistH + (have ? sysH : PX(8)) + PX(4)
+    int bodyH = pad + titleH + bannerH + headH + PX(6) + gistH + (have ? sysH : PX(8)) + PX(4)
               + nsec * (secH + 2 * rowH) + (nsec ? secGap : 0) + footH + pad;
     int H = bodyH;
     int TW = W + 2 * M, TH = H + 2 * M;
@@ -3050,6 +3070,27 @@ static void CardPaintDiag(void)
     CDText(g_cdf.dc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
            RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     y += titleH;
+
+    // Option C 只读压力雷达横幅：只在 commit≥90% 或 available<10% 连续 3 拍后出现
+    if (radar)
+    {
+        RECT rb = { x0, y, x1, y + bannerH - PX(4) };
+        HBRUSH br = CreateSolidBrush(RGB(64, 42, 16));
+        HGDIOBJ ob = SelectObject(g_cdf.dc, br);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(180, 120, 40));
+        HGDIOBJ op = SelectObject(g_cdf.dc, pen);
+        RoundRect(g_cdf.dc, rb.left, rb.top, rb.right, rb.bottom, PX(8), PX(8));
+        SelectObject(g_cdf.dc, op); SelectObject(g_cdf.dc, ob);
+        DeleteObject(pen); DeleteObject(br);
+        wchar_t btxt[320];
+        if (rwho[0])
+            swprintf_s(btxt, 320, L"内存真紧张 · 谁在吃：%ls · 建议：%ls", rwho, radv[0] ? radv : L"先关不用的程序");
+        else
+            wcscpy_s(btxt, 320, L"内存真紧张 · 正在找谁在吃… · 建议：先关不用的程序");
+        CDText(g_cdf.dc, g_cfSmall, btxt, rb.left + PX(10), rb.top, rb.right - rb.left - PX(20), rb.bottom - rb.top,
+               RGB(255, 206, 120), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += bannerH;
+    }
 
     // 顶部大字：该关谁（或先别关 / 没人猛吃）
     wchar_t head[96] = L"";
@@ -6984,8 +7025,61 @@ static void TbPickColors(void)
     else       { g_tbBg = RGB(31, 31, 31);   g_tbFg = RGB(238, 238, 238); }
 }
 
+// Option C：只读压力雷达（1 Hz，在外壳线程跑）。只在 commit≥90% 或 available<10% 连续 3 拍时点亮；
+// 点亮后只在任务栏条与归因卡片上提示，不清内存、不发通知、不写注册表。取一次进程快照只在点亮/每 60 秒。
+static void RadarTick(void)
+{
+    nmdiag::SysPerf sp; nmdiag::ReadSysPerf(&sp);
+    int totalMB = (int)(g_memTotal * 1024.0 + 0.5);
+    int availMB = AvailPhysMB();
+    int availPct = (totalMB > 0 && availMB > 0) ? (availMB * 100 / totalMB) : 100;
+    int commitPct = 0;
+    if (sp.ok && sp.commitLimitPages > 0)
+        commitPct = (int)(sp.committedPages * 100ull / sp.commitLimitPages);
+    bool hot = (commitPct >= 90) || (totalMB > 0 && availPct < 10);
+    LONG t = InterlockedCompareExchange(&g_radarTicks, 0, 0);
+    LONG c = InterlockedCompareExchange(&g_radarCold, 0, 0);
+    if (hot) { if (t < 1000) t++; c = 0; }
+    else { if (c < 1000) c++; t = 0; }
+    InterlockedExchange(&g_radarTicks, t);
+    InterlockedExchange(&g_radarCold, c);
+    int was = (int)InterlockedCompareExchange(&g_radarActive, 0, 0);
+    // 亮：连续 3 拍 hot；灭：点亮后连续 3 拍不 hot（避免单拍抖动）
+    int act = (t >= 3 || (was && c < 3)) ? 1 : 0;
+    if (act && (!was || GetTickCount() - g_radarRefreshAt > 60000))
+    {
+        g_radarRefreshAt = GetTickCount();
+        wchar_t who[48] = L""; double ws = 0;
+        bool got = nmdiag::QuickTopWs(who, 48, &ws);
+        const wchar_t* adv = got ? nmdiag::Advise(who) : L"先关不用的程序";
+        AcquireSRWLockExclusive(&g_radarLock);
+        if (got && who[0]) wcscpy_s(g_radarWho, 48, who);
+        else wcscpy_s(g_radarWho, 48, L"系统进程/缓存");
+        wcscpy_s(g_radarAdvice, 256, adv);
+        ReleaseSRWLockExclusive(&g_radarLock);
+    }
+    InterlockedExchange(&g_radarCommitPct, commitPct);
+    InterlockedExchange(&g_radarAvailPct, availPct);
+    if (act != was)
+    {
+        InterlockedExchange(&g_radarActive, act);
+        UiLog("radar: %s (commit=%d%% avail=%d%% hot_streak=%ld cold_streak=%ld)\n",
+              act ? "memory really tight" : "memory pressure cleared", commitPct, availPct, (long)t, (long)c);
+    }
+}
+
 static void TbText(wchar_t* out, int cap)
 {
+    if (InterlockedCompareExchange(&g_radarActive, 0, 0) != 0)
+    {
+        wchar_t who[48] = L"";
+        AcquireSRWLockShared(&g_radarLock);
+        wcscpy_s(who, 48, g_radarWho);
+        ReleaseSRWLockShared(&g_radarLock);
+        if (who[0]) swprintf_s(out, cap, L"内存真紧张 · 谁在吃：%ls", who);
+        else wcscpy_s(out, cap, L"内存真紧张 · 正在找谁在吃…");
+        return;
+    }
     DWORD sampleAt = g_cpuInstAt;
     DWORD sampleAge = sampleAt ? GetTickCount() - sampleAt : 0xFFFFFFFFu;
     if (sampleAge > 3000)
@@ -7021,11 +7115,12 @@ static void TbMeasure(void)
     static const wchar_t* kMax[] = {
         L"CPU 100% · 内存 100% · 100℃ · 可用 10.0G",
         L"系统数据延迟 · CPU / 内存未刷新",
+        L"内存真紧张 · 谁在吃：1234567890123456",
     };
     HDC dc = GetDC(NULL);
     HGDIOBJ old = SelectObject(dc, g_tbFont);
     int maxCx = 0;
-    for (int i = 0; i < 2; i++)
+    for (int i = 0; i < 3; i++)
     {
         SIZE sz = { 0, 0 };
         GetTextExtentPoint32W(dc, kMax[i], (int)wcslen(kMax[i]), &sz);
@@ -7083,7 +7178,7 @@ static void TbRenderBar(HDC dc, int w, int h, const wchar_t* t)
     SetTextColor(dc, g_tbFg);
     HGDIOBJ old = SelectObject(dc, g_tbFont ? g_tbFont : GetStockObject(DEFAULT_GUI_FONT));
     RECT rcT = rc; rcT.right -= g_tbPillW;
-    DrawTextW(dc, t, -1, &rcT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, t, -1, &rcT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     // 右端药丸：点它直接跑优化，点左边开管理页
     RECT rp = { rc.right - g_tbPillW + PX(2), rc.top + PX(5), rc.right - PX(4), rc.bottom - PX(5) };
@@ -7415,6 +7510,7 @@ static void TbTick(void)
     // 所以压力上到 85% 起就只更数字、不碰窗口；等压力落下去的那一拍自己会补齐
     // （这些复位逻辑本来就是每秒重跑一遍，跳过几次不会留下永久错位）。
     int availMB = AvailPhysMB();
+    RadarTick();
     bool pressed = CpuPressed();
     bool deferShell = OptPressureGate(pressed, availMB); // 复用同一压力判据，低内存时不碰 Explorer 窗口
     g_tbLkMs = 0; g_tbSpMs = 0;

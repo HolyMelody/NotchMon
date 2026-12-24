@@ -426,6 +426,27 @@ schtasks /run /tn NotchMonUI
 - **行数**：`nm_panel.cpp` 2,645 → 2,649（上限 2,650，压行后只剩 1 行）；主 `.cpp` 5,837 → 5,927（预算 5,550，超 377，仍是旧面板存量，删旧面板时一并回落）。
 - **回滚**：`git revert` 本提交；`Optimize.ps1` 的弹框秒数改回 0 即恢复旧行为（不建议）；`src\backup\new\Optimize.ps1` 与 `restore.ps1` 指纹同步在同一提交里。
 
+### 2026-12-24 · v5.10.28-dev（不发）· 换方向：`whoeats` 扩成四维卡顿归因 + 待机标签更正
+
+- **目标**：2026-12-24 调研报告判定「清待机自动优化线」三层错（问题定义 / 机制 / 判据），砍掉 cmd4/cmd5/自动触发/守护 purge，5.10.28 不发不开闸；首选 A（卡顿归因只读面板）落第一版——`nm.exe whoeats` 从"内存 + CPU 两榜"扩成**四维归因**（内存：工作集/提交；CPU；进程 IO 增量；磁盘/硬缺页），顶部一句话回答「现在谁在吃、该关谁」；顺手更正「低优先级待机」标签。不改任何清理行为，`NM_MEMORY_ACTIONS_ENABLED` 保持 0，`NM_VER_STR` 仍为 `5.10.27`（不升正式版）。
+- **文件**：`src\nm.cpp`（whoeats 整块重写为 v3 + `WeAdvise` 名单扩充）、`tools\whoeats-capture.ps1`（新，UTF-8 BOM）、`tools\whoeats-capture.bat`（新）、`docs\install.md`（4.4 + 命令表 110 行）、`docs\内存优化分析.md`（新增 §32、重写 C.5、A.1/A.2/A.3、§30、附录 D 3.4）、`ENGINEERING.md`（本节）。
+- **决定与取舍**：
+  1. **去 PDH，全走 `NtQuerySystemInformation`**。首版用 PDH 加磁盘计数，实跑 11.9 s、CPU 93.8 ms，定位到 `PdhAddEnglishCounterW` 解析英文计数器名一次约 6.7 s；改成类 5 `SystemProcessInformation`（x64 固定偏移，与 `NotchMon.cpp` 的 `IdleSnapOnce` 同源：16 HardFaultCount、40/48 User/KernelTime、56/64 ImageName、80 pid、144 WorkingSetSize、200 PrivatePageCount、232/240 Read/WriteTransferCount）+ 类 2 `SystemPerformanceInformation`（8/16 系统 IO、44/48/52 可用/提交/提交上限页、80 PageReadCount）+ 类 80 `SystemMemoryListInformation`（[0] 零页、[1] 空闲、[5..12] PageCountByPriority[0..7]）+ `GlobalMemoryStatusEx`。去掉 `GetPerformanceInfo`（忙时 ~46 ms），提交量由 SystemPerformanceInformation 换算。
+  2. **待机标签更正**：系统行「待机（Normal+Reserve，优先级 0–5）」= prio0–5 之和（本机 Win10 19045 实测 Reserve = prio0–4、Normal = prio5、Core = prio6–7）；另单列「待机 prio0 直读」= `PageCountByPriority[0]`（cmd5 真正会清的那一档，通常 0–几 MB）。旧称「低优先级待机」名不副实，不再使用。
+  3. **JSON `schema:3`**：新增 `standby_normal_reserve_mb`、`standby_prio0_mb`、`hard_faults_per_sec`、`sys_io_mbps`、行内 `hfps`；`verdict.code` 改为 `cpu_pressure` / `mem_pressure` / `disk_pressure` / `cpu_single_core` / `io_active` / `hf_active` / `hf_burst` / `no_pressure`（旧五值作废）。
+  4. **只给建议，不执行**：`WeAdvise()` 按进程类别（系统/安全=别结束；编译/脚本=等它跑完或效率模式；浏览器=关标签；聊天/常驻=退出或效率模式）给一句话；未知进程提示可关掉/重启但先确认是否在前台。
+  5. **配套采集脚本**：`whoeats-capture.ps1/.bat`，默认 `-SampleMs 4000 -Top 10`，调 `nm whoeats --json` 一次，落盘 `whoeats-captures\snap-*.json/.txt` + `index.tsv`；`-Latest` / `-List` / `-Show <文件>` 回看。`nm.exe` 自身零写，写盘只在脚本。
+- **新踩的坑**：
+  1. PDH 英文计数器名解析慢到 6.7 s（单次调用），把整次 whoeats 拖到 11.9 s；任何"自身 <1%"的只读诊断都不能在热路径用 PDH 英文名。
+  2. `SystemPerformanceInformation` 缓冲只给 256 B 时部分字段读不到；要按结构体实际长度给。
+  3. `SystemProcessInformation` 缓冲一次给 2 MB 偶发 `procs=0`（进程表在窗口内增长），改成最多 4 次 "+25% + 64KB" 重试。
+  4. 12:18:05 一次采集遇到 `PageReadCount` 突发 19461/s 但系统 IO 仅 13.2 MB/s、进程级硬缺页仅 ~14/s，旧逻辑误报 `disk_pressure` 且无元凶；改为 `diskHigh = hfSys>=2000 && (sysIo<0 || sysIo>=20 || topHf>=50)`，新增 mild 档 `hf_burst`。
+  5. 旧测试目录 `bin\whoeats-snaps` 里的快照用 PS `Remove-Item` / .NET `File.Delete` / Git Bash `rm -rf` 都报成功但文件仍在（文件系统/过滤层保护），无法清理；OutDir 改名 `whoeats-captures` 避开，旧目录残留三份测试快照。
+  6. 自耗对采样窗口敏感：1 s 窗口 31.2 ms = 2.47% 单核（不达标），4 s 窗口才是 0.75–0.77%；验收必须写清窗口（`-SampleMs 4000`）。内存极紧（avail 349 MB）时 62–78 ms（1.5–1.9%），非稳定态。
+- **验证**：`g++ -O2 -Wall -Wextra -finput-charset=UTF-8 -c src\nm.cpp` 仅余 `nm_status.h:78 nm_shm_create` 原有未用警告；`-O2 -s -static -municode -Wl,--no-insert-timestamp -finput-charset=UTF-8` 产出 97,792 B，SHA-256 `DD7B91EFCD43AF36D8E39D82136A2BB9941873AAA4F2EEBF7B89CE08FC721AD3`（2026-12-24 12:39 最终重建，`Get-FileHash` 现值）；4 s 窗口 3 连测 `cpu_ms=31.2, peakWS=7.6 MB, 单核%=0.75/0.76/0.77`；12:24:56 快照一句话「CPU 整机 89% 被多进程吃满（单核：Doubao.exe 117%、Doubao.exe 81%、rustc.exe 66%）→ 先处理 Doubao.exe…」，系统行 `可用 3039 MB · 待机（Normal+Reserve，优先级 0–5）310 MB · 待机 prio0 直读 0.0 MB · 空闲零页 2730 MB · 提交 25941/31683 MB (81%) · 硬缺页 4643/s · 系统 IO 17.4 MB/s`；`-Latest`、`-List` 均 exit=0。
+- **回滚**：`git revert` 本提交（新增 `tools\whoeats-capture.*` 一并删除；`src\nm.cpp` 回到 whoeats 两榜旧实现；文档回 §C.5 旧口径）。生产 `D:\Wu\NotchMon` 全程未动，`NM_MEMORY_ACTIONS_ENABLED=0`、`NM_VER_STR L"5.10.27"` 未改。
+- **归档**：`preserved\opt-gate2-20261222\report.md` §13、`archive-section.md`、`receipt.json` 的 `pivot_20261224`；调研底稿 `preserved\mem-research-20261224\report.md`。
+
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

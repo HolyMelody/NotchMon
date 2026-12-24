@@ -58,7 +58,7 @@
 | 107 | `setup-optimize-task.ps1` | 注册 `NotchMonOptimize` 免 UAC 优化任务 |
 | 108 | `NotchMonGuard.exe` | 守护清理原生小程序：读 `diag\guard_request.flag` 的 `cmd`（`cmd=4` 清全部待机；缺省 `cmd=5` 清低优先级待机），写 `diag\guard_ack.log` 回执；安全闸 `NM_MEMORY_ACTIONS_ENABLED=0` 时只写 `blocked:` 行即退出 |
 | 109 | `tools\setup-guard-task.ps1` | 注册 `NotchMonPurge` 守护任务 |
-| 110 | `nm.exe` | 状态查询 + 脚本优化入口（`nm status --json`；`nm whoeats [--json]` 只读诊断谁在吃内存/CPU，见 4.4；`nm optimize [--wait [秒]] [--open-panel] [--root 目录]`，见 4.3） |
+| 110 | `nm.exe` | 状态查询 + 脚本优化入口（`nm status --json`；`nm whoeats [--json]` 只读诊断卡顿归因：内存/CPU/IO/硬缺页，见 4.4；`nm optimize [--wait [秒]] [--open-panel] [--root 目录]`，见 4.3） |
 | 111 | `IntelMSR.bin` | PawnIO 固件 blob（Intel MSR 温度读取） |
 
 ## 3. 计划任务（4 条）
@@ -115,22 +115,25 @@
 - 安全语义与手点一致：`NM_MEMORY_ACTIONS_ENABLED=0` 时 `DoOptimize()` 只读早退，不清待机、不裁剪。
 - 验收样例（隔离宏=1 实例）：`nm.exe optimize --wait 25 --open-panel` → `rc=0`，`ui.log` 出现 `opt request: consumed (panel=1) -> WM_NM_OPTREQ`、`fast lane: … ms=15 …`、`resp-wire: D3 t_done=…`，`actions.csv` 与 `resp_pairs.csv` 末行的 `t_done` 同值。
 
-### 4.4 `nm.exe whoeats`（只读诊断：谁在吃内存 / CPU）
+### 4.4 `nm.exe whoeats`（只读诊断：卡顿归因，谁在吃、该关谁）
 
-`nm.exe whoeats`（别名 `we`）是 5.10.28（R9）起新增的**纯只读**诊断子命令，用来回答"判据说内存不紧、不清待机——那到底是谁在占"这个问题。它不写文件、不建窗口、不调任何清理动作，跑一次约 1 秒（采样窗口可调）。
+`nm.exe whoeats`（别名 `we`）是 5.10.28（R9）起的**纯只读**诊断子命令；2026-12-24「换方向」判决后扩成四维归因（卡顿归因面板的命令行版）。不写文件、不建窗口、不开进程句柄、不清内存、不裁工作集，跑一次约 1–1.2 秒（默认 1000 ms 窗口；配套采集脚本默认 4000 ms）。
 
 ```powershell
-& '<安装目录>\nm.exe' whoeats                  # 文本版：系统一行 + 判据一句 + 两张排行
-& '<安装目录>\nm.exe' whoeats --json           # 给脚本：单行 JSON
+& '<安装目录>\nm.exe' whoeats                  # 文本版：一句话 + 系统一行 + 判据 + 四张榜
+& '<安装目录>\nm.exe' whoeats --json           # 给脚本：单行 JSON（schema=3）
 & '<安装目录>\nm.exe' whoeats --top 12 --sample-ms 2000
 ```
 
-- 选项：`--json`（单行 JSON，`verdict.code` 是机器可读结论）；`--top N`（每榜条数，默认 8，上限 20）；`--sample-ms 毫秒`（CPU 采样窗口，默认 1000，范围 200–5000）。
-- 两份排行：按**工作集**（谁真占着物理内存，附私有提交）与按 **CPU%**（单核归一：1 个逻辑核满载 = 100%，多核合计可超 100%，附整机占比）。
-- 判据结论与产品闸门同源、同一套阈值：可用 <1200 MB 或 提交 ≥85% 才算"内存紧"；低优先级待机（Normal Priority + Reserve）≥300 MB 才算"有料"；CPU 整机 ≥85% 视为忙。`verdict.code` 取值 `no_pressure` / `tight_actionable` / `tight_cpu_busy` / `tight_no_material` / `not_satisfied`，`act_purge_now=1` 仅在四种条件同时满足时出现。
-- 取数：`GlobalMemoryStatusEx`（总量/可用）、`GetPerformanceInfo`（提交量/上限）、`EnumProcesses` + `GetProcessTimes` + `GetProcessMemoryInfo`（工作集/私有/CPU 差分）、PDH 计数器 `\Memory\Standby Cache Normal Priority Bytes` + `Reserve` + `Free & Zero Page List Bytes` + `Pages Input/sec`。CPU 时间窗口内才出现的进程记 `cpu_pct:-1`；任一计数器取不到写 `-1`/`null`，不填 0 冒充。
+- 选项：`--json`（单行 JSON，`verdict.code` 是机器可读结论）；`--top N`（每榜条数，默认 8，上限 20）；`--sample-ms 毫秒`（采样窗口，默认 1000，范围 200–5000）。
+- 顶部 `[一句话]` 直接回答「现在谁在吃、该关谁」；四张榜：按**工作集**（附私有提交与近窗提交 Δ）、按 **CPU%**（单核归一：1 个逻辑核满载 = 100%，多核合计可超 100%，附整机占比）、按 **IO**（进程读写 MB/s，含硬缺页/s）、按**硬缺页**（进程 HardFaultCount 增量/秒）。
+- 标签口径：系统行写「待机（Normal+Reserve，优先级 0–5）」= 进程优先级 0–5 的待机页（本机 Win10 19045 实测 Reserve = prio 0–4、Normal = prio 5、Core = prio 6–7）；另单列「待机 prio0 直读」= `PageCountByPriority[0]`（cmd5 真正会清的那一档，通常 0–几 MB）。不再把前者叫「低优先级待机」。
+- 判据阈值（只给建议，不执行动作）：内存紧 = 可用 <1200 MB 或 提交 ≥85%；CPU 忙 = 整机 ≥85%；磁盘压力 = 硬缺页 ≥2000/s **且**（系统 IO ≥20 MB/s 或单一进程硬缺页 ≥50/s）；单核热点 = 某进程 ≥40% 单核；IO 活跃 = 某进程 ≥5 MB/s；硬缺页瞬时高但无旁证 = `hf_burst`。`verdict.code` 取值 `cpu_pressure` / `mem_pressure` / `disk_pressure` / `cpu_single_core` / `io_active` / `hf_active` / `hf_burst` / `no_pressure`；`verdict.gist` 是一句话，`verdict.advice` 按进程类别（系统/安全、编译/脚本、浏览器、常驻客户端）给建议。
+- 取数（全部只读）：`NtQuerySystemInformation(SystemProcessInformation=5)` 一次拿全表（CPU/工作集/私有提交/IO/硬缺页 + 名字，不逐个 OpenProcess）、`SystemPerformanceInformation=2`（提交量/上限、系统 IO 吞吐、PageReadCount 差分 = 系统硬缺页/s）、`SystemMemoryListInformation=80`（待机分桶与零页/空闲页）、`GlobalMemoryStatusEx`（总量/可用）。**不用 PDH**：本机 `PdhAddEnglishCounterW` 解析英文计数器名一次要约 6.7 s，自身开销过不了线。取不到的字段写 `-1` / `null`，不填 0 冒充。
+- 自耗（4000 ms 窗口、~390 进程，3 连测）：CPU 31.2 ms（≈0.75–0.77% 单核，占 8 核整机约 0.1%）、峰值工作集 7.6 MB；满足 <1% 单核 / <30 MB。
 - 返回码：`0` 成功；`2` 用法错误；`5` 取不到系统内存信息。
-- 与旧脚本 `tools\who-eats.ps1` 的差别：`whoeats` 的 CPU 是**单核归一**（旧脚本是整机归一，差一个核数因子）；`whoeats` 的低优先级待机来自 PDH 现采（旧脚本用状态快照账本，账本里没有 Normal/Reserve 细分）。两者不可混着比数。
+- 配套一键采集/回看：`tools\whoeats-capture.bat`（双击采一次，默认 4000 ms、Top 10；落盘 `whoeats-captures\snap-*.json/.txt` + `index.tsv`），`whoeats-capture.bat -Latest` 回看最近一次，`-List` 列全部，`-Show <文件名>` 看指定。`nm.exe` 自身仍零写，写盘只发生在采集脚本。
+- 与旧脚本 `tools\who-eats.ps1` 的差别：`whoeats` 的 CPU 是**单核归一**（旧脚本是整机归一，差一个核数因子）；`whoeats` 现采待机分桶（旧脚本用状态快照账本，账本里没有 Normal/Reserve 细分）。两者不可混着比数。
 
 ## 5. 温度通道与 PawnIO 依赖
 

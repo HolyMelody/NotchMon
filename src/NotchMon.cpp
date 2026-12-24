@@ -2,7 +2,7 @@
 // 单行三项：CPU% / 内存 百分比 + 剩余 GB / 温度 °C
 // 频率那项已删除：本机 PROCTHROTTLEMAX=60%、PROCFREQMAX=1800MHz，MSR 0x198 恒 1700MHz，静态数字没有信息量。
 // 温度来自 NotchMonSens.exe（计划任务 HighestAvailable）写入的共享内存。
-// 鼠标穿透，只有右端那颗长药丸可点（双击 = 跑优化，悬停 = 淡入“优化”两字）。
+// 鼠标穿透，只有右端那颗长药丸可点（双击 = 看现在谁在吃（只读归因），悬停 = 淡入“优化”两字）。
 // 逃生口 = 托盘三项 + 全局热键 Win+Alt+K（显示/隐藏）、Win+Alt+O（优化）。
 //
 // v4 相对 v3 的改动：
@@ -38,6 +38,7 @@
 #include "nm_exp.h"        // 策略实验闭环：profile/run/samples/ledger 落盘与等长窗口对比
 #include "nm_response.h"   // 采样线程发一个消息，UI 回执；不测其他应用
 #include "nm_resp_wire.h"  // 动作流程 -> 响应测量层接线（锚点/面板 ack/D3 合成帧判定）
+#include "nm_diag.h"       // 只读四维卡顿归因：点「优化」药丸时直接采，不启子进程、不写文件
 
 // ---------------- 共享内存布局（与 NotchMonSens.cpp 必须逐字节一致） ----------------
 #define SENS_MAP_NAME L"Local\\NotchMonSens_v1"
@@ -329,6 +330,7 @@ static bool     g_optHasState = false;      // 投递前这个文件是否存在
 #define WM_NM_RESPONSE (WM_APP + 5)
 #define WM_NM_LABDONE (WM_APP + 6)     // 实验台后台文件操作完成
 #define WM_NM_OPTREQ (WM_APP + 7)      // 脚本入口 diag\opt_request.flag：w=1 先开面板，再走一次 DoOptimize
+#define WM_NM_DIAG   (WM_APP + 8)      // 只读卡顿归因采样完成 → 界面刷新卡片（15 秒自收）
 static NmResponse g_response;
 static DWORD g_sampBeat = 0, g_sampLastMs = 0; // 采样线程唯一所有者
 static volatile LONG g_sampCut = 0;             // 本轮采样超预算截断次数
@@ -1072,7 +1074,7 @@ static void DrawRight(HDC dc, HFONT f, int right, const wchar_t* s, COLORREF c)
 }
 
 // 右端那颗长药丸：常态只有三条彩条；鼠标移进去，“优化”两字在 180ms 内淡入，彩条同步淡出。
-// 双击 = 直接跑优化（不再弹菜单）；触发后描边亮 700ms 作为反馈。
+// 点一下/双击 = 弹出只读归因卡片（看现在谁在吃，不做清理）；触发后描边亮 700ms 作为反馈。
 static COLORREF MixCol(COLORREF from, COLORREF to, double a)
 {
     if (a < 0) a = 0;
@@ -1656,7 +1658,7 @@ static void TrayHintOnce(void)
           (int)(r.right - r.left), (int)(r.bottom - r.top));
 
     TrayHintText(L"NotchMon 已启动",
-                 L"条子右端那颗长药丸：双击就跑优化（鼠标移上去会浮出“优化”两字）。找不到就按 Win+Alt+O。");
+                 L"条子右端那颗长药丸：点一下就看现在谁在吃（CPU/内存/IO/硬缺页，只读诊断，不做清理）。找不到就按 Win+Alt+O。");
 }
 
 // 卡片模块在前面定义、这里先声明：点优化要立刻把“进行中”卡片亮出来
@@ -1673,6 +1675,8 @@ static void RunHidden(const wchar_t* cmd);
 // 把卡住的计划任务实例收掉。任务实例要是死在半路，状态会一直是 Running，
 // 之后每次 /run 都被系统忽略 —— 表现就是“点了没反应”，所以看门狗超时后先 /end 复位。
 static int DoOptimizeFast(void);
+static int DoDiagRun(void);                 // 只读卡顿归因（点药丸/托盘/热键/面板同一条路）
+static void DiagCardShow(bool ok);
 
 // 深度扫描（旧脚本那条路）：慢（可能几十秒到几分钟），但会真的评估、关闭闲进程。
 // 顶部气泡动画由调用方点灯，这里只管拉脚本。
@@ -1705,14 +1709,12 @@ static void KillTaskInstance(void)
 static int DoOptimize(void)
 {
     if (ShuttingDown()) return 0;
-    // 暂停时只有状态卡，不创建优化动画、进度文件或动作账。
+    // 暂停时只有只读诊断：不出优化动画、不写进度/结果文件、不清理。
     if (!g_memoryActionsEnabled)
     {
-        if (InterlockedCompareExchange(&g_fastBusy, 1, 0)) return 0;
-        wcsncpy_s(g_optNote, 96, L"回收暂停：只读取状态，不计优化收益", _TRUNCATE);
+        wcsncpy_s(g_optNote, 96, L"只读诊断：看谁在吃，不做任何清理", _TRUNCATE);
         g_optNoteAt = GetTickCount();
-        PanToast(g_optNote);
-        return DoOptimizeFast();
+        return DoDiagRun();
     }
     // 分段计时（取证，常驻）：这个处理器是"点下去那一下"的全部代价所在。
     // 5.10.4 那次 8 核满载复现里，WM_HOTKEY 这一条消息在处理器里吃了 11.5 秒
@@ -2729,6 +2731,13 @@ static HWND    g_card = NULL;
 static GfxFrame g_cdf;
 static HDC     g_cdMeas = NULL;              // 量字宽专用的兼容 DC（画布还没建时也能量)
 static int     g_cdDpi = 0;
+#define CARD_MODE_DIAG 3                     // 只读卡顿归因卡：一句话 + 四张榜，15 秒自收
+static nmdiag::Result g_diagRes;
+static volatile LONG g_diagHave = 0;         // 本进程内最近一次采集（点开可立即回看）
+static volatile LONG g_diagRunning = 0;      // 采样线程在跑
+static DWORD g_diagAtMs = 0;
+static SRWLOCK g_diagLock = SRWLOCK_INIT;
+static HFONT g_cfDiagHead = NULL;
 static RECT    g_cdClose = {0,0,0,0}, g_cdLogBtn = {0,0,0,0}, g_cdOkBtn = {0,0,0,0}, g_cdPolBtn = {0,0,0,0};
 static RECT    g_cdCloseHit = {0,0,0,0};   // HIG B1：关闭按钮命中区（视觉仍 20×20，命中四周各外扩 4 CSS px → 28×28）
 static int     g_cdLeft = 20;                 // 还剩几秒自动消失
@@ -2758,6 +2767,7 @@ static void CardFonts(void)
     MkFont(&g_cfRow,   105, FW_NORMAL, L"Microsoft YaHei UI");
     MkFont(&g_cfSmall, 100, FW_NORMAL, L"Microsoft YaHei UI");
     MkFont(&g_cfBtnC,  105, FW_MEDIUM, L"Microsoft YaHei UI");
+    MkFont(&g_cfDiagHead, 145, FW_BOLD, L"Microsoft YaHei UI");
 }
 
 // 只取 UTF-8 文本里的一行行，按竖线切字段；失败返回 false（文件不在/空/老格式）
@@ -2999,8 +3009,169 @@ static void FrameFree(GfxFrame* f)
     f->bits = NULL; f->tw = f->th = 0; f->w = f->h = 0;
 }
 
+static void CardPaintDiag(void)
+{
+    // 归因卡专为「已经卡了」这一刻而画：不能因为 CpuPressed 就跳过首帧（否则点下去只有空窗）。
+    // 这里只做一次内存 DIB 绘制 + 一次 UpdateLayeredWindow，不查进程表。
+    CardFonts();
+    AcquireSRWLockShared(&g_diagLock);
+    const bool have = (g_diagHave != 0);
+    const bool running = (g_diagRunning != 0);
+    int M = PX(CD_SHADOW), W = PX(CD_W), pad = PX(CD_PAD);
+    const int titleH = PX(CD_TITLE_H), headH = PX(46), gistH = PX(66), sysH = PX(22);
+    const int secH = PX(24), rowH = PX(27), secGap = PX(8), footH = PX(52);
+    int nsec = have ? 4 : 0;
+    int bodyH = pad + titleH + headH + PX(6) + gistH + (have ? sysH : PX(8)) + PX(4)
+              + nsec * (secH + 2 * rowH) + (nsec ? secGap : 0) + footH + pad;
+    int H = bodyH;
+    int TW = W + 2 * M, TH = H + 2 * M;
+    unsigned char* bits = FrameBegin(&g_cdf, W, H, M);
+    if (!bits) { ReleaseSRWLockShared(&g_diagLock); return; }
+    int L = M, T = M, R = M + W, B = M + H, rad = PX(18);
+    int x0 = L + pad, x1 = R - pad, y = T + pad;
+
+    // 标题行：卡顿归因 · 只读诊断 / 最近一次时间或刷新中 / ✕
+    g_cdClose.left = R - pad - PX(20); g_cdClose.top = y - PX(4);
+    g_cdClose.right = g_cdClose.left + PX(20); g_cdClose.bottom = g_cdClose.top + PX(20);
+    g_cdCloseHit = g_cdClose;
+    InflateRect(&g_cdCloseHit, PX(4), PX(4));
+    CDText(g_cdf.dc, g_cfSmall, L"卡顿归因 · 只读诊断", x0, y, W - 2 * pad - PX(120), titleH,
+           COL_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    wchar_t tr[72] = L"";
+    if (running && have)
+        swprintf_s(tr, 72, L"上次 %02d:%02d:%02d · 刷新中…",
+                   g_diagRes.st.wHour, g_diagRes.st.wMinute, g_diagRes.st.wSecond);
+    else if (running) wcscpy_s(tr, 72, L"正在采样…");
+    else if (have)
+        swprintf_s(tr, 72, L"最近一次 %02d:%02d:%02d",
+                   g_diagRes.st.wHour, g_diagRes.st.wMinute, g_diagRes.st.wSecond);
+    CDText(g_cdf.dc, g_cfSmall, tr, x0, y, W - 2 * pad - PX(46), titleH,
+           COL_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    CDText(g_cdf.dc, g_cfRow, L"\u2715", g_cdClose.left, g_cdClose.top, PX(20), PX(20),
+           RGB(120, 128, 142), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    y += titleH;
+
+    // 顶部大字：该关谁（或先别关 / 没人猛吃）
+    wchar_t head[96] = L"";
+    if (have)
+    {
+        if (g_diagRes.culprit[0])
+        {
+            if (g_diagRes.culpritSys) swprintf_s(head, 96, L"先别关：%ls", g_diagRes.culprit);
+            else swprintf_s(head, 96, L"该关谁：%ls", g_diagRes.culprit);
+        }
+        else if (!wcscmp(g_diagRes.code, L"no_pressure")) wcscpy_s(head, 96, L"现在没人猛吃");
+        else if (!wcscmp(g_diagRes.code, L"hf_burst")) wcscpy_s(head, 96, L"瞬时读盘，不用动");
+        else wcscpy_s(head, 96, L"多个进程摊满了");
+    }
+    else if (running) wcscpy_s(head, 96, L"正在看谁在吃…");
+    else wcscpy_s(head, 96, L"这次没采到");
+    CDText(g_cdf.dc, g_cfDiagHead, head, x0, y, W - 2 * pad, headH,
+           COL_CPU, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    y += headH + PX(6);
+
+    // 一句话：现在谁在吃、该关谁（换行最多三行）
+    const wchar_t* gist = have ? g_diagRes.gist
+        : (running ? L"采样 2 秒：谁在吃内存 / CPU / IO / 硬缺页。只读诊断，不做任何清理。"
+                   : L"");
+    CDText(g_cdf.dc, g_cfRow, gist, x0, y, W - 2 * pad, gistH,
+           RGB(206, 214, 228), DT_LEFT | DT_TOP | DT_WORDBREAK);
+    y += gistH;
+
+    // 系统一行（简版）
+    if (have)
+    {
+        wchar_t sys[160];
+        swprintf_s(sys, 160, L"可用 %d MB · 提交 %d%%（%d/%d MB）· 硬缺页 %.0f/s · 系统 IO %.1f MB/s",
+                   g_diagRes.availMB, g_diagRes.commitPct, g_diagRes.commitMB,
+                   g_diagRes.commitLimitMB, g_diagRes.hfSys, g_diagRes.sysIoMBps);
+        CDText(g_cdf.dc, g_cfSmall, sys, x0, y, W - 2 * pad, sysH,
+               RGB(132, 142, 158), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        y += sysH;
+    }
+    else y += PX(8);
+    y += PX(4);
+
+    // 四张榜的简版：每榜前 2 名
+    if (have)
+    {
+        struct DiagSec { const wchar_t* name; const wchar_t* unit; COLORREF col; };
+        const DiagSec defs[4] = {
+            { L"工作集（谁占着内存）", L"内存", COL_MEM },
+            { L"CPU（单核归一，1 核=100%）", L"CPU%", COL_CPU },
+            { L"IO 读写", L"MB/s", RGB(184, 204, 255) },
+            { L"硬缺页（谁在从磁盘读回）", L"/秒", COL_TEMP },
+        };
+        const nmdiag::Row* lists[4] = { g_diagRes.ws, g_diagRes.cpu, g_diagRes.io, g_diagRes.hf };
+        int counts[4] = { g_diagRes.nws, g_diagRes.ncpu, g_diagRes.nio, g_diagRes.nhf };
+        for (int s = 0; s < 4; s++)
+        {
+            CDText(g_cdf.dc, g_cfSmall, defs[s].name, x0, y, W - 2 * pad - PX(70), secH,
+                   defs[s].col, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            CDText(g_cdf.dc, g_cfSmall, defs[s].unit, x0, y, W - 2 * pad, secH,
+                   COL_DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            y += secH;
+            for (int i = 0; i < 2; i++)
+            {
+                wchar_t lname[96] = L"—", val[48] = L"";
+                if (i < counts[s])
+                {
+                    const nmdiag::Row& r = lists[s][i];
+                    swprintf_s(lname, 96, L"%d  %ls", i + 1, r.name);
+                    if (s == 0) swprintf_s(val, 48, L"%.0f MB", r.wsMB);
+                    else if (s == 1) swprintf_s(val, 48, L"%.0f%%", r.cpuPct);
+                    else if (s == 2) swprintf_s(val, 48, L"%.1f MB/s", r.ioMBps);
+                    else swprintf_s(val, 48, L"%.0f/s", r.hfps);
+                }
+                CDText(g_cdf.dc, g_cfRow, lname, x0 + PX(6), y, W - 2 * pad - PX(110), rowH,
+                       i < counts[s] ? RGB(212, 220, 232) : COL_DIM,
+                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                if (val[0])
+                    CDText(g_cdf.dc, g_cfRow, val, x1 - PX(96), y, PX(96), rowH,
+                           RGB(214, 222, 234), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                y += rowH;
+            }
+        }
+        y += secGap;
+    }
+
+    // 底部：只读声明 + 知道了
+    int bw = PX(92), bh = PX(32);
+    int by = B - pad - bh + PX(4);
+    g_cdOkBtn.right = x1; g_cdOkBtn.left = x1 - bw; g_cdOkBtn.top = by; g_cdOkBtn.bottom = by + bh;
+    SetRect(&g_cdLogBtn, 0, 0, 0, 0);
+    SetRect(&g_cdPolBtn, 0, 0, 0, 0);
+    CDText(g_cdf.dc, g_cfSmall, L"只读：不清内存、不裁工作集、不改设置 · 15 秒自动收起",
+           x0, by, W - 2 * pad - bw - PX(12), bh, RGB(120, 128, 144),
+           DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    {
+        HBRUSH br = CreateSolidBrush(RGB(38, 44, 54));
+        HGDIOBJ ob = SelectObject(g_cdf.dc, br);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(96, 108, 128));
+        HGDIOBJ op = SelectObject(g_cdf.dc, pen);
+        RoundRect(g_cdf.dc, g_cdOkBtn.left, g_cdOkBtn.top, g_cdOkBtn.right, g_cdOkBtn.bottom, PX(10), PX(10));
+        SelectObject(g_cdf.dc, op); SelectObject(g_cdf.dc, ob);
+        DeleteObject(pen); DeleteObject(br);
+        CDText(g_cdf.dc, g_cfBtnC, L"知道了", g_cdOkBtn.left, g_cdOkBtn.top,
+               g_cdOkBtn.right - g_cdOkBtn.left, g_cdOkBtn.bottom - g_cdOkBtn.top,
+               COL_CPU, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    FrameFinish(&g_cdf, rad);
+    RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int px0 = wa.right - TW - PX(18);
+    int py0 = wa.bottom - TH - PX(18);
+    if (px0 < wa.left) px0 = wa.left;
+    if (py0 < wa.top) py0 = wa.top;
+    FrameBlit(g_card, &g_cdf, px0, py0);
+    ReleaseSRWLockShared(&g_diagLock);
+    g_cardDirty = false;
+    UiLog("card paint diag: %dx%d at %d,%d\n", TW, TH, px0, py0);
+}
+
 static void CardPaint(void)
 {
+    if (g_cardMode == CARD_MODE_DIAG) { CardPaintDiag(); return; }
     if (CpuPressed())
     {
         g_cardDirty = true;
@@ -3459,6 +3630,93 @@ static void CardShow(void)
     // 给脚本一个“卡片确实画出来了”的回执，脚本据此决定还要不要弹文本框。
     // 5.10.3：写盘挪给落盘线程——这张卡常在"机器最难受"的时刻弹出来，不该在界面线程上再赌一次慢盘
     IoAckCard();
+}
+
+// ==================== 只读卡顿归因（点「优化」药丸/托盘/热键/面板同一条路） ====================
+// 不启子进程、不弹控制台、不写文件、不清理；采样在后台线程（2 秒），界面只画卡片。
+static DWORD WINAPI DiagFastThread(LPVOID)
+{
+    DWORD t0 = GetTickCount();
+    nmdiag::Result r;
+    bool ok = nmdiag::Sample(&r, 2000, 2);
+    if (ok)
+    {
+        AcquireSRWLockExclusive(&g_diagLock);
+        g_diagRes = r;
+        InterlockedExchange(&g_diagHave, 1);
+        ReleaseSRWLockExclusive(&g_diagLock);
+    }
+    DWORD ms = GetTickCount() - t0;
+    InterlockedExchange(&g_fastBusy, 0);
+    if (ok)
+        UiLog("diag lane: ok=1 verdict=%ls culprit=%ls sample_ms=%d total_ms=%lu\n",
+              r.code, r.culprit[0] ? r.culprit : L"-", r.sampleMs, (unsigned long)ms);
+    else
+        UiLog("diag lane: ok=0 total_ms=%lu\n", (unsigned long)ms);
+    if (g_msg) PostMessageW(g_msg, WM_NM_DIAG, ok ? 1 : 0, 0);
+    return 0;
+}
+
+static void DiagShowRunning(void)
+{
+    CardEnsure();
+    if (!g_card) return;
+    g_cardMode = CARD_MODE_DIAG;
+    g_cdLeft = 15; g_cdTicks = 0; g_cdHover = false; g_cdWaitLeave = false;
+    CardPaint();
+    ShowWindow(g_card, SW_SHOWNOACTIVATE);
+    SetTimer(g_card, 9, 1000, NULL);
+    UiLog("diag card: running (have=%ld)\n", (long)g_diagHave);
+}
+
+static void DiagCardShow(bool ok)
+{
+    CardEnsure();
+    if (!g_card) return;
+    InterlockedExchange(&g_diagRunning, 0);
+    if (!ok && !g_diagHave)
+    {
+        UiLog("diag card: sample failed, no previous data\n");
+        PanToast(L"这次没采到进程数据，稍后再点一下");
+        return;
+    }
+    g_cardMode = CARD_MODE_DIAG;
+    g_cdLeft = 15; g_cdTicks = 0; g_cdHover = false; g_cdWaitLeave = false;
+    CardPaint();
+    ShowWindow(g_card, SW_SHOWNOACTIVATE);
+    SetTimer(g_card, 9, 1000, NULL);
+    if (ok)
+        UiLog("diag card: shown verdict=%ls culprit=%ls sample_ms=%d\n",
+              g_diagRes.code, g_diagRes.culprit[0] ? g_diagRes.culprit : L"-", g_diagRes.sampleMs);
+    else
+        UiLog("diag card: sample failed, showing previous data\n");
+}
+
+static int DoDiagRun(void)
+{
+    if (ShuttingDown()) return 0;
+    if (InterlockedCompareExchange(&g_fastBusy, 1, 0) != 0)
+    {
+        // 正在采样：立刻把上一轮结果/采样中卡片亮出来，不让用户干等
+        UiLog("diag lane busy -> show card\n");
+        if (g_diagHave) DiagCardShow(true);
+        else DiagShowRunning();
+        return 0;
+    }
+    if (ShuttingDown()) { InterlockedExchange(&g_fastBusy, 0); return 0; }
+    InterlockedExchange(&g_diagRunning, 1);
+    DiagShowRunning();
+    if (g_thFast) { CloseHandle(g_thFast); g_thFast = NULL; }
+    g_thFast = CreateThread(NULL, 256 * 1024, DiagFastThread, NULL, 0, NULL);
+    if (!g_thFast)
+    {
+        InterlockedExchange(&g_diagRunning, 0);
+        InterlockedExchange(&g_fastBusy, 0);
+        UiLog("diag lane: thread failed %lu\n", GetLastError());
+        PanToast(L"诊断线程起不来，稍后再试");
+        return 0;
+    }
+    return 1;
 }
 
 // 每 1 秒看一次结果文件 —— 由落盘线程执行。时间戳变新就把原文读进内存，再叫界面去解析、弹卡。
@@ -7315,7 +7573,7 @@ static LRESULT CALLBACK TbProc(HWND h, UINT m, WPARAM w, LPARAM l)
             RECT rc; GetClientRect(h, &rc);
             if (pt.x >= rc.right - g_tbPillW)
             {
-                UiLog("taskbar: 药丸按下，跑一键优化\n");
+                UiLog("taskbar: 药丸按下，只读卡顿归因\n");
                 DoOptimize();
                 return 0;
             }
@@ -7712,6 +7970,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l)
         DoOptimize();
         return 0;
     }
+    if (m == WM_NM_DIAG) { DiagCardShow(w != 0); return 0; }
     if (m == WM_NM_LABDONE) {
         if (InterlockedCompareExchange(&g_labRequestState, 0, 0) == 2) {
             if (g_labDoneOpenDir && g_labDoneDir[0])

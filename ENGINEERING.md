@@ -479,10 +479,10 @@ schtasks /run /tn NotchMonUI
   - 条带：EnumWindows 实测 `NotchMonTaskBar visible=1 rect=933,903,1212,934`；CPU 100% 压力下虽有 `taskbar: paint skipped under pressure; previous frame may be stale` 与多次 `slow tickbreak`，窗口仍可见（0fbfdf3 保底 path 生效）。
   - 归因卡片：`diag\opt_request.flag`（与药丸/托盘/热键/面板同一条 `DoOptimize()`）实测 `opt request: consumed (panel=0)` → `diag card: running (have=0)` → `diag lane: ok=1 verdict=cpu_pressure culprit=Doubao.exe sample_ms=2016` → `card paint diag: 584x622 at 1638,714` → `diag card: shown verdict=cpu_pressure culprit=Doubao.exe sample_ms=2016`；15 秒后 `NotchMonCard visible=0` 自收。高负载下从请求到弹出约 31 s（界面线程被系统 100% CPU 拖慢），空载应恢复到 2–3 s。
   - 自耗：pid 20628 WS 15.7–19.5 MB（<30 MB）；20 s 空闲窗 CPU 0.06 s = 0.31% 单核（<1%）。峰值弹卡后短时约 32 MB，隐藏后回落。
-- **Option C 自测**：`tools\radar-selftest.cpp` 编译运行 `radar-selftest: PASS (thresholds, 3-tick on/off, jitter, single-dip)`（覆盖 90%/10% 边界、连续 3 拍亮/灭、抖动不误亮、单拍不误灭）。部署期间本机 commit 约 65%、可用 3.3–4.2 GB/15.8 GB（21–27%），未满足官方阈值，故 `ui.log` 暂无 `radar:` 行；待真实内存紧张时按阈值点亮（只读提示，无清理/弹窗）。
+- **Option C 自测**：`tools\radar-selftest.cpp` 编译运行 `radar-selftest: PASS (thresholds, 3-tick on/off, jitter, single-dip)`（覆盖 90%/10% 边界、连续 3 拍亮/灭、抖动不误亮、单拍不误灭）。部署后夜间真实负载触发 **19 次点亮 / 19 次回落**（`ui.log`: `radar: memory really tight (commit=73% avail=4% hot_streak=3 cold_streak=0)` / `radar: memory pressure cleared (commit=67% avail=15% hot_streak=0 cold_streak=3)`，由 `available < 10%` 连续 3 拍触发；全夜 `errors=0`，条带 20/20 可见；只读提示、无清理/弹窗），阈值与回落逻辑已在真实负载下跑通。
 - **Option B 结果**：`work\build\yield-bench.exe --pairs 10 --reps 30 --hogs 8`（自身 dummy 子进程，A=NORMAL / B=BELOW_NORMAL+EcoQoS，ABBA×10，约 8 分钟，全部子进程已终止还原）：唤醒额外延迟 A 263.77 ms → B 90.60 ms（改善 63.3%，10/10 对 B 更好）；1.5M 计算块 A 37.52 ms → B 18.50 ms（改善 49.2%，10/10 对 B 更好）；`api_ok=1`、B 优先级实测 16384。结论：合成饱和下方向成立，但真实轻载收益未测，**默认关闭不接入**；详见 `preserved\mem-research-20261224\option-b-design.md` / `option-b-report.md` / `yield-bench-result.json`。
 - **回滚**：停 `NotchMon.exe`（等进程完全退出；它退出可能需 10–30 s），从 `D:\Wu\NotchMon\diag\rollback-20261225-0044\` 拷回 `NotchMon.exe`、`nm.exe`（及需要时的其他顶层文件），`schtasks /run /tn NotchMonUI` 重启；工作树 `git revert` 本提交。
-- **未做/待观察**：`radar:` 运行时点亮日志待自然内存紧张时确认；Option B 真实桌面配对实验未做（默认不启用）；夜间 15 分钟探针继续到约 04:55，汇总见 `preserved\mem-research-20261224\night-report-20261224.md`。
+- **未做/待观察**：Option B 真实桌面配对实验未做（默认不启用）；`radar:` 在真实负载下已触发 19 次并回落 19 次，但未做物理像素截图（窗口枚举与 ui.log 已验证）；夜间 5 小时 20 拍探针已完成（20/20 条带可见、errors=0），汇总见 `preserved\mem-research-20261224\night-report-20261224.md` 与 `night-watch-20261224\night-watch-20261224.md`。
 
 ## 8. 下一个 AI 的开工顺序
 

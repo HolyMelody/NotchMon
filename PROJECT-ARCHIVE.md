@@ -433,3 +433,150 @@ hwsm-selftest 入口 wmain 链接失败（非门禁）；resp-wire 的 D3 端到
 - **守夜实例换代（为什么必须换）**：pid 38284 是 10:34 用旧脚本起的，PowerShell 启动即读完脚本——改文件对它无效；而它持 `Local\NmNightWatch_v4` 互斥到 12-24 07:30，21:00 的定时触发会 `exit 9` 让位给它。故 `11:26:56` 收掉 38284（当时在白天 60 s 睡眠里，无窗口、无测试窗、无隔离实例，零影响）→ `11:26:58` `schtasks /Run` 起新实例 **pid 46180**（父进程 1644 = 任务计划服务宿主，`MainWindowHandle=0`）；日志 `11:27:00 night-watch v4 start pid=46180 … idleNeed=900s awakeIdle=120s(stand-down) fullscreen+ime=on … testwin_sha=6196A5E6…FED9`、`testwin check … ok=True`。复核：`nm-testwin*` 0 个、隔离实例 0 个、生产 `NotchMon` 8632 / `NotchMonSens` 8604 未变；任务 `NextRunTime 2026/12/23 21:00:00`、`LastTaskResult 267009`（0x41301 运行中）。今晚由 46180（新脚本）等到 21:00 后且满足「夜间 + idle≥900 s + 无全屏 + 无组字 + quiet×3」才起 m01。
 - **提交与推送**：工作树 `codex/opt-gate3-20261222` → `83f75ab43118cec98f07a1ce5d3ec984de1ebf34`（父 `e816a36`；3 files changed, 383 insertions(+), 2 deletions(-)：`src/nm.cpp` +352、`docs/install.md` +19/−2、`docs/内存优化分析.md` +14；作者 `HolyMelody <2798425127@qq.com>`），已推 gitee（直连）与 GitHub（经 `127.0.0.1:7890` 代理），`e816a36..83f75ab`。**未合并 master、未发版、未动生产、未开闸**（master gitee `cff786d6…` / github `2eaa9269…`，github `release/5.10.27` `3da131f7…` 全程未动）。E: 盘删除仍被静默还原：`.git/worktrees/work12/index.lock` 是 12-22 09:00 遗留的 0 字节锁（删不掉）→ 改名收进 `.git/zz_r9_leftover/work12-index.lock.20261222-0900` 后提交成功；归档仓提交仍走 C: 临时 clone。
 - 证据：`report.md` §11.11 / §11.12 / §11.13、`receipt.json` → `r9_cmd5_round.{commit_20261223_whoweats, whoeats_nm, static_check_cmd5_20261223, night_watch_v4_insurance_20261223, watcher_restart_20261223, push_20261223b}`、`out\v4\whoeats-20261223-1109.txt` / `.json`、`out\v4\night-watch.log`、`docs\install.md` §4.4、`docs\内存优化分析.md` 附录 C.5。回滚：`83f75ab` 只在本分支；生产与 master 未动；night-watch 脚本改动只影响编排，收掉 pid 46180 即停止今晚的自动跑。
+
+### R9 夜跑结果（2026-12-24 上午）：cmd5 温和档 20 轮全不过 → 不开闸；sb_low 名不副实 + 真·低优先级待机计数器核查
+
+#### 12.1 一句话
+
+20 轮（m01–m20）跑满、测试窗正常、无干扰，**0 轮过闸 → 不开闸**（`PASS.flag` 不存在；生产 5.10.27 未动、5.10.28 未发、master / release 未动）。
+
+不过闸的不是判据，是**动作**：`sb_low` 读的是 PDH `\Memory\Standby Cache Normal Priority Bytes` + `\Memory\Standby Cache Reserve Bytes`，本机实测这两条桶合起来 = 待机优先级 **0–5 全部**（几乎全是优先级 5）；而 cmd5（`MemoryPurgeLowPriorityStandbyList`）只清**待机优先级 0** 这一条表——本机 prio 0 三次采样 0–1.4 MB。**119 次 cmd5 里 112 次 `got=0`（最大 12 MB）。**
+
+> **必须记住的事实：`sb_low` 名不副实。** 我们叫它「低优先级待机」，量的却是 Normal+Reserve（优先级 0–5）；Windows 说的 low priority standby list 只有优先级 0 一条。cmd5 对这 1900–3000 MB 是**空操作**。
+
+#### 12.2 夜跑实况
+
+| 项 | 实测 |
+|---|---|
+| 守夜实例 | `night-watch-v4.ps1`，**pid 46180**（12-23 11:26:58 `schtasks /Run` 起，父进程 = 任务计划服务宿主），到 12-24 07:18:01 自行收尾退出；此刻无 night-watch 进程、无 `nm-testwin`、无隔离实例 |
+| 轮次 | **20 轮** m01–m20（maxRounds 30，attempts 20）；`rounds.tsv` 20 行 `rc` 全 0 |
+| 时间 | m01 01:23:30 起 → m20 05:21:18 止（每轮约 11.2 min）；`07:18:01 deadline close (less than 12 min to 07:30) — stop`；`night-watch end 2026-12-24 07:18:01 rounds=20 attempts=20 pass=False` |
+| 21:00–01:23 的空档 | 21:03:03 / 21:08:35 两行 `wait: user active idle=… < 120s — stand down (no window, no status)`——**第三道保险第一次实战拦截**（没建窗、连状态都没查）；21:14 起 idle 已爬到 349 s…3064 s，但 `cpu=100.0 ema=100.0` → quiet×3 长期不满足、`streak` 一直 0，直到 01:23:30 才起 m01。后半段 m16–m20 的 `pressure_skip_lines` 升到 4/6、6/6、6/6 与这段 CPU 忙一致 |
+| 测试窗 | `out\v4\testwin-m01..m20.log` 20 份齐全（每份 ~375 B），无 `ABORTED.txt`、无 `rc<0` 轮 |
+| 生产面 | `NotchMon` 8632 / `NotchMonSens` 8604 仍是 12-22 08:52:46 起的那两个；未开闸、未发 5.10.28 |
+
+#### 12.3 20 轮逐轮判据（v4 分析器；`verdict_json` 列回填）
+
+收尾时 `night-watch-v4.ps1` 用 PATH 里的 `python` 调分析器，解析到 `C:\Python27\python.exe`（2.7）→ `SyntaxError: Non-ASCII character '\xe2' in file …analyze-gate-pair-g3-v4.py on line 2`（每轮 `out\v4\analyze-mNN.txt` 就是这段报错），`rounds.tsv` 的 `verdict_json` 列全空。用 `C:\Users\xyh\AppData\Local\Programs\Python\Python313\python.exe` 对 20 个 `out\pair-g3-mNN` 补跑 → `out\v4\analyze-all-m.txt`（用户跑，104,270 B / 901 行）。本次用同一解释器再跑一遍 → `out\v4\analyze-all-m-rerun.txt`（920 行，与前者 20 行 `verdict:` **逐行一致**，见 `analyze-all-m-rerun.err` 0 B）。
+
+| 轮 | V | a | b(matched) | c | c′ | d | 压力跳过行 | cmd5 行 | 过闸 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| m01 | 1 | 6 | 3 | 3 | 3 | 2 | 1 | 5 | 否 |
+| m02 | 0 | 6 | 6 | 3 | 4 | 2 | 0 | 6 | 否 |
+| m03 | 0 | 6 | 4 | 1 | 2 | 1 | 0 | 6 | 否 |
+| m04 | 0 | 6 | 5 | 0 | 1 | 4 | 0 | 6 | 否 |
+| m05 | 1 | 6 | 6 | 2 | 5 | 3 | 0 | 6 | 否 |
+| m06 | 0 | 6 | 5 | 2 | 5 | 3 | 0 | 6 | 否 |
+| m07 | 0 | 6 | 4 | 2 | 4 | 1 | 0 | 6 | 否 |
+| m08 | 0 | 6 | 6 | 1 | 4 | 0 | 0 | 6 | 否 |
+| m09 | 0 | 6 | 6 | 3 | 5 | 2 | 0 | 6 | 否 |
+| m10 | 0 | 6 | 6 | 2 | 5 | 3 | 0 | 6 | 否 |
+| m11 | 0 | 6 | 5 | 3 | 4 | 2 | 0 | 6 | 否 |
+| m12 | 0 | 6 | 6 | 0 | 3 | 1 | 0 | 6 | 否 |
+| m13 | 0 | 6 | 4 | 1 | 4 | 1 | 1 | 6 | 否 |
+| m14 | 0 | 6 | 6 | 3 | 5 | 1 | 0 | 6 | 否 |
+| m15 | 0 | 6 | 6 | 1 | 4 | 3 | 3 | 6 | 否 |
+| m16 | 0 | 6 | 6 | 2 | 5 | 1 | 4 | 6 | 否 |
+| m17 | 0 | 6 | 6 | 4 | 5 | 1 | 4 | 6 | 否 |
+| m18 | 0 | 6 | 5 | 1 | 3 | 2 | 6 | 6 | 否 |
+| m19 | 0 | 6 | 6 | 4 | 5 | 2 | 6 | 6 | 否 |
+| m20 | 0 | 6 | 6 | 2 | 5 | 1 | 6 | 6 | 否 |
+| **合计** | **2** | 120 | 107 | 40 | 81 | 36 | 31 | 119 | **0/20** |
+
+列义（`analyze-gate-pair-g3-v4.py` L367–425，预登记 v4 一字未改）：
+
+- **V** = 6 对里满足 `ui_elev==1 && ui_purge_ms>0 && ui_cmd==5 && ui_purge>0 && ui_rig==1` 的对数（v4 比 v3 更严）
+- **a** = D3 响应有效（`t_done>trigger_qpc`、`resp_level==D3`、`resp_status==ok`）
+- **b(matched)** = 配对可比（场景同、CPU 负载在 ±25% 内）
+- **c** = 动作槽不比基线槽慢（p50 与 p95 都不高于）；**c′** = 至少一个指标严格更好且不同时变差
+- **d** = 硬缺页不恶化（`hf_avg` 与 `hf_max` 都不高于基线）
+- `pass_gate_open = !aborted && nvalid>=6 && V==6 && a==6 && b==6 && c==6 && d==6 && c′>=max(1,ceil(0.67*6))=4`；20 轮全 `false`，`pass_not_worse_only` 也全 `false`
+- 两轮有 V 的：**m01** 有 1 对 `purge cmd=5 sb_low 1857->1845 MB got=12`、**m05** 有 1 对 got=2 → V=1；其余 18 轮 V=0。**没有一轮拿到 V=6**
+- `cmd4_purge_lines` 20 轮全 0（`ini purge_all=0`，救急档 cmd4 一次没进）——判据与动作链没走错，是 cmd5 没东西可清
+
+#### 12.4 `got` 分布：cmd5 几乎每次都是空操作
+
+20 轮 `iso-snap\ui.log` 里的 `purge cmd=5 sb_low X->Y MB got=Z` 行共 **119** 条（m01 只有 5 条——那一轮 1 对 `pressure skip`；其余 19 轮各 6 条），全部 cmd=5、**0 条 cmd=4**。`sb_low` 清前值 1857–3051 MB。
+
+| got (MB) | 次数 | 占比 |
+|---:|---:|---:|
+| 0 | **112** | 94.1% |
+| 1 | 2 | 1.7% |
+| 2 | 1 | 0.8% |
+| 4 | 1 | 0.8% |
+| 5 | 2 | 1.7% |
+| 12 | 1 | 0.8% |
+
+**非零 7 条原文**（最大 got = **12 MB**，非零 7 条 got 合计 30 MB）：
+
+```
+1857->1845 got=12     (m01)
+2792->2790 got=2      (m05)
+2943->2939 got=4      (m06)
+2427->2426 got=1      (m14)
+2475->2470 got=5      (m16)
+2296->2295 got=1      (m19)
+2373->2368 got=5      (m20)
+```
+
+（逐轮看：只有 7 轮出现过非零 got、每轮至多 4 条里的 1 条；m02/m03/m04/m07/m08/m09/m10/m11/m12/m13/m15/m17/m18 这 13 轮 6 条全是 got=0。）
+
+#### 12.5 根因：`sb_low` 名不副实——量的是 Normal+Reserve（优先级 0–5），cmd5 只清优先级 0
+
+**(a) 代码读的是什么**：`StandbyLowMB()`（`src/NotchMon.cpp:4591`）/ `StandbyLowMBFresh()`（同文件 4599–4628）= PDH 现采 `\Memory\Standby Cache Normal Priority Bytes` + `\Memory\Standby Cache Reserve Bytes`（清前/清后差 = `got`）。`docs\内存优化分析.md` §A.3 当时已注「cmd5 只清优先级 0 只能从命名推断，无官方依据」，本轮把这条空白补上了。
+
+**(b) Windows 实际的分层**：从 Vista 起待机列表按**页优先级 0–7** 分成 8 条表（0 最低、7 最高；分配内存时从低到高回收）。PDH 的 `\Memory` 对象**没有**「low priority standby」这一条计数器——只有三个把 8 级拍扁的桶：`Standby Cache Reserve Bytes` / `Standby Cache Normal Priority Bytes` / `Standby Cache Core Bytes`。本机 `typeperf -q "\Memory\*"` 37 条计数器里与待机有关的只有这三条桶 + `Long-Term Average Standby Cache Lifetime (s)`。
+
+**(c) 三条桶与 0–7 的边界——本机实测（Win10 19045）**：读 `NtQuerySystemInformation(SystemMemoryListInformation=80)` 的 `PageCountByPriority[0..7]`，同刻对 PDH 三桶判等（`tmp\lowprio-bracket.ps1`，`out\v4\lowprio-bracket-20261224.txt`，11:08:33 采样，9 拍两次 NtQuery 完全一致、可用于判等）：
+
+| 假设 | 命中 |
+|---|---|
+| A：Reserve = prio 0–3，Normal = prio 4–5（2008 年 Alex Ionescu《MemInfo》的说法，也是本报告 §11.2 原来引的那句） | **0 / 9** |
+| B：Reserve = prio 0–4，Normal = prio 5，Core = prio 6–7 | **9 / 9** |
+
+实测例子（11:08:33 那一拍，MB）：`prio0..7 = 6.5 46.7 193.7 0.0 266.2 1528.5 0.0 0.0`；PDH `Reserve=513.1 Normal=1528.5 Core=0.0` → 6.5+46.7+193.7+0+266.2 = 513.1 ✓，prio5 = 1528.5 ✓。**即：在这台 Win10 上 Reserve 是「0–4」五条表之和、Normal 就是「5」这一条、Core 是「6–7」**（2008 年那篇博客的分组与现在的内核不一致，§11.2 的引用按实测更正为：Reserve ⊇ prio 0–4）。无论哪套分组，**都没有任何 PDH 计数器能单独给出 prio 0**。
+
+**(d) cmd5 到底清什么**：`MemoryPurgeLowPriorityStandbyList` 就是「Empty Priority 0 Standby List」——RAMMap 的菜单项与 Process Hacker／System Informer 的 `Memory Lists` 对话框都把它接到同一条命令（`processhacker/source: ProcessHacker/memlists.c`：`ID_EMPTY_EMPTYPRIORITY0STANDBYLIST → MemoryPurgeLowPriorityStandbyList`）；phnt `SYSTEM_MEMORY_LIST_COMMAND` 里它排在 `MemoryPurgeStandbyList`(4) 之后（5），也叫「Clear Low-Priority Standby RAM Only：只清优先级 0」。**只有优先级 0 一条表。**
+
+**(e) 本机 prio 0 有多大**：`tmp\lowprio-probe.ps1`（只读；`out\v4\lowprio-probe-20261224.txt`，11:03 起 24 次采样，间隔 0.7 s）：
+
+| 口径 | 采样区间（MB） |
+|---|---|
+| `PageCountByPriority[0]`（**cmd5 真正清的**） | 0.00 – 0.02（本次 24 拍）；同日另两次采样最大 1.38（10:54，24 拍）/ 0.07（11:03，24 拍）→ **三次合计 0–1.4 MB** |
+| `PageCountByPriority[0–4]`（= PDH Reserve） | 0.0 – 436（随负载漂） |
+| `PageCountByPriority[5]`（= PDH Normal，`sb_low` 的绝对大头） | 1,420 – 1,606 |
+| `PageCountByPriority[6–7]`（= PDH Core） | 恒 0 |
+
+**因果链**：`sb_low` ≈ prio 4–5 之和（近 1000–3000 MB，几乎全是 prio 5）→ cmd5 只把 prio 0（≤1.4 MB）那条表挪走 → `got = sb_low(清前) − sb_low(清后)` 天然 ≈ 0（偶尔 1–12 MB 是清那一瞬其它变化 + 采样的抖动）→ `V` 的 `purge>0` 条件 6 对里几乎一对也拿不到 → 20 轮全不过。**判据没有失效，也不该放宽；失败的是动作与计量对不上号。**
+
+#### 12.6 影响面（本轮只写事实，**代码一处未改**）
+
+| 位置 | 现状 | 后果 |
+|---|---|---|
+| `StandbyLowMB()` / `StandbyLowMBFresh()` 与所有日志字段名 `sb_low` / `sb_low X->Y` | 量的是 Normal+Reserve（= prio 0–5） | 名字说「低优先级」，实际是「除 Core 外的全部待机」 |
+| `OptFastThread()` 的触发前置 `actPurge = memTight && sbLow>=300 && !cpuPressed` | `sbLow` 实则 prio 0–5 之和，本机常态 1000–3000 MB | `sbLow>=300` **恒真、形同虚设**（真实 prio 0 才 0–1.4 MB）；即这段逻辑的前提被这次实测推翻 |
+| `nm.exe whoeats` 输出里的「低优先级待机 2190 MB」（§11.12） | 同一对 PDH 计数器 | 标签名不副实，要改名（例如「待机（非 Core）」）或改算法（直读 `PageCountByPriority[0]` 作另一行） |
+| v4 判据的 V（`purge>0`） | 靠 cmd5 真的清出东西 | 只要还用 cmd5，V 就只能是 0–1 对/轮 |
+
+#### 12.7 收尾时 python 的坑 + 修法（已改磁盘上的 `night-watch-v4.ps1`，未重挂任务）
+
+- **现象**：`rounds.tsv` 20 行 `rc=0` 但 `verdict_json` 列全空；`out\v4\analyze-mNN.txt` 均为 Python 2.7 的报错文本（PATH 上的 `python` = `C:\Python27\python.exe`）。
+- **修法**（`preserved\opt-gate2-20261222\night-watch-v4.ps1`，19,349 B，UTF-8 **带 BOM**，sha256 `f41990ed88ef21dac342d47d1f13e6beb452fbeadf47acaa126c5872cf9223d9`）：
+  - 新增 `$pyExe = 'C:\Users\xyh\AppData\Local\Programs\Python\Python313\python.exe'`（在 `$D = …` 之后）；
+  - 启动行加一条 `python check: <path> (<ver>) ok=True`（5.1 下实测输出 `Python 3.13.17`）；
+  - 分析器调用由 `python …` 改为 `& $pyExe (Join-Path $D 'analyze-gate-pair-g3-v4.py') $runDir *> (Join-Path $v3 "analyze-$tag.txt")`，随后 `$arc = $LASTEXITCODE`，非 0 时记 `ROUND <tag>: analyzer rc=<n> (see analyze-<tag>.txt)`。
+- **验证**：Windows PowerShell 5.1.19041 语法解析 0 error；用 5.1 对片段实测 `python check: … (Python 3.13.17) ok=True`、分析器 rc=0 且 verdict JSON 能解析。
+- **没做**：没有重挂计划任务。`NotchMonNightWatch4` 是 `ONCE`（StartBoundary 2026-12-23 21:00），`LastRunTime 2026/12/23 21:00:00`、`LastTaskResult 0`、`NextRunTime` 空、状态 `Ready` —— 下一次要跑得重新建任务或改 `/SC DAILY 21:00`（未做，等结论）。
+
+#### 12.8 结论建议（**不开闸**；建议：收手，清理降级为「仅手动 + 只读诊断」）
+
+1. **先否决两条「再测一次」的路**（都是这轮实测直接给出的）：
+   - **换正确口径再测 cmd5**（用 `PageCountByPriority[0]` 当 `sb_low`）：本机 prio 0 三次采样 0–1.4 MB，就算测得准，`got` 也只能是 0–1 MB，再跑 N 夜也一样不过 —— **不值得**。
+   - **按优先级分档清**（只清 prio 4–5 那一千多 MB）：Windows 只给外露两个内存列表命令 —— `MemoryPurgeStandbyList`(4) = 清全部待机（就是 R8 测过、有硬缺页代价的 cmd4）、`MemoryPurgeLowPriorityStandbyList`(5) = 只清 prio 0。**「清 prio 5、留 prio 4」没有 API**；要动那 1000–3000 MB 就只能回到 cmd4 的全清。
+2. **建议走这条路：就此收手**——清理动作维持**仅手动**（默认关、不自动清），保留 `nm.exe whoeats` 作**只读诊断**；本轮 20 轮作为负证据归档：
+   - `whoeats` 的「低优先级待机」一行要**改名**为「待机（Normal+Reserve，优先级 0–5）」；可选：加一行直读 `PageCountByPriority[0]` 或干脆不给，避免再次名不副实；
+   - `optFastThread` 那条 `sbLow>=300 MB` 的前置条件在这套口径下不成立，若将来要动这块代码，应改为「prio 0 直读」或删掉；
+   - 结论一句话：**在「没有 API 只清 prio 5」+「prio 0 常年 ≤1.4 MB」这两个事实下，cmd5 是空操作、cmd4 有代价，自动清理这条路没有第三个选项。**
+3. 若用户仍要再跑一夜：唯一建议的「最小步」是只改口径不改变行为（`sb_low` 改成 `PageCountByPriority[0]` 直读、日志改名），**预期 V 仍 0/6**——那次只为把计量口径钉死，不作为过闸依据。**未改任何代码、未开闸、未动生产、未发 5.10.28。**
+
+证据：`out\v4\analyze-all-m.txt` / `analyze-all-m-rerun.txt`、`out\v4\rounds.tsv`、`out\v4\night-watch.log`、`out\v4\night-watch-end.txt`、`out\pair-g3-m01..m20\`（`iso-snap\ui.log`、`analysis.json`、`analysis.txt`）、`out\v4\lowprio-probe-20261224.txt`、`out\v4\lowprio-bracket-20261224.txt`、`tmp\lowprio-probe.ps1`、`tmp\lowprio-bracket.ps1`、`receipt.json` → `r9_cmd5_round.night_20261224_result` / `r9_cmd5_round.lowprio_counter_probe_20261224` / `r9_cmd5_round.python_path_fix_20261224`。

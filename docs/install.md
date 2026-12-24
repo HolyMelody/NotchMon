@@ -134,7 +134,6 @@
 - 返回码：`0` 成功；`2` 用法错误；`5` 取不到系统内存信息。
 - 配套一键采集/回看：`tools\whoeats-capture.bat`（双击采一次，默认 4000 ms、Top 10；落盘 `whoeats-captures\snap-*.json/.txt` + `index.tsv`），`whoeats-capture.bat -Latest` 回看最近一次，`-List` 列全部，`-Show <文件名>` 看指定。`nm.exe` 自身仍零写，写盘只发生在采集脚本。
 - 与旧脚本 `tools\who-eats.ps1` 的差别：`whoeats` 的 CPU 是**单核归一**（旧脚本是整机归一，差一个核数因子）；`whoeats` 现采待机分桶（旧脚本用状态快照账本，账本里没有 Normal/Reserve 细分）。两者不可混着比数。
-- **按钮入口（2026-12-24 晚）**：任务栏右端「优化」药丸点一下 / 托盘「优化」/ `Win+Alt+O` / 面板「一键优化」走同一条 `DoOptimize()`；`NM_MEMORY_ACTIONS_ENABLED=0` 时不再走清理快车道，改为直接用同一套四维采样（`src\nm_diag.h`，2 秒窗口）并在右下角弹出同一张自绘卡片：顶部大字「该关谁：<进程>」+ 一句话 + 四张榜前 2 名，15 秒自收；不写文件、不启子进程、不清内存。再次点击会先亮出上一次结果并刷新。
 
 ## 5. 温度通道与 PawnIO 依赖
 

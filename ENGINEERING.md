@@ -447,19 +447,6 @@ schtasks /run /tn NotchMonUI
 - **回滚**：`git revert` 本提交（新增 `tools\whoeats-capture.*` 一并删除；`src\nm.cpp` 回到 whoeats 两榜旧实现；文档回 §C.5 旧口径）。生产 `D:\Wu\NotchMon` 全程未动，`NM_MEMORY_ACTIONS_ENABLED=0`、`NM_VER_STR L"5.10.27"` 未改。
 - **归档**：`preserved\opt-gate2-20261222\report.md` §13、`archive-section.md`、`receipt.json` 的 `pivot_20261224`；调研底稿 `preserved\mem-research-20261224\report.md`。
 
-### 2026-12-24 晚 · 归因卡片接到「优化」药丸（不清理，只读）
-
-- **目标**：用户反馈「不要让我去找 bat，任务栏那个优化按钮怎么不用了」。把只读四维归因接到任务栏右端「优化」药丸单击，以及托盘「优化」/ `Win+Alt+O` / 面板「一键优化」（同一条 `DoOptimize()`）：点一下就在右下角弹现有自绘卡片——顶部大字「该关谁：<进程>」+ 一句话 + 四张榜（工作集 / CPU / IO / 硬缺页）前 2 名，2 秒采样、15 秒自收；`NM_MEMORY_ACTIONS_ENABLED` 保持 0，不走 purge。
-- **文件**：`src\nm_diag.h`（新，只读采样与判据，同 `nm.cpp` whoeats v3 口径，精简为 Top 2）、`src\NotchMon.cpp`（`DoOptimize()` 暂停分支 → `DoDiagRun()`；新增 `CARD_MODE_DIAG`/`CardPaintDiag`/`DiagFastThread`/`DiagCardShow`/`WM_NM_DIAG`；托盘提示改为「点一下看谁在吃」）、`docs\install.md` §4.4、`ENGINEERING.md` 本节。
-- **决定与取舍**：
-  1. 不启 `nm.exe` 子进程、不弹控制台、不写快照文件：直接把采样放进主程序后台线程（2 s 窗口，Top 2），复用 `g_fastBusy` 与 `g_thFast` 串行护栏（关闭时已有 join）。
-  2. 同一张自绘卡片新增 mode 3；保留旧结果 `g_diagHave/g_diagRes`（SRWLOCK 保护），再次点击先显示「上次 HH:MM:SS · 刷新中…」的旧结果，采样完成自动刷新（最多 2–3 秒）。
-  3. 卡片不遵守 `CpuPressed()` 跳过首帧：卡顿当下 CPU 常 ≥85%，第一版实测被 `BlitSkip` 跳过导致只有空窗；归因卡只做一次内存 DIB 绘制，必须画出来。
-  4. 卡片只显示、不清理；`nm.exe` 仍独立保留，`whoeats-capture.bat` 保留给代理自用，不再要求用户找文件。
-- **新踩的坑**：`CardPaint` 原有的压力节流（`CpuPressed`/`BlitSkip`）会把归因卡首帧跳过（ui.log: `blit skipped under pressure`，无 `card paint diag`）；归因卡去掉该早退后实测 `card paint diag: 584x622 at 1638,714`。高负载时第一次弹卡 `slow msg 0x8007 3719 ms`，属界面线程被系统拖慢，结果仍正常出。
-- **部署与验证**：`build/app/NotchMon.exe`（1,586,688 B，SHA-256 `A0698E60691956F7CC201661DF921B242313377974A151191FD09304A9A56664`）与 `build/app/nm.exe`（97,792 B）；备份生产 `D:\Wu\NotchMon` 至 `diag\rollback-20261224-1343\`（旧 `NotchMon.exe` `1B25A681…C003F4`、`nm.exe` `98F8F1CD…A3F9B6`）。替换 `NotchMon.exe`/`nm.exe` 后重启（新 pid 27800），`NotchMonSens`（pid 8604）未动。经 `diag\opt_request.flag`（与药丸/托盘/热键/面板同一条 `DoOptimize()`）实测两次：ui.log 依次出现 `opt request: consumed` → `diag card: running (have=0/1)` → `diag lane: ok=1 verdict=cpu_pressure culprit=Doubao.exe/msedge.exe sample_ms=2031/2313` → `card paint diag: 584x622` → `diag card: shown`。
-- **回滚**：停 `NotchMon.exe`，从 `D:\Wu\NotchMon\diag\rollback-20261224-1343\` 拷回 `NotchMon.exe`、`nm.exe`，重启 `NotchMon.exe`；工作树 `git revert` 本提交。
-
 ## 8. 下一个 AI 的开工顺序
 
 1. 读 `AGENTS.md` → 本文件第 2、3 节，重测机器事实。

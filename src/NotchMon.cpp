@@ -7429,6 +7429,39 @@ static void TbTick(void)
         if (g_tb) InvalidateRect(g_tb, NULL, FALSE);
     }
     if (deferShell) g_tbVisibilityDeferred = true;
+    // 5.10.28：压力闸原来连"建窗 + 出数字"一起挡掉。本机 CPU 常年 100%，结果就是
+    // 升级后任务栏那条数字整夜不出现，ui.log 里只剩一句 visibility checks deferred。
+    // 压力下补两条保底通道：窗口没了就重建并显示（10 s 一次），窗口在就只更新文字
+    // （2 s 一次）。遮挡遍历、改位置尺寸这些跨进程 Explorer 调用仍留给压力解除后的那一拍。
+    if (deferShell && g_showMode == 1 && g_visible)
+    {
+        static DWORD stressEnsureAt = 0, stressPaintAt = 0;
+        DWORD nowT = GetTickCount();
+        if (!g_tb || !IsWindow(g_tb))
+        {
+            if (!stressEnsureAt || nowT - stressEnsureAt > 10000)
+            {
+                stressEnsureAt = nowT ? nowT : 1;
+                DWORD t0e = GetTickCount();
+                if (TbEnsure()) { g_tbLaid = false; TbShow(); }
+                UiLog("taskbar: bar ensured under pressure (%lu ms hwnd=%p)\n",
+                      (unsigned long)(GetTickCount() - t0e), (void*)g_tb);
+            }
+        }
+        else if (IsWindowVisible(g_tb))
+        {
+            if (!stressPaintAt || nowT - stressPaintAt > 2000)
+            {
+                stressPaintAt = nowT ? nowT : 1;
+                RECT rc; GetClientRect(g_tb, &rc);
+                wchar_t t2[80]; TbText(t2, 80);
+                const int w2 = rc.right - rc.left, h2 = rc.bottom - rc.top;
+                if (w2 > 0 && h2 > 0 && w2 == g_tbFrameW && h2 == g_tbFrameH
+                    && wcscmp(t2, g_tbFrameText) != 0 && TbPublishFrame(w2, h2, t2))
+                    InvalidateRect(g_tb, NULL, FALSE);
+            }
+        }
+    }
     // 低内存/高 CPU 时仍保留便宜的遮挡恢复：只在用户选择任务栏形态且条窗
     // 已存在、当前可见时沿 z 序检查；不查询 Shell_TrayWnd、不重排尺寸或位置。
     // 这能让被任务栏盖住的 overlay 自己回到前面，同时保留慢的 Explorer 访问闸。

@@ -2741,7 +2741,8 @@ static HFONT g_cfDiagHead = NULL;
 // Option C：只读压力雷达（commit ≥ 90% 或 available < 10%，连续 3 拍才亮；不清内存、不弹窗）
 static volatile LONG g_radarTicks = 0;      // 连续 hot 拍数
 static volatile LONG g_radarCold = 0;       // 连续不 hot 拍数（点亮后连续 3 拍才熄灭）
-static volatile LONG g_radarActive = 0;
+static volatile LONG g_radarActive = 0;     // UI 用：5.10.29 起恒为 0（不再在条带/卡片上提示）
+static volatile LONG g_radarRaw = 0;        // 原始判定，只用于 ui.log 边沿日志，便于以后复盘
 static volatile LONG g_radarCommitPct = 0;
 static volatile LONG g_radarAvailPct = 0;
 static wchar_t g_radarWho[48] = L"";
@@ -7043,7 +7044,9 @@ static void RadarTick(void)
     else { if (c < 1000) c++; t = 0; }
     InterlockedExchange(&g_radarTicks, t);
     InterlockedExchange(&g_radarCold, c);
-    int was = (int)InterlockedCompareExchange(&g_radarActive, 0, 0);
+    // 5.10.29：UI 状态（g_radarActive）恒为 0 —— 两天 176 次点亮/176 次回落是纯噪声（alert fatigue）。
+    // 判定结果只写 ui.log 的边沿日志（g_radarRaw），条带与卡片不再出现"内存真紧张"。
+    int was = (int)InterlockedCompareExchange(&g_radarRaw, 0, 0);
     // 亮：连续 3 拍 hot；灭：点亮后连续 3 拍不 hot（避免单拍抖动）
     int act = (t >= 3 || (was && c < 3)) ? 1 : 0;
     if (act && (!was || GetTickCount() - g_radarRefreshAt > 60000))
@@ -7062,10 +7065,12 @@ static void RadarTick(void)
     InterlockedExchange(&g_radarAvailPct, availPct);
     if (act != was)
     {
-        InterlockedExchange(&g_radarActive, act);
+        InterlockedExchange(&g_radarRaw, act);
         UiLog("radar: %s (commit=%d%% avail=%d%% hot_streak=%ld cold_streak=%ld)\n",
               act ? "memory really tight" : "memory pressure cleared", commitPct, availPct, (long)t, (long)c);
     }
+    // 只读显示不被噪声打断：UI 状态永远是 0（"谁在吃"仍可从 nm.exe whoeats 手动查）
+    InterlockedExchange(&g_radarActive, 0);
 }
 
 static void TbText(wchar_t* out, int cap)
@@ -7128,7 +7133,10 @@ static void TbMeasure(void)
     }
     SelectObject(dc, old);
     ReleaseDC(NULL, dc);
-    g_tbPillW = PX(48);
+    // 5.10.29 收尾：摘掉右端「优化」药丸。它名不副实——点了只出一张只读卡片，什么都不改变，
+    // 是"这软件在与不在都一样"感受的直接来源（docs/收尾-20261226-停止开发.md）。
+    // 宽度置 0 后：TbRenderBar 不画药丸、TbMeasure 不预留位置、点击判定 pt.x>=rc.right 永不成立。
+    g_tbPillW = 0;
     g_tbW = maxCx + PX(20) + g_tbPillW;
     if (g_tbW < PX(150)) g_tbW = PX(150);
 }
@@ -7180,17 +7188,20 @@ static void TbRenderBar(HDC dc, int w, int h, const wchar_t* t)
     RECT rcT = rc; rcT.right -= g_tbPillW;
     DrawTextW(dc, t, -1, &rcT, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    // 右端药丸：点它直接跑优化，点左边开管理页
-    RECT rp = { rc.right - g_tbPillW + PX(2), rc.top + PX(5), rc.right - PX(4), rc.bottom - PX(5) };
-    bool light = (GetRValue(g_tbBg) > 128);
-    HBRUSH pb = CreateSolidBrush(light ? RGB(226, 232, 242) : RGB(56, 62, 72));
-    HGDIOBJ ob = SelectObject(dc, pb);
-    HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
-    RoundRect(dc, rp.left, rp.top, rp.right, rp.bottom, PX(8), PX(8));
-    SelectObject(dc, ob); SelectObject(dc, op);
-    DeleteObject(pb);
-    SetTextColor(dc, light ? RGB(40, 84, 160) : RGB(150, 196, 255));
-    DrawTextW(dc, L"优化", -1, &rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    // 右端药丸：点它直接跑优化，点左边开管理页（5.10.29 起宽度为 0，整块跳过）
+    if (g_tbPillW > 0)
+    {
+        RECT rp = { rc.right - g_tbPillW + PX(2), rc.top + PX(5), rc.right - PX(4), rc.bottom - PX(5) };
+        bool light = (GetRValue(g_tbBg) > 128);
+        HBRUSH pb = CreateSolidBrush(light ? RGB(226, 232, 242) : RGB(56, 62, 72));
+        HGDIOBJ ob = SelectObject(dc, pb);
+        HGDIOBJ op = SelectObject(dc, GetStockObject(NULL_PEN));
+        RoundRect(dc, rp.left, rp.top, rp.right, rp.bottom, PX(8), PX(8));
+        SelectObject(dc, ob); SelectObject(dc, op);
+        DeleteObject(pb);
+        SetTextColor(dc, light ? RGB(40, 84, 160) : RGB(150, 196, 255));
+        DrawTextW(dc, L"优化", -1, &rp, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
     SelectObject(dc, old);
 }
 

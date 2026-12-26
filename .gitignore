@@ -46,3 +46,7 @@ dist/installer_res.o
 dist/*.zip
 dist/*-setup*.exe
 dist/release-manifest-sha256.txt
+
+# 构建输出目录与安装器生成的版本头（每次编译重建，入库只会污染 diff）
+build/
+installer/_appversion.h
